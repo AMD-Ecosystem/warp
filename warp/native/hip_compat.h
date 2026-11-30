@@ -197,8 +197,6 @@ static inline hipError_t wp_hip_graph_launch(hipGraphExec_t graph_exec, hipStrea
 #define CUipcEventHandle      hipIpcEventHandle_t
 #define CUipcMemHandle        hipIpcMemHandle_t
 #define CUjit_option          hipJitOption
-#define CUlaunchAttribute     hipLaunchAttribute
-#define CUlaunchConfig        HIP_LAUNCH_CONFIG
 #define CUmemcpyAttributes    hipMemcpyAttributes
 #define CUmemoryPool          hipMemPool_t
 #define CUmemorytype          hipMemoryType
@@ -270,7 +268,6 @@ static inline hipError_t wp_hip_graph_launch(hipGraphExec_t graph_exec, hipStrea
 #define CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS                      hipIpcMemLazyEnablePeerAccess
 #define CU_JIT_ERROR_LOG_BUFFER                                 hipJitOptionErrorLogBuffer
 #define CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES                      hipJitOptionErrorLogBufferSizeBytes
-#define CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION                   hipLaunchAttributeClusterDimension
 #define CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE              hipMemcpyFlagPreferOverlapWithCompute
 #define CU_MEMCPY_SRC_ACCESS_ORDER_STREAM                       hipMemcpySrcAccessOrderStream
 #define CU_MEMORYTYPE_ARRAY                                     hipMemoryTypeArray

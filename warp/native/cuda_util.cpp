@@ -691,17 +691,6 @@ CUresult cuMipmappedArrayGetLevel_f(CUarray* pLevelArray, CUmipmappedArray hMipm
     return hip_driver_result(hipMipmappedArrayGetLevel(pLevelArray, hMipmappedArray, level));
 }
 
-CUresult cuFuncGetAttribute_f(int* pi, CUfunction_attribute attrib, CUfunction hfunc)
-{
-    return hip_driver_result(hipFuncGetAttribute(pi, attrib, hfunc));
-}
-
-// HIP has no driver-style cluster occupancy query
-CUresult cuOccupancyMaxActiveClusters_f(int* numClusters, CUfunction func, const CUlaunchConfig* config)
-{
-    return hipErrorNotSupported;
-}
-
 #else
 
 // the minimum CUDA version required from the driver

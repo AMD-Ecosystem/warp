@@ -5665,8 +5665,7 @@ bool wp_cuda_set_kernel_cluster_attrs(void* kernel, int cx, int cy, int cz)
 #if WP_ENABLE_HIP
     // AMD GPUs have no thread block clusters; launches run unclustered
     return true;
-#endif
-
+#else
     int total = cx * cy * cz;
     if (total <= 1)
         return true;  // (1,1,1) and other unit shapes are pure no-ops.
@@ -5682,6 +5681,7 @@ bool wp_cuda_set_kernel_cluster_attrs(void* kernel, int cx, int cy, int cz)
     }
 
     return true;
+#endif
 }
 
 int wp_cuda_get_max_cluster_dim(void* context, void* kernel, int block_dim, int dynamic_smem_bytes)
@@ -5692,8 +5692,7 @@ int wp_cuda_get_max_cluster_dim(void* context, void* kernel, int block_dim, int 
 #if WP_ENABLE_HIP
     // AMD GPUs have no thread block clusters
     return 1;
-#endif
-
+#else
     ContextGuard guard(context);
 
     // Opt into non-portable cluster sizes so probes above 8 are valid on
@@ -5749,6 +5748,7 @@ int wp_cuda_get_max_cluster_dim(void* context, void* kernel, int block_dim, int 
     cuFuncSetAttribute_f((CUfunction)kernel, non_portable_attr, prior_non_portable);
 
     return max_cluster_dim;
+#endif
 }
 
 void* wp_cuda_get_kernel(void* context, void* module, const char* name)
