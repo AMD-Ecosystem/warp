@@ -482,6 +482,21 @@ static inline bool is_context_capturing(CUcontext context)
     return false;
 }
 
+#if WP_ENABLE_HIP
+// whether a capture on the context runs on a blocking stream, which the legacy stream synchronizes with
+static bool is_context_capturing_blocking_stream(CUcontext context)
+{
+    for (const auto& capture_iter : g_captures) {
+        CaptureInfo* capture = capture_iter.second;
+        unsigned int flags = 0;
+        if (capture && capture->context == context && hipStreamGetFlags(capture->stream, &flags) == hipSuccess
+            && !(flags & hipStreamNonBlocking))
+            return true;
+    }
+    return false;
+}
+#endif
+
 // whether a graph capture can be paused and resumed (see wp_cuda_graph_pause_capture())
 static inline bool is_capture_pause_supported()
 {
@@ -1159,6 +1174,17 @@ bool wp_memcpy_d2h(void* context, void* dest, void* src, size_t n, void* stream)
         cuda_stream = get_current_stream(context);
 
     begin_cuda_range(WP_TIMING_MEMCPY, cuda_stream, context, "memcpy DtoH");
+
+#if WP_ENABLE_HIP
+    // HIP runs an asynchronous copy on the legacy stream while a blocking stream is captured, where CUDA refuses it
+    // (cudaErrorStreamCaptureImplicit) and invalidates the capture; HIP's synchronous copy refuses it the same way
+    if (!cuda_stream
+        && is_context_capturing_blocking_stream(context ? static_cast<CUcontext>(context) : get_current_context())) {
+        bool result = check_cuda(cudaMemcpy(dest, src, n, cudaMemcpyDeviceToHost));
+        end_cuda_range(WP_TIMING_MEMCPY, cuda_stream);
+        return result;
+    }
+#endif
 
     bool result = check_cuda(cudaMemcpyAsync(dest, src, n, cudaMemcpyDeviceToHost, cuda_stream));
 

@@ -600,6 +600,21 @@ def test_synchronize_during_capture(test, device):
                 wp.synchronize_event(e)
 
 
+def test_readback_during_capture(test, device):
+    with wp.ScopedDevice(device):
+        a = wp.zeros(16, dtype=float)
+        wp.synchronize_device()
+
+        # numpy() copies on the legacy stream, which must not depend on the capturing stream
+        with test.assertRaisesRegex(RuntimeError, "error 906"):
+            with wp.ScopedCapture():
+                wp.launch(inc, dim=16, inputs=[a])
+                a.numpy()
+
+        wp.launch(inc, dim=16, inputs=[a])
+        assert_np_equal(a.numpy(), np.ones(16, dtype=np.float32))
+
+
 devices = get_selected_cuda_test_devices()
 
 
@@ -773,6 +788,7 @@ add_function_test(
 
 add_function_test(TestStreams, "test_stream_synchronize_cpu", test_stream_synchronize_cpu, devices=None)
 add_function_test(TestStreams, "test_synchronize_during_capture", test_synchronize_during_capture, devices=devices)
+add_function_test(TestStreams, "test_readback_during_capture", test_readback_during_capture, devices=devices)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
