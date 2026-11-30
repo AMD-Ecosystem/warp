@@ -728,6 +728,38 @@ def test_readback_during_capture(test, device):
         wp.launch(inc, dim=16, inputs=[a])
         assert_np_equal(a.numpy(), np.ones(16, dtype=np.float32))
 
+        gpu_api = _load_gpu_api(device)
+        if gpu_api is None:
+            return
+
+        # a capture on a non-blocking stream does not involve the legacy stream until a blocking stream joins it
+        handle = ctypes.c_void_p()
+        test.assertEqual(gpu_api[1](ctypes.byref(handle), 1), 0)  # non-blocking stream
+        try:
+            origin = wp.Stream(device, cuda_stream=handle.value)
+            joined = wp.Stream(device)
+
+            with wp.ScopedStream(origin):
+                with wp.ScopedCapture():
+                    wp.launch(inc, dim=16, inputs=[a])
+                    a.numpy()
+
+                with test.assertRaisesRegex(RuntimeError, "error 906"):
+                    with wp.ScopedCapture():
+                        wp.launch(inc, dim=16, inputs=[a])
+                        joined.wait_stream(origin)
+                        wp.launch(inc, dim=16, inputs=[a], stream=joined)
+                        origin.wait_stream(joined)
+                        a.numpy()
+
+            wp.synchronize_device()
+            del origin
+        finally:
+            gpu_api[2](handle)
+
+        wp.launch(inc, dim=16, inputs=[a])
+        assert_np_equal(a.numpy(), np.full(16, 2.0, dtype=np.float32))
+
 
 devices = get_selected_cuda_test_devices()
 

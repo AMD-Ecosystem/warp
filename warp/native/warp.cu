@@ -500,14 +500,31 @@ static bool is_event_recorded_in_capture(CUevent event, CUstream stream)
     return record_iter != g_capture_event_records.end() && record_iter->second == get_capture_id(stream);
 }
 
-// whether a capture on the context runs on a blocking stream, which the legacy stream synchronizes with
+static bool is_capturing_blocking_stream(CUstream stream)
+{
+    unsigned int flags = 0;
+    return hipStreamGetFlags(stream, &flags) == hipSuccess && !(flags & hipStreamNonBlocking)
+        && wp_cuda_stream_is_capturing(stream);
+}
+
+// whether a blocking stream of the context is captured, which the legacy stream synchronizes with: the stream where
+// a capture started, or a stream known to Warp that joined a capture
 static bool is_context_capturing_blocking_stream(CUcontext context)
 {
     for (const auto& capture_iter : g_captures) {
         CaptureInfo* capture = capture_iter.second;
-        unsigned int flags = 0;
-        if (capture && capture->context == context && hipStreamGetFlags(capture->stream, &flags) == hipSuccess
-            && !(flags & hipStreamNonBlocking))
+        if (capture && capture->context == context && is_capturing_blocking_stream(capture->stream))
+            return true;
+    }
+
+    ContextInfo* context_info = get_context_info(context);
+    if (!context_info || !context_info->device_info)
+        return false;
+
+    for (const auto& kv : g_streams) {
+        hipDevice_t device;
+        if (hipStreamGetDevice(kv.first, &device) == hipSuccess && device == context_info->device_info->device
+            && is_capturing_blocking_stream(kv.first))
             return true;
     }
     return false;
