@@ -923,6 +923,15 @@ void wp_free_pinned(void* ptr)
 // a plain pointer through the pool and corrupt the heap.
 static std::unordered_set<void*> g_hip_pool_allocs;
 static std::mutex g_hip_pool_allocs_mutex;
+// Plain allocations wp_alloc_device_async handed out in place of pool ones
+// (a stream outside a relaxed capture); guarded by g_hip_pool_allocs_mutex.
+static std::unordered_set<void*> g_hip_plain_fallback_allocs;
+
+static bool hip_plain_fallback_forget(void* ptr)
+{
+    std::lock_guard<std::mutex> guard(g_hip_pool_allocs_mutex);
+    return g_hip_plain_fallback_allocs.erase(ptr) > 0;
+}
 
 static void hip_pool_allocs_forget(void* ptr)
 {
@@ -1136,6 +1145,7 @@ void wp_free_device_default(void* context, void* ptr)
 {
 #if defined(__HIP_PLATFORM_AMD__)
     hip_pool_allocs_forget(ptr);
+    hip_plain_fallback_forget(ptr);
 #endif
 
     if (g_alloc_tracker.enabled && ptr)
@@ -1240,6 +1250,30 @@ void* wp_alloc_device_async(void* context, size_t s, void* stream_, const char* 
     }
 #endif  // defined(__HIP_PLATFORM_AMD__)
 
+#if defined(__HIP_PLATFORM_AMD__)
+    // HIP refuses a stream-ordered allocation on any stream while another
+    // stream captures (hipErrorStreamCaptureUnsupported), where CUDA allows it
+    // on a stream outside the capture. Serve those from the plain allocator
+    // and remember them, so every free path returns them to it.
+    // That is legal only when every active capture is in relaxed mode: in
+    // the other modes HIP rejects the plain allocation too and the rejection
+    // invalidates the capture, so the request is left to fail below, which
+    // keeps the capture valid.
+    if (!g_captures.empty() && !wp_cuda_stream_is_capturing(stream)) {
+        bool all_relaxed = true;
+        for (const auto& entry : g_captures)
+            all_relaxed = all_relaxed && entry.second->mode == cudaStreamCaptureModeRelaxed;
+        if (all_relaxed) {
+            void* plain_ptr = wp_alloc_device_default(context, s, tag);
+            if (plain_ptr) {
+                std::lock_guard<std::mutex> guard(g_hip_pool_allocs_mutex);
+                g_hip_plain_fallback_allocs.insert(plain_ptr);
+            }
+            return plain_ptr;
+        }
+    }
+#endif  // defined(__HIP_PLATFORM_AMD__)
+
     void* ptr = NULL;
     check_cuda(cudaMallocAsync(&ptr, s, stream));
 
@@ -1328,6 +1362,11 @@ void* wp_alloc_device_managed(void* context, size_t s, const char* tag)
 void wp_free_device_async(void* context, void* ptr, void** dbg_node_ret)
 {
 #if defined(__HIP_PLATFORM_AMD__)
+    // a plain allocation made in place of a pool one goes back to the plain allocator
+    if (hip_plain_fallback_forget(ptr)) {
+        wp_free_device_default(context, ptr);
+        return;
+    }
     hip_pool_allocs_forget(ptr);
 #endif
 
