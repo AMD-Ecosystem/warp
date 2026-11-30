@@ -390,6 +390,35 @@ def test_event_external(test, device):
         assert_np_equal(c.numpy(), expected)
 
 
+def test_event_external_same_stream(test, device):
+    with wp.ScopedDevice(device):
+        # external record and external wait on the same stream in one capture
+        event = wp.Event()
+
+        n = 1024
+        a = wp.zeros(n, dtype=float)
+        b = wp.zeros(n, dtype=float)
+        wp.synchronize_device()
+
+        capture_stderr = StdErrCapture()
+        capture_stderr.begin()
+        try:
+            with wp.ScopedCapture() as capture:
+                wp.launch(inc, dim=n, inputs=[a])
+                wp.record_event(event, external=True)
+                wp.wait_event(event, external=True)
+                wp.launch(inc_new, dim=n, inputs=[a, b])
+        finally:
+            errors = capture_stderr.end()
+        test.assertNotIn("error", errors.lower())
+
+        for _ in range(3):
+            wp.capture_launch(capture.graph)
+
+        assert_np_equal(a.numpy(), np.full(n, 3.0, dtype=np.float32))
+        assert_np_equal(b.numpy(), np.full(n, 4.0, dtype=np.float32))
+
+
 def test_stream_priority_basics(test, device):
     standard_stream = wp.Stream(device)
     test.assertEqual(standard_stream.priority, 0, "Default priority of streams must be 0.")
@@ -732,6 +761,7 @@ add_function_test(TestStreams, "test_event_synchronize", test_event_synchronize,
 add_function_test(TestStreams, "test_event_elapsed_time", test_event_elapsed_time, devices=devices)
 add_function_test(TestStreams, "test_event_elapsed_time_graph", test_event_elapsed_time_graph, devices=devices)
 add_function_test(TestStreams, "test_event_external", test_event_external, devices=devices)
+add_function_test(TestStreams, "test_event_external_same_stream", test_event_external_same_stream, devices=devices)
 
 add_function_test(TestStreams, "test_graph_destroy_during_capture", test_graph_destroy_during_capture, devices=devices)
 add_function_test(
