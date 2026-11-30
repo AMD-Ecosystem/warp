@@ -56,6 +56,53 @@ def _load_gpu_api(device):
     return None
 
 
+def _hip_graph_has_kernel_path(test, graph, src, dst):
+    """Whether graph edges lead from the ``src``-th to the ``dst``-th kernel node of a HIP graph, in capture order.
+
+    Returns ``None`` if HIP's graph API is not found.
+    """
+    for name in ("libamdhip64.so.7", "libamdhip64.so", "amdhip64_7.dll"):
+        try:
+            lib = ctypes.CDLL(name)
+            get_nodes, get_type, get_edges = lib.hipGraphGetNodes, lib.hipGraphNodeGetType, lib.hipGraphGetEdges
+            break
+        except (OSError, AttributeError):
+            continue
+    else:
+        return None
+
+    get_nodes.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)]
+    get_type.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+    get_edges.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)]
+
+    count = ctypes.c_size_t(0)
+    test.assertEqual(get_nodes(graph, None, ctypes.byref(count)), 0)
+    nodes = (ctypes.c_void_p * count.value)()
+    test.assertEqual(get_nodes(graph, nodes, ctypes.byref(count)), 0)
+    kernel_nodes = []
+    for node in nodes:
+        node_type = ctypes.c_int(-1)
+        test.assertEqual(get_type(node, ctypes.byref(node_type)), 0)
+        if node_type.value == 0:  # hipGraphNodeTypeKernel
+            kernel_nodes.append(node)
+
+    count = ctypes.c_size_t(0)
+    test.assertEqual(get_edges(graph, None, None, ctypes.byref(count)), 0)
+    edges_from = (ctypes.c_void_p * count.value)()
+    edges_to = (ctypes.c_void_p * count.value)()
+    test.assertEqual(get_edges(graph, edges_from, edges_to, ctypes.byref(count)), 0)
+
+    reached = {kernel_nodes[src]}
+    grew = True
+    while grew:
+        grew = False
+        for edge_from, edge_to in zip(edges_from, edges_to, strict=True):
+            if edge_from in reached and edge_to not in reached:
+                reached.add(edge_to)
+                grew = True
+    return kernel_nodes[dst] in reached
+
+
 def test_stream_set(test, device):
     device = wp.get_device(device)
 
@@ -473,13 +520,21 @@ def test_event_external_cross_stream(test, device):
         for _ in range(3):
             wp.capture_launch(capture.graph)
 
-        assert_np_equal(c.numpy(), np.full(n, 6.0, dtype=np.float32))
+        assert_np_equal(a.numpy(), np.full(n, 3.0, dtype=np.float32))
+        assert_np_equal(b.numpy(), np.full(n, 3.0, dtype=np.float32))
+
+        # On CUDA an external wait on an event recorded on another stream earlier in the capture adds no dependency
+        # inside the graph, so sum() is not ordered after inc(b). HIP waits on such an event with the default flag,
+        # an edge from the record, which orders more than CUDA does.
+        if wp.get_device(device).is_hip:
+            test.assertIs(_hip_graph_has_kernel_path(test, capture.graph.graph, 1, 2), True)
+            assert_np_equal(c.numpy(), np.full(n, 6.0, dtype=np.float32))
 
 
 def test_wait_stream_event_external_rerecord(test, device):
     with wp.ScopedDevice(device):
         # wait_stream() records the given event again on another stream, and a later external wait on that event
-        # must order the capture after the new record, as it does with an event recorded only there
+        # must see the new record, as it does with an event recorded only there
         stream = wp.get_stream()
         stream2 = wp.Stream()
         stream3 = wp.Stream()
@@ -517,7 +572,13 @@ def test_wait_stream_event_external_rerecord(test, device):
             for _ in range(3):
                 wp.capture_launch(capture.graph)
 
-            assert_np_equal(c.numpy(), np.full(n, 6.0, dtype=np.float32))
+            assert_np_equal(a.numpy(), np.full(n, 3.0, dtype=np.float32))
+            assert_np_equal(b.numpy(), np.full(n, 3.0, dtype=np.float32))
+
+            # As in test_event_external_cross_stream, only HIP orders sum() after inc(b) on the other stream
+            if wp.get_device(device).is_hip:
+                test.assertIs(_hip_graph_has_kernel_path(test, capture.graph.graph, 1, 2), True)
+                assert_np_equal(c.numpy(), np.full(n, 6.0, dtype=np.float32))
             return capture.graph
 
         rerecord_graph = capture_graph(rerecord=True)
