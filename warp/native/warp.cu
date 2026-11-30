@@ -500,6 +500,23 @@ static bool is_event_recorded_in_capture(CUevent event, CUstream stream)
     return record_iter != g_capture_event_records.end() && record_iter->second == get_capture_id(stream);
 }
 
+// whether an event was last recorded in a capture that is still in progress
+static bool is_event_recorded_in_active_capture(CUevent event)
+{
+    auto record_iter = g_capture_event_records.find(event);
+    return record_iter != g_capture_event_records.end() && g_captures.count(record_iter->second);
+}
+
+// HIP accepts a legacy-stream wait on an event recorded in an ongoing capture and then runs the legacy stream's work
+// outside the graph; CUDA refuses that wait (cudaErrorStreamCaptureImplicit) and invalidates the capture. Refuse it
+// the same way: querying a captured event invalidates its capture on HIP.
+static CUresult refuse_legacy_stream_capture_wait(CUevent event)
+{
+    (void)hipEventQuery(event);
+    (void)hipGetLastError();
+    return hipErrorStreamCaptureImplicit;
+}
+
 static bool is_capturing_blocking_stream(CUstream stream)
 {
     unsigned int flags = 0;
@@ -3156,7 +3173,12 @@ void wp_cuda_context_set_stream(void* context, void* stream, int sync)
             if (old_stream_info) {
                 CUevent cached_event = old_stream_info->cached_event;
                 check_cu(cuEventRecord_f(cached_event, old_stream));
-                check_cu(cuStreamWaitEvent_f(new_stream, cached_event, CU_EVENT_WAIT_DEFAULT));
+#if WP_ENABLE_HIP
+                if (!new_stream && wp_cuda_stream_is_capturing(old_stream))
+                    check_cu(refuse_legacy_stream_capture_wait(cached_event));
+                else
+#endif
+                    check_cu(cuStreamWaitEvent_f(new_stream, cached_event, CU_EVENT_WAIT_DEFAULT));
             }
         }
 
@@ -3500,6 +3522,12 @@ void wp_cuda_stream_wait_event(void* stream, void* event, bool external)
             cuStreamWaitEvent_f(static_cast<CUstream>(stream), static_cast<CUevent>(event), CU_EVENT_WAIT_EXTERNAL)
         );
     } else {
+#if WP_ENABLE_HIP
+        if (!stream && is_event_recorded_in_active_capture(static_cast<CUevent>(event))) {
+            check_cu(refuse_legacy_stream_capture_wait(static_cast<CUevent>(event)));
+            return;
+        }
+#endif
         check_cu(
             cuStreamWaitEvent_f(static_cast<CUstream>(stream), static_cast<CUevent>(event), CU_EVENT_WAIT_DEFAULT)
         );
@@ -3525,6 +3553,10 @@ void wp_cuda_stream_wait_stream(void* stream, void* other_stream, void* event, b
     if (wait_flags == CU_EVENT_WAIT_EXTERNAL
         && is_event_recorded_in_capture(static_cast<CUevent>(event), static_cast<CUstream>(stream)))
         wait_flags = CU_EVENT_WAIT_DEFAULT;
+    if (!stream && wp_cuda_stream_is_capturing(other_stream)) {
+        check_cu(refuse_legacy_stream_capture_wait(static_cast<CUevent>(event)));
+        return;
+    }
 #endif
     check_cu(cuStreamWaitEvent_f(static_cast<CUstream>(stream), static_cast<CUevent>(event), wait_flags));
 }

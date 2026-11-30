@@ -732,7 +732,7 @@ def test_readback_during_capture(test, device):
         if gpu_api is None:
             return
 
-        # a capture on a non-blocking stream does not involve the legacy stream until a blocking stream joins it
+        # numpy() also makes the legacy stream wait for a capturing non-blocking stream
         handle = ctypes.c_void_p()
         test.assertEqual(gpu_api[1](ctypes.byref(handle), 1), 0)  # non-blocking stream
         try:
@@ -740,9 +740,10 @@ def test_readback_during_capture(test, device):
             joined = wp.Stream(device)
 
             with wp.ScopedStream(origin):
-                with wp.ScopedCapture():
-                    wp.launch(inc, dim=16, inputs=[a])
-                    a.numpy()
+                with test.assertRaisesRegex(RuntimeError, "error 906"):
+                    with wp.ScopedCapture():
+                        wp.launch(inc, dim=16, inputs=[a])
+                        a.numpy()
 
                 with test.assertRaisesRegex(RuntimeError, "error 906"):
                     with wp.ScopedCapture():
@@ -759,6 +760,29 @@ def test_readback_during_capture(test, device):
 
         wp.launch(inc, dim=16, inputs=[a])
         assert_np_equal(a.numpy(), np.full(16, 2.0, dtype=np.float32))
+
+
+def test_legacy_stream_wait_during_capture(test, device):
+    with wp.ScopedDevice(device):
+        a = wp.zeros(16, dtype=float)
+        event = wp.Event()
+        null_stream = wp.get_device(device).null_stream
+        wp.synchronize_device()
+
+        # the legacy stream must not depend on work in a capture
+        with test.assertRaisesRegex(RuntimeError, "error 906"):
+            with wp.ScopedCapture():
+                wp.launch(inc, dim=16, inputs=[a])
+                wp.record_event(event)
+                null_stream.wait_event(event)
+
+        with test.assertRaisesRegex(RuntimeError, "error 906"):
+            with wp.ScopedCapture():
+                wp.launch(inc, dim=16, inputs=[a])
+                null_stream.wait_stream(wp.get_stream())
+
+        wp.launch(inc, dim=16, inputs=[a])
+        assert_np_equal(a.numpy(), np.ones(16, dtype=np.float32))
 
 
 devices = get_selected_cuda_test_devices()
@@ -942,6 +966,9 @@ add_function_test(
 add_function_test(TestStreams, "test_stream_synchronize_cpu", test_stream_synchronize_cpu, devices=None)
 add_function_test(TestStreams, "test_synchronize_during_capture", test_synchronize_during_capture, devices=devices)
 add_function_test(TestStreams, "test_readback_during_capture", test_readback_during_capture, devices=devices)
+add_function_test(
+    TestStreams, "test_legacy_stream_wait_during_capture", test_legacy_stream_wait_during_capture, devices=devices
+)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
