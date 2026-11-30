@@ -131,8 +131,9 @@ def test_cuda_shared_tile_oob_reports_tile_index(test, device):
     test.assertRegex(output, r"Warp tile index out of bounds in shared tile")
     test.assertRegex(output, r"coordinate dimension 0 has index 1, outside valid range \[0, 1\)")
     if device.is_hip:
-        # the HIP runtime reports a device-side assert as a failed launch
-        test.assertRegex(output, r"unspecified launch failure")
+        # the HIP runtime reports a device-side assert as a failed launch or, depending on the driver, as an
+        # illegal memory access
+        test.assertRegex(output, r"unspecified launch failure|an illegal memory access")
     else:
         test.assertRegex(output, r"device-side assert triggered")
 
