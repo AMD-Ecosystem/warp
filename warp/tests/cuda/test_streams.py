@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2022 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import ctypes
 import unittest
 
 import numpy as np
@@ -30,6 +31,29 @@ def sum(a: wp.array[float], b: wp.array[float], c: wp.array[float]):
 
 # number of elements to use for testing
 N = 10 * 1024 * 1024
+
+
+def _load_gpu_api(device):
+    """Bind graph and stream functions of the GPU API that Warp uses, or return ``None`` if it is not found."""
+    if device.is_hip:
+        names = ("libamdhip64.so.7", "libamdhip64.so", "amdhip64_7.dll")
+        symbols = ("hipGraphGetNodes", "hipStreamCreateWithFlags", "hipStreamDestroy")
+    else:
+        names = ("libcuda.so.1", "libcuda.so", "nvcuda.dll")
+        symbols = ("cuGraphGetNodes", "cuStreamCreate", "cuStreamDestroy_v2")
+    for name in names:
+        try:
+            lib = ctypes.CDLL(name)
+            functions = [getattr(lib, symbol) for symbol in symbols]
+        except (OSError, AttributeError):
+            continue
+        for function in functions:
+            function.restype = ctypes.c_int
+        functions[0].argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)]
+        functions[1].argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint]
+        functions[2].argtypes = [ctypes.c_void_p]
+        return functions
+    return None
 
 
 def test_stream_set(test, device):
@@ -419,6 +443,96 @@ def test_event_external_same_stream(test, device):
         assert_np_equal(b.numpy(), np.full(n, 4.0, dtype=np.float32))
 
 
+def test_event_external_cross_stream(test, device):
+    with wp.ScopedDevice(device):
+        # external record on a forked stream and external wait on the capturing stream in one capture
+        event = wp.Event()
+        other_stream = wp.Stream()
+
+        n = 1024
+        a = wp.zeros(n, dtype=float)
+        b = wp.zeros(n, dtype=float)
+        c = wp.zeros(n, dtype=float)
+        wp.synchronize_device()
+
+        capture_stderr = StdErrCapture()
+        capture_stderr.begin()
+        try:
+            with wp.ScopedCapture() as capture:
+                wp.launch(inc, dim=n, inputs=[a])
+                other_stream.wait_stream(wp.get_stream())
+                wp.launch(inc, dim=n, inputs=[b], stream=other_stream)
+                other_stream.record_event(event, external=True)
+                wp.wait_event(event, external=True)
+                wp.launch(sum, dim=n, inputs=[a, b, c])
+                wp.wait_stream(other_stream)
+        finally:
+            errors = capture_stderr.end()
+        test.assertNotIn("error", errors.lower())
+
+        for _ in range(3):
+            wp.capture_launch(capture.graph)
+
+        assert_np_equal(c.numpy(), np.full(n, 6.0, dtype=np.float32))
+
+
+def test_wait_stream_event_external_rerecord(test, device):
+    with wp.ScopedDevice(device):
+        # wait_stream() records the given event again on another stream, and a later external wait on that event
+        # must order the capture after the new record, as it does with an event recorded only there
+        stream = wp.get_stream()
+        stream2 = wp.Stream()
+        stream3 = wp.Stream()
+
+        n = 1024
+        a = wp.zeros(n, dtype=float)
+        b = wp.zeros(n, dtype=float)
+        c = wp.zeros(n, dtype=float)
+
+        def capture_graph(rerecord):
+            a.zero_()
+            b.zero_()
+            c.zero_()
+            wp.synchronize_device()
+
+            event = wp.Event()
+            stream3_event = event if rerecord else wp.Event()
+
+            capture_stderr = StdErrCapture()
+            capture_stderr.begin()
+            try:
+                with wp.ScopedCapture() as capture:
+                    wp.launch(inc, dim=n, inputs=[a])
+                    wp.record_event(event, external=True)
+                    stream2.wait_stream(stream)
+                    wp.launch(inc, dim=n, inputs=[b], stream=stream2)
+                    stream3.wait_stream(stream2, event=stream3_event, external=True)
+                    wp.wait_event(stream3_event, external=True)
+                    wp.launch(sum, dim=n, inputs=[a, b, c])
+                    wp.wait_stream(stream3)
+            finally:
+                errors = capture_stderr.end()
+            test.assertNotIn("error", errors.lower())
+
+            for _ in range(3):
+                wp.capture_launch(capture.graph)
+
+            assert_np_equal(c.numpy(), np.full(n, 6.0, dtype=np.float32))
+            return capture.graph
+
+        rerecord_graph = capture_graph(rerecord=True)
+        reference_graph = capture_graph(rerecord=False)
+
+        gpu_api = _load_gpu_api(device)
+        if gpu_api is not None:
+            node_counts = []
+            for graph in (rerecord_graph, reference_graph):
+                count = ctypes.c_size_t(0)
+                test.assertEqual(gpu_api[0](graph.graph, None, ctypes.byref(count)), 0)
+                node_counts.append(count.value)
+            test.assertEqual(node_counts[0], node_counts[1])
+
+
 def test_stream_priority_basics(test, device):
     standard_stream = wp.Stream(device)
     test.assertEqual(standard_stream.priority, 0, "Default priority of streams must be 0.")
@@ -777,6 +891,13 @@ add_function_test(TestStreams, "test_event_elapsed_time", test_event_elapsed_tim
 add_function_test(TestStreams, "test_event_elapsed_time_graph", test_event_elapsed_time_graph, devices=devices)
 add_function_test(TestStreams, "test_event_external", test_event_external, devices=devices)
 add_function_test(TestStreams, "test_event_external_same_stream", test_event_external_same_stream, devices=devices)
+add_function_test(TestStreams, "test_event_external_cross_stream", test_event_external_cross_stream, devices=devices)
+add_function_test(
+    TestStreams,
+    "test_wait_stream_event_external_rerecord",
+    test_wait_stream_event_external_rerecord,
+    devices=devices,
+)
 
 add_function_test(TestStreams, "test_graph_destroy_during_capture", test_graph_destroy_during_capture, devices=devices)
 add_function_test(

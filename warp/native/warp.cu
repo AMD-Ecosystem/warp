@@ -254,9 +254,9 @@ static std::unordered_map<CUstream, StreamInfo> g_streams;
 static std::unordered_map<uint64_t, CaptureInfo*> g_captures;
 
 #if WP_ENABLE_HIP
-// The stream and capture id of each event's last external record during a graph capture.
-// See wp_cuda_event_record() and wp_cuda_stream_wait_event().
-static std::unordered_map<CUevent, std::pair<CUstream, uint64_t>> g_external_event_records;
+// The capture id of each event's last record during a graph capture.
+// See note_event_record() and is_event_recorded_in_capture().
+static std::unordered_map<CUevent, uint64_t> g_capture_event_records;
 #endif
 
 // Memory allocated during graph capture requires special handling.
@@ -483,6 +483,23 @@ static inline bool is_context_capturing(CUcontext context)
 }
 
 #if WP_ENABLE_HIP
+// remember whether an event was last recorded during a graph capture, and in which one
+static void note_event_record(CUevent event, CUstream stream)
+{
+    if (!g_captures.empty() && wp_cuda_stream_is_capturing(stream))
+        g_capture_event_records[event] = get_capture_id(stream);
+    else
+        g_capture_event_records.erase(event);
+}
+
+// HIP faults on an external wait for an event recorded earlier in the same capture (on any of its streams), or
+// returns an error and drops the wait; a default wait there orders the capture after the record instead
+static bool is_event_recorded_in_capture(CUevent event, CUstream stream)
+{
+    auto record_iter = g_capture_event_records.find(event);
+    return record_iter != g_capture_event_records.end() && record_iter->second == get_capture_id(stream);
+}
+
 // whether a capture on the context runs on a blocking stream, which the legacy stream synchronizes with
 static bool is_context_capturing_blocking_stream(CUcontext context)
 {
@@ -3454,12 +3471,12 @@ void wp_cuda_stream_wait_event(void* stream, void* event, bool external)
     // the external flag can only be used during graph capture
     if (external && !g_captures.empty() && wp_cuda_stream_is_capturing(stream)) {
 #if WP_ENABLE_HIP
-        // HIP faults on an external wait for an event recorded externally on the same stream in the same capture.
-        // That wait adds no ordering, so skip it.
-        auto record_iter = g_external_event_records.find(static_cast<CUevent>(event));
-        if (record_iter != g_external_event_records.end() && record_iter->second.first == stream
-            && record_iter->second.second == get_capture_id(static_cast<CUstream>(stream)))
+        if (is_event_recorded_in_capture(static_cast<CUevent>(event), static_cast<CUstream>(stream))) {
+            check_cu(
+                cuStreamWaitEvent_f(static_cast<CUstream>(stream), static_cast<CUevent>(event), CU_EVENT_WAIT_DEFAULT)
+            );
             return;
+        }
 #endif
         // wait for an external event during graph capture
         check_cu(
@@ -3486,6 +3503,12 @@ void wp_cuda_stream_wait_stream(void* stream, void* other_stream, void* event, b
     }
 
     check_cu(cuEventRecordWithFlags_f(static_cast<CUevent>(event), static_cast<CUstream>(other_stream), record_flags));
+#if WP_ENABLE_HIP
+    note_event_record(static_cast<CUevent>(event), static_cast<CUstream>(other_stream));
+    if (wait_flags == CU_EVENT_WAIT_EXTERNAL
+        && is_event_recorded_in_capture(static_cast<CUevent>(event), static_cast<CUstream>(stream)))
+        wait_flags = CU_EVENT_WAIT_DEFAULT;
+#endif
     check_cu(cuStreamWaitEvent_f(static_cast<CUstream>(stream), static_cast<CUevent>(event), wait_flags));
 }
 
@@ -3535,7 +3558,7 @@ void* wp_cuda_event_create(void* context, unsigned flags)
 void wp_cuda_event_destroy(void* event)
 {
 #if WP_ENABLE_HIP
-    g_external_event_records.erase(static_cast<CUevent>(event));
+    g_capture_event_records.erase(static_cast<CUevent>(event));
 #endif
     check_cu(cuEventDestroy_f(static_cast<CUevent>(event)));
 }
@@ -3560,16 +3583,12 @@ void wp_cuda_event_record(void* event, void* stream, bool external)
         check_cu(cuEventRecordWithFlags_f(
             static_cast<CUevent>(event), static_cast<CUstream>(stream), CU_EVENT_RECORD_EXTERNAL
         ));
-#if WP_ENABLE_HIP
-        g_external_event_records[static_cast<CUevent>(event)]
-            = std::make_pair(static_cast<CUstream>(stream), get_capture_id(static_cast<CUstream>(stream)));
-#endif
     } else {
         check_cu(cuEventRecord_f(static_cast<CUevent>(event), static_cast<CUstream>(stream)));
-#if WP_ENABLE_HIP
-        g_external_event_records.erase(static_cast<CUevent>(event));
-#endif
     }
+#if WP_ENABLE_HIP
+    note_event_record(static_cast<CUevent>(event), static_cast<CUstream>(stream));
+#endif
 }
 
 void wp_cuda_event_synchronize(void* event) { check_cu(cuEventSynchronize_f(static_cast<CUevent>(event))); }
