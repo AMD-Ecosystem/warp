@@ -2811,9 +2811,13 @@ def test_texture_mipmap_matches_cpu(test, device):
         (wp.Texture2D, rng.random((16, 32), dtype=np.float32)),
         (wp.Texture3D, rng.random((8, 16, 8), dtype=np.float32)),
     )
-    lods = (0.0, 0.5, 1.25, 2.0, 2.75)
     for tex_type, data in cases:
         for mip_filter_mode in (wp.TextureFilterMode.CLOSEST, wp.TextureFilterMode.LINEAR):
+            # CLOSEST rounds the LOD to a level, so avoid ties that texture hardware may break either way
+            if mip_filter_mode == wp.TextureFilterMode.CLOSEST:
+                lods = (0.0, 0.4, 0.6, 1.25, 2.0, 2.75)
+            else:
+                lods = (0.0, 0.5, 1.25, 2.0, 2.75)
             with test.subTest(tex_type=tex_type.__name__, mip_filter_mode=mip_filter_mode):
                 results = []
                 for target in ("cpu", device):
