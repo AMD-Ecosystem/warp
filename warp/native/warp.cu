@@ -5663,7 +5663,7 @@ bool wp_cuda_set_kernel_cluster_attrs(void* kernel, int cx, int cy, int cz)
         return false;
 
 #if WP_ENABLE_HIP
-    // AMD GPUs have no thread block clusters; launches run unclustered
+    // Warp launches no thread block clusters on AMD GPUs; kernels run unclustered
     return true;
 #else
     int total = cx * cy * cz;
@@ -5690,7 +5690,7 @@ int wp_cuda_get_max_cluster_dim(void* context, void* kernel, int block_dim, int 
         return 1;
 
 #if WP_ENABLE_HIP
-    // AMD GPUs have no thread block clusters
+    // Warp launches no thread block clusters on AMD GPUs
     return 1;
 #else
     ContextGuard guard(context);
@@ -5792,7 +5792,7 @@ size_t wp_cuda_launch_kernel(
         cluster_dim = 1;
     }
 #if WP_ENABLE_HIP
-    // AMD GPUs have no thread block clusters
+    // Warp launches no thread block clusters on AMD GPUs
     cluster_dim = 1;
 #else
     if (cluster_dim > 1) {

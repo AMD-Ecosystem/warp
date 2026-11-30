@@ -3036,7 +3036,7 @@ class ModuleExec:
                 # config changed between load and first launch.
                 compile_arch = self.compile_arch
                 if self.device.is_hip:
-                    # AMD GPUs have no thread block clusters: run unclustered, as on NVIDIA GPUs before sm_90
+                    # Warp launches no thread block clusters on AMD GPUs: run unclustered, as on NVIDIA GPUs before sm_90
                     status = "ignored"
                 else:
                     status = _cluster_dim_target_status(self.device.arch, compile_arch)
