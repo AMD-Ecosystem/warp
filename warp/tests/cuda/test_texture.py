@@ -2793,6 +2793,16 @@ def test_texture2d_mipmap_rejects_copy(test, device):
         tex.copy_to(np.zeros_like(data))
 
 
+def test_texture2d_mipmap_copy_with_plain_texture(test, device):
+    data = np.zeros((8, 8), dtype=np.float32)
+    plain = wp.Texture2D(data=data, device=device)
+    mipmapped = wp.Texture2D(data=data, num_mip_levels=2, device=device)
+    with test.assertRaisesRegex(RuntimeError, "non-mipmapped"):
+        plain.copy_from(mipmapped)
+    with test.assertRaisesRegex(RuntimeError, "non-mipmapped"):
+        plain.copy_to(mipmapped)
+
+
 def test_texture_mipmap_matches_cpu(test, device):
     """Sampling a mipmapped texture between and at mip levels gives the CPU texture's result."""
     rng = np.random.default_rng(7)
@@ -3179,6 +3189,12 @@ add_function_test(
     "test_texture_mipmap_invalid_levels",
     test_texture_mipmap_invalid_levels,
     devices=all_devices,
+)
+add_function_test(
+    TestTexture,
+    "test_texture2d_mipmap_copy_with_plain_texture",
+    test_texture2d_mipmap_copy_with_plain_texture,
+    devices=cuda_devices,
 )
 add_function_test(TestTexture, "test_texture_mipmap_matches_cpu", test_texture_mipmap_matches_cpu, devices=cuda_devices)
 

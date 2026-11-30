@@ -607,6 +607,8 @@ class Texture:
         if self.device.is_cuda:
             if isinstance(src, Texture):
                 if src.device == self.device:
+                    if src._is_mipmapped:
+                        raise RuntimeError("cuda_array is currently limited to non-mipmapped CUDA textures.")
                     src_memory_type = MemoryType.ARRAY
                     src_handle = src._array_handle
                     src_pitch = 0  # ignored
@@ -701,6 +703,8 @@ class Texture:
         if self.device.is_cuda:
             if isinstance(dst, Texture):
                 if dst.device == self.device:
+                    if dst._is_mipmapped:
+                        raise RuntimeError("cuda_array is currently limited to non-mipmapped CUDA textures.")
                     dst_memory_type = MemoryType.ARRAY
                     dst_handle = dst._array_handle
                     dst_pitch = 0  # ignored
