@@ -86,7 +86,7 @@ endfunction()
 # This build compiles for NVIDIA GPUs and CPUs only. On a host with ROCm and no CUDA Toolkit, stop with a
 # message pointing at build_lib.py, which builds Warp for AMD GPUs, instead of failing to find a CUDA compiler.
 function(warp_check_rocm_only_host)
-    if(CMAKE_CUDA_COMPILER)
+    if(CMAKE_CUDA_COMPILER OR NOT "$ENV{CUDACXX}" STREQUAL "")
         return()
     endif()
     find_program(_warp_nvcc nvcc HINTS "${CUDAToolkit_ROOT}/bin")
