@@ -1092,6 +1092,11 @@ class Texture:
                 "cuda_texture is only supported for CUDA textures. Use id for a device-independent handle."
             )
         Texture._require_texture_hardware(self.device, "cuda_texture", self._ndim)
+        if self.device.is_hip and self._tex_handle & 1:
+            raise RuntimeError(
+                f"cuda_texture is not available for this texture on {self.device}: its mipmap levels could not be "
+                "created in texture hardware, so it is sampled in software"
+            )
         return self._tex_handle
 
     @property
