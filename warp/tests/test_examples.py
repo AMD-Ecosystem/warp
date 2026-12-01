@@ -276,6 +276,8 @@ add_example_test(
     devices=test_devices,
     test_options={"usd_required": True, "headless": True},
     test_options_cpu={"train_iters": 2},
+    # On MI250X the full run takes 525 to 590 s while the parallel test runner shares the GPU
+    test_options_cuda={"test_timeout": 1200} if any(wp.get_device(d).is_hip for d in test_devices) else {},
 )
 add_example_test(
     TestOptimExamples,
