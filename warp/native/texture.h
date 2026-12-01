@@ -691,8 +691,12 @@ template <typename T> __device__ T tex3DLod(unsigned long long texObj, float x, 
 #if defined(WP_TEXTURE_HW_SAMPLING) && !defined(__gfx90a__)
 #define WP_TEXTURE_HW_SAMPLING_3D 1
 #endif
-// On Windows, where the HIP runtime may be unable to create mipmapped arrays, a mipmapped texture on a GPU with image
-// support can be kept in device memory and sampled in software too; its handle is then tagged in its lowest bit
+// On Windows, where the HIP runtime may be unable to create mipmapped arrays, and on gfx90a, where HIP's mipmapped
+// arrays sample wrong values, a mipmapped texture on a GPU with image support can be kept in device memory and sampled
+// in software too; its handle is then tagged in its lowest bit
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx90a__) && !defined(WP_TEXTURE_SOFTWARE_FALLBACK)
+#define WP_TEXTURE_SOFTWARE_FALLBACK 1
+#endif
 #if defined(__HIP_DEVICE_COMPILE__) && defined(WP_TEXTURE_SOFTWARE_FALLBACK)
 #define WP_TEXTURE_SOFTWARE_TAGGED(handle) (((handle) & 1ull) != 0)
 #define WP_TEXTURE_SOFTWARE_HANDLE(handle) ((handle) & ~1ull)
