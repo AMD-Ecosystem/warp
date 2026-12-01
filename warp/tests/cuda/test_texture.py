@@ -2686,6 +2686,81 @@ def sample_texture2d_mipmap_float(
     output[i, j] = wp.texture_sample(tex, wp.vec2f(u, v), dtype=float, lod=lod)
 
 
+@wp.kernel
+def sample_texture1d_f_with_lod(
+    tex: wp.Texture1D, plain: wp.array(dtype=float), with_lod: wp.array(dtype=float), width: int, lod: float
+):
+    tid = wp.tid()
+    u = (wp.float(tid) + 0.25) / wp.float(width)
+    plain[tid] = wp.texture_sample(tex, u, dtype=float)
+    with_lod[tid] = wp.texture_sample(tex, u, dtype=float, lod=lod)
+
+
+@wp.kernel
+def sample_texture1d_v2_with_lod(
+    tex: wp.Texture1D, plain: wp.array(dtype=wp.vec2f), with_lod: wp.array(dtype=wp.vec2f), width: int, lod: float
+):
+    tid = wp.tid()
+    u = (wp.float(tid) + 0.25) / wp.float(width)
+    plain[tid] = wp.texture_sample(tex, u, dtype=wp.vec2f)
+    with_lod[tid] = wp.texture_sample(tex, u, dtype=wp.vec2f, lod=lod)
+
+
+@wp.kernel
+def sample_texture1d_v4_with_lod(
+    tex: wp.Texture1D, plain: wp.array(dtype=wp.vec4f), with_lod: wp.array(dtype=wp.vec4f), width: int, lod: float
+):
+    tid = wp.tid()
+    u = (wp.float(tid) + 0.25) / wp.float(width)
+    plain[tid] = wp.texture_sample(tex, u, dtype=wp.vec4f)
+    with_lod[tid] = wp.texture_sample(tex, u, dtype=wp.vec4f, lod=lod)
+
+
+@wp.kernel
+def sample_texture2d_f_with_lod(
+    tex: wp.Texture2D,
+    plain: wp.array2d(dtype=float),
+    with_lod: wp.array2d(dtype=float),
+    width: int,
+    height: int,
+    lod: float,
+):
+    i, j = wp.tid()
+    uv = wp.vec2f((wp.float(j) + 0.25) / wp.float(width), (wp.float(i) + 0.75) / wp.float(height))
+    plain[i, j] = wp.texture_sample(tex, uv, dtype=float)
+    with_lod[i, j] = wp.texture_sample(tex, uv, dtype=float, lod=lod)
+
+
+@wp.kernel
+def sample_texture2d_v2_with_lod(
+    tex: wp.Texture2D,
+    plain: wp.array2d(dtype=wp.vec2f),
+    with_lod: wp.array2d(dtype=wp.vec2f),
+    width: int,
+    height: int,
+    lod: float,
+):
+    i, j = wp.tid()
+    uv = wp.vec2f((wp.float(j) + 0.25) / wp.float(width), (wp.float(i) + 0.75) / wp.float(height))
+    plain[i, j] = wp.texture_sample(tex, uv, dtype=wp.vec2f)
+    with_lod[i, j] = wp.texture_sample(tex, uv, dtype=wp.vec2f, lod=lod)
+
+
+@wp.kernel
+def sample_texture2d_v4_with_lod(
+    tex: wp.Texture2D,
+    plain: wp.array2d(dtype=wp.vec4f),
+    with_lod: wp.array2d(dtype=wp.vec4f),
+    width: int,
+    height: int,
+    lod: float,
+):
+    i, j = wp.tid()
+    uv = wp.vec2f((wp.float(j) + 0.25) / wp.float(width), (wp.float(i) + 0.75) / wp.float(height))
+    plain[i, j] = wp.texture_sample(tex, uv, dtype=wp.vec4f)
+    with_lod[i, j] = wp.texture_sample(tex, uv, dtype=wp.vec4f, lod=lod)
+
+
 def test_texture2d_mipmap_full_chain(test, device):
     """A texture created with num_mip_levels=0 should expose the full chain down to 1x1."""
     width = height = 16
@@ -2852,6 +2927,37 @@ def test_texture_mipmap_matches_cpu(test, device):
                     results.append(np.stack(out))
                 # texture hardware interpolates with reduced-precision weights
                 np.testing.assert_allclose(results[1], results[0], atol=1e-2)
+
+
+def test_texture_lod_ignored_without_mipmaps(test, device):
+    """Sampling a texture created with a single mip level ignores ``lod``."""
+    rng = np.random.default_rng(11)
+    width, height = 16, 8
+    dtypes = {1: float, 2: wp.vec2f, 4: wp.vec4f}
+    kernels_1d = {1: sample_texture1d_f_with_lod, 2: sample_texture1d_v2_with_lod, 4: sample_texture1d_v4_with_lod}
+    kernels_2d = {1: sample_texture2d_f_with_lod, 2: sample_texture2d_v2_with_lod, 4: sample_texture2d_v4_with_lod}
+    for num_channels in (1, 2, 4):
+        shape_1d = (width,) if num_channels == 1 else (width, num_channels)
+        shape_2d = (height, width) if num_channels == 1 else (height, width, num_channels)
+        cases = (
+            (wp.Texture1D, rng.random(shape_1d, dtype=np.float32), kernels_1d[num_channels], (width,), [width]),
+            (
+                wp.Texture2D,
+                rng.random(shape_2d, dtype=np.float32),
+                kernels_2d[num_channels],
+                (height, width),
+                [width, height],
+            ),
+        )
+        for tex_type, data, kernel, dim, sizes in cases:
+            tex = tex_type(data, filter_mode=wp.TextureFilterMode.LINEAR, device=device)
+            test.assertFalse(tex.is_mipmapped)
+            for lod in (0.0, 1.5):
+                with test.subTest(tex_type=tex_type.__name__, num_channels=num_channels, lod=lod):
+                    plain = wp.zeros(dim, dtype=dtypes[num_channels], device=device)
+                    with_lod = wp.zeros(dim, dtype=dtypes[num_channels], device=device)
+                    wp.launch(kernel, dim=dim, inputs=[tex, plain, with_lod, *sizes, lod], device=device)
+                    np.testing.assert_allclose(with_lod.numpy(), plain.numpy(), rtol=0.0, atol=1e-6)
 
 
 def test_texture_mipmap_invalid_levels(test, device):
@@ -3201,6 +3307,12 @@ add_function_test(
     devices=cuda_devices,
 )
 add_function_test(TestTexture, "test_texture_mipmap_matches_cpu", test_texture_mipmap_matches_cpu, devices=cuda_devices)
+add_function_test(
+    TestTexture,
+    "test_texture_lod_ignored_without_mipmaps",
+    test_texture_lod_ignored_without_mipmaps,
+    devices=all_devices,
+)
 
 
 if __name__ == "__main__":

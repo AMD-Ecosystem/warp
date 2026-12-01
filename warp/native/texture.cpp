@@ -204,9 +204,9 @@ uint64_t wp_texture_create_device(
     if (num_mip_levels > 1) {
         CUmipmappedArray mipmap_array = NULL;
 #if WP_ENABLE_HIP
-        // HIP's mipmapped arrays sample wrong values on gfx90a (misplaced levels, constant tex1DLod/tex2DLod results),
-        // so its mipmapped textures are sampled in software like its 3D textures (WP_TEXTURE_SOFTWARE_FALLBACK in
-        // texture.h)
+        // gfx90a has no image sample instruction with an explicit level of detail (HIP's tex1DLod/tex2DLod compile to
+        // nothing for it), so its mipmapped textures are sampled in software like its 3D textures
+        // (WP_TEXTURE_SOFTWARE_FALLBACK in texture.h)
         if (strncmp(wp_cuda_device_get_arch_name(wp_cuda_context_get_device_ordinal(context)), "gfx90a", 6) == 0)
             return wp_texture_software_create(context, ndim, shape, num_channels, dtype, num_mip_levels);
 #endif

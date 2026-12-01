@@ -691,9 +691,18 @@ template <typename T> __device__ T tex3DLod(unsigned long long texObj, float x, 
 #if defined(WP_TEXTURE_HW_SAMPLING) && !defined(__gfx90a__)
 #define WP_TEXTURE_HW_SAMPLING_3D 1
 #endif
-// On Windows, where the HIP runtime may be unable to create mipmapped arrays, and on gfx90a, where HIP's mipmapped
-// arrays sample wrong values, a mipmapped texture on a GPU with image support can be kept in device memory and sampled
-// in software too; its handle is then tagged in its lowest bit
+// gfx90a has no image sample instruction with an explicit level of detail (HIP's tex1DLod/tex2DLod compile to nothing
+// for it), so its 1D and 2D hardware textures have a single mip level, which ignores lod, and are sampled without one
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx90a__)
+#define WP_TEX1D_LOD(T, obj, u, lod) tex1D<T>(obj, u)
+#define WP_TEX2D_LOD(T, obj, u, v, lod) tex2D<T>(obj, u, v)
+#else
+#define WP_TEX1D_LOD(T, obj, u, lod) tex1DLod<T>(obj, u, lod)
+#define WP_TEX2D_LOD(T, obj, u, v, lod) tex2DLod<T>(obj, u, v, lod)
+#endif
+// On Windows, where the HIP runtime may be unable to create mipmapped arrays, and on gfx90a, which cannot sample them
+// in hardware, a mipmapped texture on a GPU with image support can be kept in device memory and sampled in software
+// too; its handle is then tagged in its lowest bit
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx90a__) && !defined(WP_TEXTURE_SOFTWARE_FALLBACK)
 #define WP_TEXTURE_SOFTWARE_FALLBACK 1
 #endif
@@ -726,7 +735,7 @@ template <> struct texture_sample_helper<float> {
         if (!WP_TEXTURE_SOFTWARE_TAGGED(tex.tex)) {
             if (lod < 0.0f)
                 return tex1D<float>(WP_TEXTURE_OBJECT(tex.tex), u);
-            return tex1DLod<float>(WP_TEXTURE_OBJECT(tex.tex), u, lod);
+            return WP_TEX1D_LOD(float, WP_TEXTURE_OBJECT(tex.tex), u, lod);
         }
 #endif
         if (tex.tex == 0)
@@ -749,7 +758,7 @@ template <> struct texture_sample_helper<float> {
         if (!WP_TEXTURE_SOFTWARE_TAGGED(tex.tex)) {
             if (lod < 0.0f)
                 return tex2D<float>(WP_TEXTURE_OBJECT(tex.tex), u, v);
-            return tex2DLod<float>(WP_TEXTURE_OBJECT(tex.tex), u, v, lod);
+            return WP_TEX2D_LOD(float, WP_TEXTURE_OBJECT(tex.tex), u, v, lod);
         }
 #endif
         if (tex.tex == 0)
@@ -798,7 +807,7 @@ template <> struct texture_sample_helper<vec2f> {
 #if WP_TEXTURE_HW_SAMPLING
         if (!WP_TEXTURE_SOFTWARE_TAGGED(tex.tex)) {
             float2 val = (lod < 0.0f) ? tex1D<float2>(WP_TEXTURE_OBJECT(tex.tex), u)
-                                      : tex1DLod<float2>(WP_TEXTURE_OBJECT(tex.tex), u, lod);
+                                      : WP_TEX1D_LOD(float2, WP_TEXTURE_OBJECT(tex.tex), u, lod);
             return vec2f(val.x, val.y);
         }
 #endif
@@ -823,7 +832,7 @@ template <> struct texture_sample_helper<vec2f> {
 #if WP_TEXTURE_HW_SAMPLING
         if (!WP_TEXTURE_SOFTWARE_TAGGED(tex.tex)) {
             float2 val = (lod < 0.0f) ? tex2D<float2>(WP_TEXTURE_OBJECT(tex.tex), u, v)
-                                      : tex2DLod<float2>(WP_TEXTURE_OBJECT(tex.tex), u, v, lod);
+                                      : WP_TEX2D_LOD(float2, WP_TEXTURE_OBJECT(tex.tex), u, v, lod);
             return vec2f(val.x, val.y);
         }
 #endif
@@ -878,7 +887,7 @@ template <> struct texture_sample_helper<vec4f> {
 #if WP_TEXTURE_HW_SAMPLING
         if (!WP_TEXTURE_SOFTWARE_TAGGED(tex.tex)) {
             float4 val = (lod < 0.0f) ? tex1D<float4>(WP_TEXTURE_OBJECT(tex.tex), u)
-                                      : tex1DLod<float4>(WP_TEXTURE_OBJECT(tex.tex), u, lod);
+                                      : WP_TEX1D_LOD(float4, WP_TEXTURE_OBJECT(tex.tex), u, lod);
             return vec4f(val.x, val.y, val.z, val.w);
         }
 #endif
@@ -907,7 +916,7 @@ template <> struct texture_sample_helper<vec4f> {
 #if WP_TEXTURE_HW_SAMPLING
         if (!WP_TEXTURE_SOFTWARE_TAGGED(tex.tex)) {
             float4 val = (lod < 0.0f) ? tex2D<float4>(WP_TEXTURE_OBJECT(tex.tex), u, v)
-                                      : tex2DLod<float4>(WP_TEXTURE_OBJECT(tex.tex), u, v, lod);
+                                      : WP_TEX2D_LOD(float4, WP_TEXTURE_OBJECT(tex.tex), u, v, lod);
             return vec4f(val.x, val.y, val.z, val.w);
         }
 #endif
