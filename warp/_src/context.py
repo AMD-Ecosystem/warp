@@ -5059,7 +5059,7 @@ class Device:
 
         if self.is_cuda and other.is_cuda:
             if other.is_mempool_enabled:
-                return is_mempool_access_enabled(other, self)
+                return _is_mempool_allocator_access_enabled(other, self)
             return is_peer_access_enabled(other, self)
 
         return False
@@ -6642,6 +6642,8 @@ class Runtime:
             self.core.wp_cuda_toolkit_version.restype = ctypes.c_int
             self.core.wp_hip_runtime_version.argtypes = None
             self.core.wp_hip_runtime_version.restype = ctypes.c_int
+            self.core.wp_hip_set_alloc_cache_enabled.argtypes = [ctypes.c_int]
+            self.core.wp_hip_set_alloc_cache_enabled.restype = None
             self.core.wp_cuda_driver_is_initialized.argtypes = None
             self.core.wp_cuda_driver_is_initialized.restype = ctypes.c_bool
 
@@ -7201,6 +7203,10 @@ class Runtime:
         self.is_cuda_compatibility_enabled = bool(self.core.wp_is_cuda_compatibility_enabled())
         # GPU support is HIP (AMD GPUs, which Warp exposes as CUDA devices) rather than CUDA
         self.is_hip = self.is_cuda_enabled and bool(self.core.wp_is_hip_enabled())
+        # whether memory-pool allocations outside graph capture come from Warp's cache of hipMalloc blocks
+        self.is_hip_alloc_cache_enabled = self.is_hip and bool(warp.config.enable_hip_alloc_cache)
+        if self.is_hip:
+            self.core.wp_hip_set_alloc_cache_enabled(int(self.is_hip_alloc_cache_enabled))
 
         self.toolkit_version = None  # CTK version used to build the core lib
         self.driver_version = None  # installed driver version
@@ -8163,6 +8169,9 @@ def set_mempool_release_threshold(device: DeviceLike, threshold: int | float) ->
     half of the device's physical memory.  Greater values are interpreted as an absolute number of bytes.
     For example, 1024**3 means one GiB of memory.
 
+    On AMD GPUs with :attr:`warp.config.enable_hip_alloc_cache` set, the threshold also limits the memory
+    that Warp's allocation cache keeps at synchronization. See :ref:`hip_alloc_cache`.
+
     Parameters:
         device: The :class:`~warp._src.context.Device` or device identifier
           for which the operation is to be performed.
@@ -8432,6 +8441,15 @@ def is_mempool_access_enabled(target_device: DeviceLike, peer_device: DeviceLike
     return enabled
 
 
+def _is_mempool_allocator_access_enabled(target_device: Device, peer_device: Device) -> bool:
+    """Check if ``peer_device`` can access memory from the memory pool allocator of ``target_device``."""
+
+    if runtime.is_hip_alloc_cache_enabled:
+        # outside graph capture the allocator returns hipMalloc blocks, which follow peer access
+        return is_peer_access_enabled(target_device, peer_device)
+    return is_mempool_access_enabled(target_device, peer_device)
+
+
 def _set_cached_mempool_access_enabled(target_device: Device, peer_device: Device, enable: bool) -> None:
     if target_device.is_cuda and peer_device.is_cuda and target_device != peer_device:
         runtime.cuda_mempool_access_enabled[_mempool_access_cache_key(target_device, peer_device)] = enable
@@ -8442,6 +8460,10 @@ def set_mempool_access_enabled(target_device: DeviceLike, peer_device: DeviceLik
 
     This applies to memory allocated using CUDA pooled allocators.  For memory allocated using
     default CUDA allocators, use :func:`set_peer_access_enabled()`.
+
+    On AMD GPUs with :attr:`warp.config.enable_hip_alloc_cache` set, enabling memory pool access
+    also enables peer access from ``peer_device`` to ``target_device``, which the cached
+    allocations require.
     """
 
     init()
@@ -8475,6 +8497,9 @@ def set_mempool_access_enabled(target_device: DeviceLike, peer_device: DeviceLik
         raise RuntimeError(f"Failed to {action} memory pool access from device {peer_device} to device {target_device}")
 
     _set_cached_mempool_access_enabled(target_device, peer_device, enable)
+
+    if enable and runtime.is_hip_alloc_cache_enabled:
+        set_peer_access_enabled(target_device, peer_device, True)
 
 
 def get_stream(device: DeviceLike = None) -> Stream:
@@ -9287,7 +9312,7 @@ def _classify_single_array_access_from_device(value: warp.array, device: Device)
                 # is_mempool_access_enabled() checks Warp's/default device pool. Externally wrapped or custom
                 # mempool pointers may come from another pool whose access flags Warp did not query.
                 return _ArrayAccessStatus.UNKNOWN
-            if is_mempool_access_enabled(value_device, device):
+            if _is_mempool_allocator_access_enabled(value_device, device):
                 return _ArrayAccessStatus.ACCESSIBLE
             return _ArrayAccessStatus.INACCESSIBLE
         if memory_kind == MemoryKind.CUDA_DEVICE:

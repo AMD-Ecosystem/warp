@@ -275,6 +275,31 @@ If mempool access is not supported, you will need to pre-allocate the arrays inv
 
 This is due to a limitation in CUDA, which we envision being fixed in the future.
 
+.. _hip_alloc_cache:
+
+Memory Pool Allocators on AMD GPUs
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+On AMD GPUs, the HIP memory pool returns freed memory to the driver at the next synchronization regardless of its release threshold, so programs that allocate and free large arrays on every iteration pay for that release on every iteration. To avoid this, Warp keeps a cache of device memory blocks on AMD GPUs. When memory pools are enabled, arrays and temporary buffers allocated outside of graph capture come from the cache, and freed blocks return to it. A freed block is reused only by later allocations on the stream where it was freed. Allocations made during graph capture still come from the HIP memory pool.
+
+The cache is controlled by :attr:`warp.config.enable_hip_alloc_cache`, which must be set before :func:`wp.init() <warp.init>` is called:
+
+.. code:: python
+
+    import warp as wp
+
+    wp.config.enable_hip_alloc_cache = False
+    wp.init()
+
+Setting the ``WARP_ENABLE_HIP_ALLOC_CACHE`` environment variable to ``0`` changes the default to ``False``. With the cache disabled, allocations come from the HIP memory pool as described above.
+
+With the cache enabled:
+
+- Cached blocks are regular device allocations, not memory pool allocations. The HIP memory pool's own statistics no longer include Warp arrays, but :func:`wp.get_mempool_used_mem_current() <warp.get_mempool_used_mem_current>` and :func:`wp.get_mempool_used_mem_high() <warp.get_mempool_used_mem_high>` count both the cache's blocks in use and the memory pool.
+- :func:`wp.set_mempool_release_threshold() <warp.set_mempool_release_threshold>` sets how much memory the cache keeps, counting blocks in use and cached blocks; cached blocks beyond the threshold are freed at the next device synchronization. The default threshold is the device's total memory. The function also sets the HIP memory pool's release threshold, which then applies only to allocations made during graph capture. When an allocation runs out of memory while no graph capture is in progress, Warp frees all cached blocks and tries once more.
+- :func:`wp.set_mempool_access_enabled() <warp.set_mempool_access_enabled>` also enables :ref:`peer access<peer_access>` from the peer device, because another device can access cached blocks only through peer access.
+- An allocation that runs out of memory during graph capture cannot be recovered on current ROCm releases: the memory pool keeps part of the failed allocation for the rest of the process (`ROCm/rocm-systems#17242 <https://github.com/ROCm/rocm-systems/issues/17242>`_).
+
 
 .. _custom_allocators:
 

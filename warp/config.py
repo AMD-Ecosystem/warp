@@ -14,6 +14,7 @@ setting documentation for details.
 For information on module-level and kernel-level settings, see :doc:`/user_guide/configuration`.
 """
 
+import os as _os
 import sys as _sys
 import types as _types
 from enum import IntEnum as _IntEnum
@@ -390,6 +391,19 @@ Only affects systems with CUDA driver versions below 12.3.
 
 enable_mempools_at_init: bool = True
 """Enable CUDA memory pools during device initialization when supported."""
+
+_hip_alloc_cache_env = _os.environ.get("WARP_ENABLE_HIP_ALLOC_CACHE", "1")
+enable_hip_alloc_cache: bool = _hip_alloc_cache_env.lower() not in ("0", "false", "off", "no")
+"""Cache device memory allocations on AMD GPUs.
+
+When enabled, memory-pool allocations that Warp makes outside of graph capture on AMD GPUs are
+served from a cache of device memory blocks that Warp keeps after they are freed, instead of
+from the HIP memory pool. See :ref:`hip_alloc_cache`. This setting has no effect on NVIDIA GPUs.
+
+Defaults to ``True``, unless the ``WARP_ENABLE_HIP_ALLOC_CACHE`` environment variable is set
+to ``0``, ``false``, ``off``, or ``no``. The setting is read when :func:`warp.init` is called;
+changing it afterwards has no effect.
+"""
 
 track_memory: bool = False
 """Enable tracking of memory allocations at initialization.

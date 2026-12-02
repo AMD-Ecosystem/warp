@@ -1077,6 +1077,7 @@ void wp_array_fill_device(void* context, void* arr, int arr_type, const void* va
 WP_API int wp_cuda_driver_version() { return 0; }
 WP_API int wp_cuda_toolkit_version() { return 0; }
 WP_API int wp_hip_runtime_version() { return 0; }
+WP_API void wp_hip_set_alloc_cache_enabled(int enable) { }
 
 WP_API bool wp_cuda_driver_is_initialized() { return false; }
 

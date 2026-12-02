@@ -656,6 +656,223 @@ static bool capturable_tmp_alloc(void* context, const void* data, size_t size, v
     return true;
 }
 
+#if WP_ENABLE_HIP
+// Caching allocator for HIP devices.
+//
+// HIP's default memory pool returns freed memory to the driver at the next synchronization regardless of
+// hipMemPoolAttrReleaseThreshold, so code that allocates and frees large temporaries every step pays for the
+// release every step. Stream-ordered allocations outside graph capture are therefore served from a cache of
+// hipMalloc blocks. A block freed on stream S is reused only by later allocations on S, which stream order makes
+// safe. Allocations on a capturing stream keep the pool path and its graph memory nodes.
+//
+// A cache miss calls hipMalloc in relaxed capture mode, which is legal while another stream captures. hipFree
+// synchronizes, so cached blocks are only released while no capture is registered with Warp: beyond the release
+// threshold at context synchronization, all of them when hipMalloc runs out of memory (the allocation is then
+// retried once), and a stream's blocks when the stream is unregistered (during a capture they are set aside until
+// the next synchronization).
+
+struct AllocCache {
+    // (stream freed on, size) -> block; stream NULL: set aside for the next release
+    std::multimap<std::pair<CUstream, size_t>, void*> free_blocks;
+    std::unordered_map<void*, size_t> blocks;  // size of every block the cache owns, live or free
+    uint64_t cached_bytes = 0;  // bytes in free_blocks
+    uint64_t live_bytes = 0;  // bytes handed out and not freed
+    uint64_t used_high = 0;  // high-water mark of memory pool usage plus live_bytes
+    uint64_t threshold = 0;  // bytes (live and cached) to keep at synchronization
+};
+
+static bool g_alloc_cache_enabled = true;
+
+// never destroyed: Python may free arrays after static destructors have run at exit
+static std::unordered_map<int, AllocCache>& g_alloc_caches = *new std::unordered_map<int, AllocCache>;  // by ordinal
+static std::recursive_mutex& g_alloc_cache_mutex = *new std::recursive_mutex;
+
+static AllocCache& alloc_cache_get(int ordinal)
+{
+    auto it = g_alloc_caches.find(ordinal);
+    if (it != g_alloc_caches.end())
+        return it->second;
+
+    AllocCache& cache = g_alloc_caches[ordinal];
+    size_t total = 0;
+    cache.threshold = check_cuda(hipDeviceTotalMem(&total, g_devices[ordinal].device)) ? total : UINT64_MAX;
+    return cache;
+}
+
+static inline size_t alloc_cache_round(size_t size)
+{
+    const size_t small = 512, large = size_t(2) << 20;
+    if (size < (size_t(1) << 20))
+        return size < small ? small : (size + small - 1) / small * small;
+    return (size + large - 1) / large * large;
+}
+
+static uint64_t mempool_used_mem(int ordinal)
+{
+    cudaMemPool_t pool;
+    uint64_t used = 0;
+    if (check_cuda(cudaDeviceGetDefaultMemPool(&pool, ordinal)))
+        check_cuda(cudaMemPoolGetAttribute(pool, cudaMemPoolAttrUsedMemCurrent, &used));
+    return used;
+}
+
+// update the high-water mark after Warp's memory usage on the device grew
+static void alloc_cache_note_usage(int ordinal)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_alloc_cache_mutex);
+    AllocCache& cache = alloc_cache_get(ordinal);
+    cache.used_high = std::max(cache.used_high, mempool_used_mem(ordinal) + cache.live_bytes);
+}
+
+// make `stream` wait for the device's other streams known to Warp, the ordering a free on the legacy null stream
+// gives (Warp's streams are blocking)
+static void order_after_device_streams(CUstream stream)
+{
+    hipDevice_t device;
+    if (hipStreamGetDevice(stream, &device) != hipSuccess)
+        return;
+
+    for (const auto& kv : g_streams) {
+        hipDevice_t other_device;
+        if (kv.first != stream && hipStreamGetDevice(kv.first, &other_device) == hipSuccess && other_device == device) {
+            check_cu(cuEventRecord_f(kv.second.cached_event, kv.first));
+            check_cu(cuStreamWaitEvent_f(stream, kv.second.cached_event, CU_EVENT_WAIT_DEFAULT));
+        }
+    }
+}
+
+// free cached blocks, largest first, until live and cached bytes fit in keep_bytes; blocks set aside for release
+// are always freed, and with `stream` all of that stream's blocks are freed instead
+static void alloc_cache_release(AllocCache& cache, uint64_t keep_bytes, CUstream stream = NULL)
+{
+    if (!g_captures.empty())
+        return;
+
+    std::vector<std::multimap<std::pair<CUstream, size_t>, void*>::iterator> order;
+    for (auto it = cache.free_blocks.begin(); it != cache.free_blocks.end(); ++it) {
+        if (!stream || it->first.first == stream)
+            order.push_back(it);
+    }
+    std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) {
+        bool a_aside = a->first.first == NULL, b_aside = b->first.first == NULL;
+        return a_aside != b_aside ? a_aside : a->first.second > b->first.second;
+    });
+
+    bool synchronized = false;
+    for (auto it : order) {
+        if (!stream && it->first.first != NULL && cache.live_bytes + cache.cached_bytes <= keep_bytes)
+            break;
+        if (!synchronized) {
+            // queued work on the block's stream may still use it
+            check_cu(cuCtxSynchronize_f());
+            synchronized = true;
+        }
+        void* ptr = it->second;
+        check_cuda(hipFree(ptr));
+        cache.cached_bytes -= it->first.second;
+        cache.blocks.erase(ptr);
+        cache.free_blocks.erase(it);
+    }
+}
+
+static hipError_t alloc_cache_hip_malloc(void** ptr, size_t size)
+{
+    // hipMalloc while a capture is active is legal only in relaxed mode, and the cache cannot see captures that
+    // were not registered with Warp
+    hipStreamCaptureMode mode = hipStreamCaptureModeRelaxed;
+    check_cuda(hipThreadExchangeStreamCaptureMode(&mode));
+    hipError_t res = hipMalloc(ptr, size);
+    check_cuda(hipThreadExchangeStreamCaptureMode(&mode));
+    return res;
+}
+
+// a stream-ordered allocation on a stream that is not capturing
+static void* alloc_cache_alloc(int ordinal, CUstream stream, size_t size)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_alloc_cache_mutex);
+    AllocCache& cache = alloc_cache_get(ordinal);
+
+    void* ptr = NULL;
+    size_t block_size = size;
+    auto it = cache.free_blocks.lower_bound(std::make_pair(stream, size));
+    if (it != cache.free_blocks.end() && it->first.first == stream && it->first.second <= size + size / 8) {
+        ptr = it->second;
+        block_size = it->first.second;
+        cache.cached_bytes -= block_size;
+        cache.free_blocks.erase(it);
+    } else {
+        hipError_t res = alloc_cache_hip_malloc(&ptr, size);
+        if (res == hipErrorOutOfMemory && cache.cached_bytes > 0 && g_captures.empty()) {
+            (void)hipGetLastError();
+            alloc_cache_release(cache, 0);
+            res = alloc_cache_hip_malloc(&ptr, size);
+        }
+        if (!check_cuda(res)) {
+            (void)hipGetLastError();
+            return NULL;
+        }
+    }
+
+    cache.blocks[ptr] = block_size;
+    cache.live_bytes += block_size;
+    alloc_cache_note_usage(ordinal);
+    return ptr;
+}
+
+// take back a block the cache owns, freed while no capture is active; false if the cache does not own it
+static bool alloc_cache_free(void* context, void* ptr)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_alloc_cache_mutex);
+    auto cache_iter = g_alloc_caches.find(wp_cuda_context_get_device_ordinal(context));
+    if (cache_iter == g_alloc_caches.end())
+        return false;
+    AllocCache& cache = cache_iter->second;
+    auto block_iter = cache.blocks.find(ptr);
+    if (block_iter == cache.blocks.end())
+        return false;
+
+    size_t size = block_iter->second;
+    ContextInfo* context_info = get_context_info(context);
+    CUstream stream = context_info ? context_info->stream : NULL;
+    // with no stream to order its reuse on, the block waits for the next release
+    if (stream)
+        order_after_device_streams(stream);
+    cache.live_bytes -= size;
+    cache.cached_bytes += size;
+    cache.free_blocks.emplace(std::make_pair(stream, size), ptr);
+    return true;
+}
+
+static void alloc_cache_synchronize(void* context)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_alloc_cache_mutex);
+    auto cache_iter = g_alloc_caches.find(wp_cuda_context_get_device_ordinal(context));
+    if (cache_iter != g_alloc_caches.end())
+        alloc_cache_release(cache_iter->second, cache_iter->second.threshold);
+}
+
+// a stream is going away: free its cached blocks, or set them aside for the next release during a capture
+static void alloc_cache_stream_unregister(void* context, CUstream stream)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_alloc_cache_mutex);
+    auto cache_iter = g_alloc_caches.find(wp_cuda_context_get_device_ordinal(context));
+    if (cache_iter == g_alloc_caches.end())
+        return;
+    AllocCache& cache = cache_iter->second;
+
+    if (g_captures.empty()) {
+        ContextGuard guard(context);
+        alloc_cache_release(cache, 0, stream);
+        return;
+    }
+    for (auto it = cache.free_blocks.lower_bound(std::make_pair(stream, size_t(0)));
+         it != cache.free_blocks.end() && it->first.first == stream;) {
+        cache.free_blocks.emplace(std::make_pair(CUstream(NULL), it->first.second), it->second);
+        it = cache.free_blocks.erase(it);
+    }
+}
+#endif
+
 static void deferred_free(void* ptr, void* context, bool is_async)
 {
     FreeInfo free_info;
@@ -679,6 +896,13 @@ static int free_deferred_allocs(void* context = NULL)
             ContextGuard guard(free_info.context);
 
             if (free_info.is_async) {
+#if WP_ENABLE_HIP
+                if (alloc_cache_free(free_info.context, free_info.ptr)) {
+                    ++num_freed_allocs;
+                    it = g_deferred_free_list.erase(it);
+                    continue;
+                }
+#endif
                 // this could be a regular stream-ordered allocation or a graph allocation
                 cudaError_t res = cudaFreeAsync(free_info.ptr, NULL);
                 if (res != cudaSuccess) {
@@ -924,9 +1148,23 @@ void* wp_alloc_device_async(void* context, size_t s, const char* tag)
     CUstream stream = context_info->stream;
 
     void* ptr = NULL;
+#if WP_ENABLE_HIP
+    if (g_alloc_cache_enabled && stream && !wp_cuda_stream_is_capturing(stream)) {
+        int ordinal = wp_cuda_context_get_device_ordinal(context);
+        s = alloc_cache_round(s);
+        ptr = alloc_cache_alloc(ordinal, stream, s);
+        if (g_alloc_tracker.enabled && ptr)
+            g_alloc_tracker.record_alloc(ptr, s, ALLOC_KIND_DEVICE, ordinal, tag);
+        return ptr;
+    }
+#endif
     check_cuda(cudaMallocAsync(&ptr, s, stream));
 
     if (ptr) {
+#if WP_ENABLE_HIP
+        if (g_alloc_cache_enabled)
+            alloc_cache_note_usage(wp_cuda_context_get_device_ordinal(context));
+#endif
         // if the stream is capturing, the allocation requires special handling
         if (wp_cuda_stream_is_capturing(stream)) {
             // check if this is a known capture
@@ -1011,13 +1249,7 @@ static void free_async_after_device_streams(void* context, void* ptr)
         return;
     }
 
-    for (const auto& kv : g_streams) {
-        hipDevice_t other_device;
-        if (kv.first != stream && hipStreamGetDevice(kv.first, &other_device) == hipSuccess && other_device == device) {
-            check_cu(cuEventRecord_f(kv.second.cached_event, kv.first));
-            check_cu(cuStreamWaitEvent_f(stream, kv.second.cached_event, CU_EVENT_WAIT_DEFAULT));
-        }
-    }
+    order_after_device_streams(stream);
     check_cuda(cudaFreeAsync(ptr, stream));
 }
 #endif
@@ -1047,7 +1279,8 @@ void wp_free_device_async(void* context, void* ptr, void** dbg_node_ret)
             // should safely complete.
 #if defined(__HIP_PLATFORM_AMD__)
             // On HIP a free on the null stream keeps the host waiting for queued device work.
-            free_async_after_device_streams(context, ptr);
+            if (!alloc_cache_free(context, ptr))
+                free_async_after_device_streams(context, ptr);
 #else
             check_cuda(cudaFreeAsync(ptr, NULL));
 #endif
@@ -2617,10 +2850,14 @@ int wp_hip_runtime_version()
     int version = 0;
     return hipRuntimeGetVersion(&version) == hipSuccess ? version : 0;
 }
+
+void wp_hip_set_alloc_cache_enabled(int enable) { g_alloc_cache_enabled = enable != 0; }
 #else
 int wp_cuda_toolkit_version() { return CUDA_VERSION; }
 
 int wp_hip_runtime_version() { return 0; }
+
+void wp_hip_set_alloc_cache_enabled(int enable) { (void)enable; }
 #endif
 
 int wp_nvrtc_version()
@@ -2876,6 +3113,12 @@ int wp_cuda_device_set_mempool_release_threshold(int ordinal, uint64_t threshold
         fprintf(stderr, "Warp error: Failed to set memory pool attribute on device %d\n", ordinal);
         return 0;
     }
+#if WP_ENABLE_HIP
+    if (g_alloc_cache_enabled) {
+        std::lock_guard<std::recursive_mutex> lock(g_alloc_cache_mutex);
+        alloc_cache_get(ordinal).threshold = threshold;
+    }
+#endif
 
     return 1;  // success
 }
@@ -2896,6 +3139,12 @@ uint64_t wp_cuda_device_get_mempool_release_threshold(int ordinal)
         return 0;
     }
 
+#if WP_ENABLE_HIP
+    if (g_alloc_cache_enabled) {
+        std::lock_guard<std::recursive_mutex> lock(g_alloc_cache_mutex);
+        return alloc_cache_get(ordinal).threshold;
+    }
+#endif
     uint64_t threshold = 0;
     if (!check_cuda(cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold))) {
         fprintf(stderr, "Warp error: Failed to get memory pool release threshold on device %d\n", ordinal);
@@ -2929,6 +3178,13 @@ uint64_t wp_cuda_device_get_mempool_used_mem_current(int ordinal)
         );
         return 0;
     }
+#if WP_ENABLE_HIP
+    if (g_alloc_cache_enabled) {
+        // the pool does not see the cache's blocks
+        std::lock_guard<std::recursive_mutex> lock(g_alloc_cache_mutex);
+        mem_used += alloc_cache_get(ordinal).live_bytes;
+    }
+#endif
 
     return mem_used;
 }
@@ -2957,6 +3213,13 @@ uint64_t wp_cuda_device_get_mempool_used_mem_high(int ordinal)
         );
         return 0;
     }
+#if WP_ENABLE_HIP
+    if (g_alloc_cache_enabled) {
+        std::lock_guard<std::recursive_mutex> lock(g_alloc_cache_mutex);
+        alloc_cache_note_usage(ordinal);
+        mem_high_water_mark = std::max(mem_high_water_mark, alloc_cache_get(ordinal).used_high);
+    }
+#endif
 
     return mem_high_water_mark;
 }
@@ -3089,6 +3352,10 @@ void wp_cuda_context_synchronize(void* context)
         // ensure deferred asynchronous operations complete
         check_cu(cuCtxSynchronize_f());
     }
+
+#if WP_ENABLE_HIP
+    alloc_cache_synchronize(context);
+#endif
 
     // check_cuda(cudaDeviceGraphMemTrim(wp_cuda_context_get_device_ordinal(context)));
 }
@@ -3485,6 +3752,10 @@ void wp_cuda_stream_unregister(void* context, void* stream)
         return;
 
     CUstream cuda_stream = static_cast<CUstream>(stream);
+
+#if WP_ENABLE_HIP
+    alloc_cache_stream_unregister(context, cuda_stream);
+#endif
 
     StreamInfo* stream_info = get_stream_info(cuda_stream);
     if (stream_info) {
