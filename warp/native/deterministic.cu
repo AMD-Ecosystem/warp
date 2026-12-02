@@ -210,8 +210,9 @@ template <typename T> struct ReduceByKeyOp {
     }
 };
 
-// Reduction of sorted runs whose floating-point result must not change from run to run. CUB's ReduceByKey gives that;
-// rocPRIM's reduce_by_key, behind hipCUB's, does not, so HIP uses rocPRIM's deterministic variant.
+// Reduction of sorted runs whose floating-point result must not change from run to run. rocPRIM's reduce_by_key,
+// behind hipCUB's, does not keep it fixed, so HIP uses rocPRIM's deterministic variant. CUB's ReduceByKey, used on
+// CUDA, does not guarantee it either: its float64 results varied between runs on a V100.
 template <
     typename KeysIn,
     typename UniqueOut,
