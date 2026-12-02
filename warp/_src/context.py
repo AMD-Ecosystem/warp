@@ -12812,6 +12812,24 @@ def copy(
     # are not contiguous, we must use temporary staging buffers for the transfer.
     # TODO: We can skip the staging if device access is enabled.
     if src.device != dest.device:
+        # HIP backs an allocation made during a capture with memory of the capturing stream's device, so a staging
+        # buffer for another device would not be on that device, and launching a graph that copies between it and
+        # pageable host memory crashes.
+        if runtime.is_hip and stream.is_capturing:
+            for staged, other in ((src, dest), (dest, src)):
+                if (
+                    not staged.is_contiguous
+                    and staged.device.is_cuda
+                    and staged.device != stream.device
+                    and other.device.is_cpu
+                    and not getattr(other, "pinned", False)
+                ):
+                    raise RuntimeError(
+                        f"Failed to allocate a staging buffer on {staged.device} during graph capture on "
+                        f"{stream.device}: HIP cannot copy between pageable host memory and an allocation "
+                        "made for another device during the capture"
+                    )
+
         # If the source is not contiguous, make a contiguous copy on the source device.
         if not src.is_contiguous:
             # FIXME: We can't use a temporary CPU allocation during graph capture,

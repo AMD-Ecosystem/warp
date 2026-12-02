@@ -392,6 +392,18 @@ def copy_template(test, src_ctor, dst_ctor, src_device, dst_device, n, params: C
                         # can't allocate CPU staging buffer during capture
                         expected_error_type, expected_error_regex = RuntimeError, r"^Failed to allocate"
 
+            # HIP cannot stage a copy with pageable host memory on a device other than the capturing stream's
+            if expected_error_type is None and stream.device.is_hip:
+                for staged, other in ((src, dst), (dst, src)):
+                    if (
+                        not staged.is_contiguous
+                        and staged.device.is_cuda
+                        and staged.device != stream.device
+                        and other.device.is_cpu
+                        and not getattr(other, "pinned", False)
+                    ):
+                        expected_error_type, expected_error_regex = RuntimeError, r"^Failed to allocate"
+
             # p2p copies and mempool access
             if expected_error_type is None and src_device.is_cuda and dst_device.is_cuda:
                 # If the source is a contiguous mempool allocation or a non-contiguous array
