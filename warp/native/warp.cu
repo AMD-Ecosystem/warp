@@ -675,6 +675,8 @@ struct AllocCache {
     // (stream freed on, size) -> block; stream NULL: set aside for the next release
     std::multimap<std::pair<CUstream, size_t>, void*> free_blocks;
     std::unordered_map<void*, size_t> blocks;  // size of every block the cache owns, live or free
+    std::unordered_map<void*, size_t> offsets;  // offset of a block from its hipMalloc base, when not zero
+    size_t small_misses = 0;  // cache misses for small blocks, to rotate their offsets
     uint64_t cached_bytes = 0;  // bytes in free_blocks
     uint64_t live_bytes = 0;  // bytes handed out and not freed
     uint64_t used_high = 0;  // high-water mark of memory pool usage plus live_bytes
@@ -768,7 +770,13 @@ static void alloc_cache_release(AllocCache& cache, uint64_t keep_bytes, CUstream
             synchronized = true;
         }
         void* ptr = it->second;
-        check_cuda(hipFree(ptr));
+        auto offset_iter = cache.offsets.find(ptr);
+        if (offset_iter != cache.offsets.end()) {
+            check_cuda(hipFree((char*)ptr - offset_iter->second));
+            cache.offsets.erase(offset_iter);
+        } else {
+            check_cuda(hipFree(ptr));
+        }
         cache.cached_bytes -= it->first.second;
         cache.blocks.erase(ptr);
         cache.free_blocks.erase(it);
@@ -801,15 +809,22 @@ static void* alloc_cache_alloc(int ordinal, CUstream stream, size_t size)
         cache.cached_bytes -= block_size;
         cache.free_blocks.erase(it);
     } else {
-        hipError_t res = alloc_cache_hip_malloc(&ptr, size);
+        // hipMalloc starts small blocks at page boundaries, where frequently updated data in different blocks can
+        // map to the same L2 channel; start each small block at one of 16 offsets 256 bytes apart instead
+        size_t offset = size < (size_t(1) << 20) ? cache.small_misses++ % 16 * 256 : 0;
+        hipError_t res = alloc_cache_hip_malloc(&ptr, size + offset);
         if (res == hipErrorOutOfMemory && cache.cached_bytes > 0 && g_captures.empty()) {
             (void)hipGetLastError();
             alloc_cache_release(cache, 0);
-            res = alloc_cache_hip_malloc(&ptr, size);
+            res = alloc_cache_hip_malloc(&ptr, size + offset);
         }
         if (!check_cuda(res)) {
             (void)hipGetLastError();
             return NULL;
+        }
+        if (offset) {
+            ptr = (char*)ptr + offset;
+            cache.offsets[ptr] = offset;
         }
     }
 

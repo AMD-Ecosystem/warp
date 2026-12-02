@@ -187,6 +187,34 @@ def test_used_mem(test, device):
     del c
 
 
+def test_small_blocks(test, device):
+    """Small blocks, which may start past their hipMalloc base, are reused, kept apart and released."""
+    device = wp.get_device(device)
+    hip = hip_runtime()
+    if hip is None:
+        test.skipTest("HIP runtime functions are not reachable through ctypes")
+
+    empty_cache(device)
+    for size in (12, 1000, 80000):
+        a = wp.empty(size, dtype=wp.uint8, device=device)
+        ptr = a.ptr
+        del a
+        b = wp.empty(size, dtype=wp.uint8, device=device)
+        test.assertEqual(b.ptr, ptr)
+        del b
+
+    arrays = [wp.full(1000, i, dtype=wp.int32, device=device) for i in range(32)]
+    for i, a in enumerate(arrays):
+        np.testing.assert_array_equal(a.numpy(), np.full(1000, i, dtype=np.int32))
+    ptrs = [a.ptr for a in arrays]
+    del a, arrays
+    settle(device)
+    test.assertTrue(all(is_allocated(hip, ptr) for ptr in ptrs))
+
+    empty_cache(device)
+    test.assertFalse(any(is_allocated(hip, ptr) for ptr in ptrs))
+
+
 def test_tracked_sizes(test, device):
     """The memory tracker records the requested sizes, not the cache's rounded block sizes."""
     sizes = (1000, 2 * MiB + 4)
@@ -445,6 +473,7 @@ add_cache_test("test_reuse_same_stream", test_reuse_same_stream)
 add_cache_test("test_no_reuse_across_streams", test_no_reuse_across_streams)
 add_cache_test("test_release_over_threshold", test_release_over_threshold)
 add_cache_test("test_used_mem", test_used_mem)
+add_cache_test("test_small_blocks", test_small_blocks)
 add_cache_test("test_tracked_sizes", test_tracked_sizes)
 add_cache_test("test_oom_recovery", test_oom_recovery, check_output=False)
 add_cache_test("test_oom_failure", test_oom_failure, check_output=False)
