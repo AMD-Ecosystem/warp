@@ -68,6 +68,15 @@ def is_integrated(device):
     return value.value != 0
 
 
+def is_allocated(hip, ptr):
+    """Whether ``ptr`` lies in a device allocation this process holds."""
+    base = ctypes.c_void_p()
+    size = ctypes.c_size_t()
+    result = hip.hipMemGetAddressRange(ctypes.byref(base), ctypes.byref(size), ctypes.c_void_p(ptr))
+    hip.hipGetLastError()  # clear the error a lookup that fails leaves behind
+    return result == 0
+
+
 def oom_skip_reason(device):
     device = wp.get_device(device)
     if is_integrated(device):
@@ -133,22 +142,23 @@ def test_no_reuse_across_streams(test, device):
 
 def test_release_over_threshold(test, device):
     device = wp.get_device(device)
-    size = 256 * MiB
+    hip = hip_runtime()
+    if hip is None:
+        test.skipTest("HIP runtime functions are not reachable through ctypes")
+
     saved_threshold = wp.get_mempool_release_threshold(device)
     try:
-        settle(device)
-        free_before = device.free_memory
-
-        a = wp.empty(size, dtype=wp.uint8, device=device)
+        a = wp.empty(256 * MiB, dtype=wp.uint8, device=device)
+        ptr = a.ptr
         del a
         settle(device)
         # the block stays cached under the default threshold
-        test.assertLess(device.free_memory, free_before - size // 2)
+        test.assertTrue(is_allocated(hip, ptr))
 
         wp.set_mempool_release_threshold(device, 0)
         test.assertEqual(wp.get_mempool_release_threshold(device), 0)
         settle(device)
-        test.assertGreater(device.free_memory, free_before - size // 2)
+        test.assertFalse(is_allocated(hip, ptr))
     finally:
         wp.set_mempool_release_threshold(device, saved_threshold)
 
@@ -190,6 +200,9 @@ def test_tracked_sizes(test, device):
 
 def test_oom_recovery(test, device):
     """Cached blocks are released when an allocation runs out of memory, and the allocation is retried."""
+    # fills most of the device, so it would make other processes on the same GPU run out of memory
+    if os.environ.get("WARP_TEST_HIP_ALLOC_CACHE_OOM") != "1":
+        test.skipTest("Fills device memory; set WARP_TEST_HIP_ALLOC_CACHE_OOM=1 and run it with the GPU to itself")
     device = wp.get_device(device)
     reason = oom_skip_reason(device)
     if reason:
@@ -220,44 +233,30 @@ def oom_recovery(test, device):
 
 
 def test_oom_failure(test, device):
-    """An allocation that cannot fit even after releasing the cache fails cleanly."""
+    """An allocation that cannot fit even after releasing the cache fails cleanly and releases the cache."""
     device = wp.get_device(device)
     reason = oom_skip_reason(device)
     if reason:
         test.skipTest(reason)
+    hip = hip_runtime()
+    if hip is None:
+        test.skipTest("HIP runtime functions are not reachable through ctypes")
 
-    empty_cache(device)
-    try:
-        oom_failure(test, device)
-    finally:
-        empty_cache(device)
-
-
-def oom_failure(test, device):
-    free = device.free_memory
-    chunk = max(free // 64, MiB)
-
-    live = [alloc_bytes(chunk, device) for _ in range(int(free * 0.5) // chunk)]
-    cached = [alloc_bytes(chunk, device) for _ in range(int(free * 0.25) // chunk)]
-    del cached
+    a = wp.empty(64 * MiB, dtype=wp.uint8, device=device)
+    ptr = a.ptr
+    del a
     settle(device)
+    test.assertTrue(is_allocated(hip, ptr))
 
-    # cannot fit even after the cache is released
-    request = int(free * 0.75)
+    # more than the device has, so it fails without taking memory from other processes
     with test.assertRaises(RuntimeError):
-        alloc_bytes(request, device)
+        alloc_bytes(2 * device.total_memory, device)
+    test.assertFalse(is_allocated(hip, ptr))
 
     # the device keeps working
     a = wp.zeros(1024, dtype=wp.int32, device=device)
     wp.launch(fill_kernel, dim=a.size, inputs=[a, 5], device=device)
     np.testing.assert_array_equal(a.numpy(), np.full(1024, 5, dtype=np.int32))
-
-    # with the live arrays freed, the same request succeeds
-    del live
-    settle(device)
-    big = alloc_bytes(request, device)
-    big.zero_()
-    np.testing.assert_array_equal(big[0][:16].numpy(), np.zeros(16, dtype=np.uint8))
 
 
 def test_miss_and_release_during_capture(test, device):
@@ -385,7 +384,9 @@ def test_peer_access(test, _):
 def test_switch(test, device):
     """The configuration flag and its environment variable select the cache when Warp initializes."""
     device = wp.get_device(device)
-    # with the cache, freed memory stays reserved after synchronization; without it, HIP's pool returns it
+    if hip_runtime() is None:
+        test.skipTest("HIP runtime functions are not reachable through ctypes")
+    # with the cache, a freed block stays allocated after synchronization; without it, HIP's pool returns it
     script = (
         "import sys\n"
         "import warp as wp\n"
@@ -394,13 +395,13 @@ def test_switch(test, device):
         "if sys.argv[1] == 'config':\n"
         "    wp.config.enable_hip_alloc_cache = False\n"
         "wp.init()\n"
+        "from warp.tests.cuda.test_hip_alloc_cache import hip_runtime, is_allocated\n"
         f"d = wp.get_device('{device}')\n"
-        "wp.synchronize_device(d)\n"
-        "free = d.free_memory\n"
         "a = wp.empty((256, 1 << 20), dtype=wp.uint8, device=d)\n"
+        "ptr = a.ptr\n"
         "del a\n"
         "wp.synchronize_device(d)\n"
-        "kept = free - d.free_memory > 128 << 20\n"
+        "kept = is_allocated(hip_runtime(), ptr)\n"
         "print(wp.config.enable_hip_alloc_cache, warp_context.runtime.is_hip_alloc_cache_enabled, kept,"
         " wp.get_mempool_release_threshold(d) == d.total_memory)\n"
     )
