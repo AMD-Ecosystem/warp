@@ -954,6 +954,10 @@ class TestUnifiedMemory(unittest.TestCase):
         The mempool access predicate is mocked instead of toggling the actual
         CUDA pool access state because CUDA recommends keeping pool
         accessibility stable over the lifetime of the pool.
+
+        With the allocation cache on AMD GPUs, the mempool allocator returns
+        hipMalloc blocks outside graph capture, so peer access is the switch
+        that governs the source array, and that predicate is mocked instead.
         """
 
         target_device, peer_device = get_cuda_device_pair_with_mempool_access_support()
@@ -969,9 +973,15 @@ class TestUnifiedMemory(unittest.TestCase):
 
             self.assertEqual(type(src._allocator).__name__, "CudaMempoolAllocator")
 
+            access_predicate = "is_mempool_access_enabled"
+            if warp_context.runtime.is_hip_alloc_cache_enabled:
+                with patch.object(warp_context, "is_mempool_access_enabled", return_value=False):
+                    self.assertTrue(wp.can_access(peer_device, src))
+                access_predicate = "is_peer_access_enabled"
+
             # Do not toggle the real CUDA default pool access here. CUDA recommends keeping pool accessibility
             # stable, and toggling it in this rejection test can make later real peer-read tests flaky on some drivers.
-            with patch.object(warp_context, "is_mempool_access_enabled", return_value=False) as mock_access:
+            with patch.object(warp_context, access_predicate, return_value=False) as mock_access:
                 self.assertFalse(wp.can_access(peer_device, src))
                 mock_access.assert_called_with(target_device, peer_device)
 
