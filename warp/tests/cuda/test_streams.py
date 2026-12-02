@@ -534,7 +534,9 @@ def test_event_external_cross_stream(test, device):
 def test_wait_stream_event_external_rerecord(test, device):
     with wp.ScopedDevice(device):
         # wait_stream() records the given event again on another stream, and a later external wait on that event
-        # must see the new record, as it does with an event recorded only there
+        # must see the new record, as it does with an event recorded only there. stream3 joins the capture first: on
+        # CUDA, a wait from a stream outside the capture on an event recorded with the external flag does not join that
+        # stream, and the capture then fails with error 905 (dependency on uncaptured work).
         stream = wp.get_stream()
         stream2 = wp.Stream()
         stream3 = wp.Stream()
@@ -560,6 +562,7 @@ def test_wait_stream_event_external_rerecord(test, device):
                     wp.launch(inc, dim=n, inputs=[a])
                     wp.record_event(event, external=True)
                     stream2.wait_stream(stream)
+                    stream3.wait_stream(stream)
                     wp.launch(inc, dim=n, inputs=[b], stream=stream2)
                     stream3.wait_stream(stream2, event=stream3_event, external=True)
                     wp.wait_event(stream3_event, external=True)
