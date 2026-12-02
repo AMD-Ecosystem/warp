@@ -177,6 +177,17 @@ def test_used_mem(test, device):
     del c
 
 
+def test_tracked_sizes(test, device):
+    """The memory tracker records the requested sizes, not the cache's rounded block sizes."""
+    sizes = (1000, 2 * MiB + 4)
+    with wp.ScopedMemoryTracker("hip_alloc_cache", print=False):
+        warp_context.runtime.core.wp_alloc_tracker_reset()
+        arrays = [wp.empty(size, dtype=wp.uint8, device=device) for size in sizes]
+        current = warp_context.runtime.core.wp_alloc_tracker_get_current_bytes()
+    test.assertEqual(current, sum(sizes))
+    del arrays
+
+
 def test_oom_recovery(test, device):
     """Cached blocks are released when an allocation runs out of memory, and the allocation is retried."""
     device = wp.get_device(device)
@@ -285,6 +296,7 @@ def test_miss_and_release_during_capture(test, device):
         graph = wp.capture_end(stream=stream_a)
 
     x.zero_()
+    stream_a.wait_stream(device.stream)
     wp.capture_launch(graph, stream=stream_a)
     settle(device)
     np.testing.assert_array_equal(x.numpy(), np.full(n, 10, dtype=np.int32))
@@ -358,6 +370,7 @@ def test_peer_access(test, _):
         src = wp.array(np.arange(n, dtype=np.float32), device=target_device)
         test.assertTrue(wp.can_access(peer_device, src))
         dst = wp.zeros(n, dtype=wp.float32, device=peer_device)
+        peer_device.stream.wait_stream(target_device.stream)
         wp.launch(read_peer_kernel, dim=n, inputs=[src, dst], device=peer_device)
         np.testing.assert_array_equal(dst.numpy(), np.arange(n, dtype=np.float32) + 1.0)
 
@@ -431,6 +444,7 @@ add_cache_test("test_reuse_same_stream", test_reuse_same_stream)
 add_cache_test("test_no_reuse_across_streams", test_no_reuse_across_streams)
 add_cache_test("test_release_over_threshold", test_release_over_threshold)
 add_cache_test("test_used_mem", test_used_mem)
+add_cache_test("test_tracked_sizes", test_tracked_sizes)
 add_cache_test("test_oom_recovery", test_oom_recovery, check_output=False)
 add_cache_test("test_oom_failure", test_oom_failure, check_output=False)
 add_cache_test("test_miss_and_release_during_capture", test_miss_and_release_during_capture)

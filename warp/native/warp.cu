@@ -1151,8 +1151,7 @@ void* wp_alloc_device_async(void* context, size_t s, const char* tag)
 #if WP_ENABLE_HIP
     if (g_alloc_cache_enabled && stream && !wp_cuda_stream_is_capturing(stream)) {
         int ordinal = wp_cuda_context_get_device_ordinal(context);
-        s = alloc_cache_round(s);
-        ptr = alloc_cache_alloc(ordinal, stream, s);
+        ptr = alloc_cache_alloc(ordinal, stream, alloc_cache_round(s));
         if (g_alloc_tracker.enabled && ptr)
             g_alloc_tracker.record_alloc(ptr, s, ALLOC_KIND_DEVICE, ordinal, tag);
         return ptr;
