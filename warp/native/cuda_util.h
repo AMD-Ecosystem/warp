@@ -60,6 +60,10 @@ inline dim3 wp_launch_grid(size_t num_blocks, unsigned int block_dim)
         kernel<<<WP_LAUNCH_GRID(num_blocks, 256), 256, 0, stream>>>args; \
         end_cuda_range(WP_TIMING_KERNEL_BUILTIN, stream); }}
 #endif  // _DEBUG
+
+#if WP_ENABLE_HIP
+cudaError_t wp_hip_memcpy_d2d_async(void* dest, const void* src, size_t n, cudaStream_t stream);
+#endif
 #endif  // defined(__CUDACC__) || defined(__HIPCC__)
 
 

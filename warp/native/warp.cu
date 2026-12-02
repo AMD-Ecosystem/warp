@@ -1491,6 +1491,43 @@ bool wp_memcpy_d2h(void* context, void* dest, void* src, size_t n, void* stream)
     return result;
 }
 
+#if WP_ENABLE_HIP
+static __global__ void hip_memcpy_d2d_kernel(uint8_t* dest, const uint8_t* src, size_t n)
+{
+    const size_t stride = size_t(gridDim.x) * blockDim.x;
+    size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (((uintptr_t(dest) | uintptr_t(src) | n) & 15) == 0) {
+        for (; i < n / 16; i += stride)
+            reinterpret_cast<uint4*>(dest)[i] = reinterpret_cast<const uint4*>(src)[i];
+        return;
+    }
+    for (; i < n; i += stride)
+        dest[i] = src[i];
+}
+
+// HIP assigns a captured device-to-device memcpy between two allocations made in the capture to device 0, and a graph
+// captured on another device then fails to instantiate (hipErrorNotSupported), so a capture on another device copies
+// with a kernel when the memory belongs to the current device (the kernel cannot reach a peer device's memory)
+cudaError_t wp_hip_memcpy_d2d_async(void* dest, const void* src, size_t n, cudaStream_t stream)
+{
+    hipStreamCaptureStatus status = hipStreamCaptureStatusNone;
+    int stream_device = 0;
+    int current_device = 0;
+    if (n == 0 || hipStreamIsCapturing(stream, &status) != hipSuccess || status != hipStreamCaptureStatusActive
+        || hipStreamGetDevice(stream, &stream_device) != hipSuccess || stream_device == 0
+        || hipGetDevice(&current_device) != hipSuccess || current_device != stream_device)
+        return cudaMemcpyAsync(dest, src, n, cudaMemcpyDeviceToDevice, stream);
+
+    const unsigned int threads = 256;
+    const size_t items = (((uintptr_t(dest) | uintptr_t(src) | n) & 15) == 0) ? n / 16 : n;
+    const unsigned int blocks = unsigned(std::min<size_t>((items + threads - 1) / threads, 4096));
+    hip_memcpy_d2d_kernel<<<blocks, threads, 0, stream>>>(
+        static_cast<uint8_t*>(dest), static_cast<const uint8_t*>(src), n
+    );
+    return cudaGetLastError();
+}
+#endif
+
 bool wp_memcpy_d2d(void* context, void* dest, void* src, size_t n, void* stream)
 {
     ContextGuard guard(context);
@@ -1503,7 +1540,11 @@ bool wp_memcpy_d2d(void* context, void* dest, void* src, size_t n, void* stream)
 
     begin_cuda_range(WP_TIMING_MEMCPY, cuda_stream, context, "memcpy DtoD");
 
+#if WP_ENABLE_HIP
+    bool result = check_cuda(wp_hip_memcpy_d2d_async(dest, src, n, cuda_stream));
+#else
     bool result = check_cuda(cudaMemcpyAsync(dest, src, n, cudaMemcpyDeviceToDevice, cuda_stream));
+#endif
 
     end_cuda_range(WP_TIMING_MEMCPY, cuda_stream);
 

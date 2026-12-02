@@ -516,9 +516,6 @@ def test_integrate_high_order(test, device):
 
 
 def test_padded_sparse_assembly(test, device):
-    if not is_graph_copy_between_capture_allocations_supported(device):
-        test.skipTest(GRAPH_COPY_BETWEEN_CAPTURE_ALLOCATIONS_UNSUPPORTED)
-
     with wp.ScopedDevice(device):
         geo = fem.Grid3D(res=(4, 4, 4))
         space = fem.make_polynomial_space(geo, degree=1)

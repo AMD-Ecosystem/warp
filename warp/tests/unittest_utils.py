@@ -199,10 +199,6 @@ GRAPH_HOST_COPY_OF_CAPTURE_ALLOCATION_UNSUPPORTED = (
     "HIP cannot instantiate a graph captured on a device other than 0 that copies between pinned host "
     "memory and memory allocated during the capture"
 )
-GRAPH_COPY_BETWEEN_CAPTURE_ALLOCATIONS_UNSUPPORTED = (
-    "HIP cannot instantiate a graph captured on a device other than 0 that copies between two allocations "
-    "made during the capture"
-)
 MULTI_DEVICE_GRAPH_UNSUPPORTED = "HIP cannot instantiate a graph with kernel nodes on more than one device"
 
 
@@ -231,16 +227,6 @@ def is_graph_host_copy_of_capture_allocation_supported(device) -> bool:
     HIP fails to instantiate such a graph (``hipErrorNotSupported``) when it is captured on a device
     other than device 0; tests that need it skip with
     :data:`GRAPH_HOST_COPY_OF_CAPTURE_ALLOCATION_UNSUPPORTED` there.
-    """
-    return all(not d.is_hip or d.ordinal == 0 for d in _devices(device))
-
-
-def is_graph_copy_between_capture_allocations_supported(device) -> bool:
-    """Return whether a graph captured on ``device`` may copy between two allocations made during the capture.
-
-    HIP fails to instantiate such a graph (``hipErrorNotSupported``) when it is captured on a device
-    other than device 0; tests that need it skip with
-    :data:`GRAPH_COPY_BETWEEN_CAPTURE_ALLOCATIONS_UNSUPPORTED` there.
     """
     return all(not d.is_hip or d.ordinal == 0 for d in _devices(device))
 

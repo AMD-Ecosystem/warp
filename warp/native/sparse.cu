@@ -1269,9 +1269,13 @@ WP_API void wp_bsr_matrix_from_triplets_device(
         // or not Ensures the sorted keys are available in summed_block_indices if
         // needed
         if (return_summed_blocks && d_keys.Current() != tpl_block_indices) {
+#if WP_ENABLE_HIP
+            check_cuda(wp_hip_memcpy_d2d_async(tpl_block_indices, d_keys.Current(), nnz * sizeof(int), stream));
+#else
             check_cuda(cudaMemcpyAsync(
                 tpl_block_indices, d_keys.Current(), nnz * sizeof(int), cudaMemcpyDeviceToDevice, stream
             ));
+#endif
         }
     }
 
@@ -1451,9 +1455,15 @@ WP_API void wp_bsr_transpose_device(
         // or not. For compact output, ensure the sorted keys are available in
         // src_block_indices.
         if (!padded && d_keys.Current() != src_block_indices) {
+#if WP_ENABLE_HIP
+            check_cuda(
+                wp_hip_memcpy_d2d_async(src_block_indices, src_block_indices + nnz, size_t(nnz) * sizeof(int), stream)
+            );
+#else
             check_cuda(cudaMemcpyAsync(
                 src_block_indices, src_block_indices + nnz, size_t(nnz) * sizeof(int), cudaMemcpyDeviceToDevice, stream
             ));
+#endif
         }
     }
 
@@ -1461,10 +1471,16 @@ WP_API void wp_bsr_transpose_device(
     const int* sorted_src_blocks = d_keys.Current();
     if (padded) {
         sorted_src_blocks = sorted_src_block_indices.buffer();
+#if WP_ENABLE_HIP
+        check_cuda(wp_hip_memcpy_d2d_async(
+            sorted_src_block_indices.buffer(), d_keys.Current(), size_t(nnz) * sizeof(int), stream
+        ));
+#else
         check_cuda(cudaMemcpyAsync(
             sorted_src_block_indices.buffer(), d_keys.Current(), size_t(nnz) * sizeof(int), cudaMemcpyDeviceToDevice,
             stream
         ));
+#endif
     } else {
         sorted_src_blocks = src_block_indices;
     }

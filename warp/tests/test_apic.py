@@ -15,14 +15,12 @@ import warp as wp
 import warp._src.context as wp_context
 from warp._src.apic.capture import APICapture
 from warp.tests.unittest_utils import (
-    GRAPH_COPY_BETWEEN_CAPTURE_ALLOCATIONS_UNSUPPORTED,
     add_function_test,
     get_cuda_test_devices,
     get_test_devices,
     get_test_devices_with_cuda_graph_module_load,
     get_test_devices_with_graph_capture_allocation,
     get_test_devices_with_graph_capture_allocation_and_cuda_graph_module_load,
-    is_graph_copy_between_capture_allocations_supported,
 )
 
 
@@ -2104,9 +2102,6 @@ def test_capture_with_bsr_transpose(test, device):
 
 def test_capture_with_padded_bsr_transpose(test, device):
     """Padded BSR transpose replay must preserve row_counts and status pointers."""
-    if not is_graph_copy_between_capture_allocations_supported(device):
-        test.skipTest(GRAPH_COPY_BETWEEN_CAPTURE_ALLOCATIONS_UNSUPPORTED)
-
     from warp.sparse import (  # noqa: PLC0415
         BSR_STATUS_ROW_CAPACITY_EXCEEDED,
         bsr_set_from_triplets,
@@ -2162,9 +2157,6 @@ def test_capture_padded_bsr_transpose_rebuilds_offsets(test, device):
     now restores the capacity layout (CPU from the recorded op, CUDA from a
     snapshot copy captured into the graph), so the captured graph rebuilds the
     destination even after every destination buffer is reset."""
-    if not is_graph_copy_between_capture_allocations_supported(device):
-        test.skipTest(GRAPH_COPY_BETWEEN_CAPTURE_ALLOCATIONS_UNSUPPORTED)
-
     from warp.sparse import bsr_set_from_triplets, bsr_set_transpose, bsr_zeros  # noqa: PLC0415
 
     A = bsr_zeros(2, 2, block_type=wp.float32, device=device, row_capacity=2)
