@@ -2022,6 +2022,94 @@ def test_texture3d_address_mode_tuple(test, device):
     test.assertEqual(tex.address_mode_w, wp.TextureAddressMode.MIRROR)
 
 
+@wp.kernel
+def sample_texture1d_at_u(
+    tex: wp.Texture1D,
+    us: wp.array[float],
+    output: wp.array[float],
+):
+    """Sample a 1D texture at specified U coordinates."""
+    tid = wp.tid()
+    output[tid] = wp.texture_sample(tex, us[tid], dtype=float)
+
+
+def wrap_seam_coords(size: int) -> np.ndarray:
+    """Normalized coordinates a tenth of a texel or more from the texel boundaries next to each WRAP seam."""
+    texels = [k + f for k in (-2, -1, 0, 1, size - 1, size, size + 1) for f in (0.1, 0.4, 0.6, 0.9)]
+    return (np.array(texels, dtype=np.float64) / size).astype(np.float32)
+
+
+def wrap_closest_texel(coords: np.ndarray, size: int) -> np.ndarray:
+    """Texel index that GPU texture hardware selects with CLOSEST filtering and WRAP addressing."""
+    u = coords.astype(np.float64)
+    return np.floor((u - np.floor(u)) * size).astype(np.int64)
+
+
+def test_texture_closest_wrap_seam(test, device):
+    """Test that CLOSEST filtering with WRAP addressing selects texel floor(frac(u) * size) next to the seams.
+
+    In the first half texel past a seam the selected texel is texel 0, not the last texel.
+    """
+    width, height, depth = 64, 8, 4
+    us, vs, ws = wrap_seam_coords(width), wrap_seam_coords(height), wrap_seam_coords(depth)
+
+    # 1D: each texel holds its index
+    tex1d = wp.Texture1D(
+        np.arange(width, dtype=np.float32),
+        filter_mode=wp.TextureFilterMode.CLOSEST,
+        address_mode=wp.TextureAddressMode.WRAP,
+        device=device,
+    )
+    output = wp.zeros(len(us), dtype=float, device=device)
+    wp.launch(
+        sample_texture1d_at_u,
+        dim=len(us),
+        inputs=[tex1d, wp.array(us, dtype=float, device=device), output],
+        device=device,
+    )
+    np.testing.assert_array_equal(output.numpy(), wrap_closest_texel(us, width))
+
+    # 2D: each texel holds x + width * y
+    tex2d = wp.Texture2D(
+        np.arange(width * height, dtype=np.float32).reshape((height, width)),
+        filter_mode=wp.TextureFilterMode.CLOSEST,
+        address_mode=wp.TextureAddressMode.WRAP,
+        device=device,
+    )
+    grid_u, grid_v = np.meshgrid(us, vs, indexing="ij")
+    uvs = np.stack([grid_u.ravel(), grid_v.ravel()], axis=1)
+    output = wp.zeros(len(uvs), dtype=float, device=device)
+    wp.launch(
+        sample_texture2d_at_uv,
+        dim=len(uvs),
+        inputs=[tex2d, wp.array(uvs, dtype=wp.vec2f, device=device), output],
+        device=device,
+    )
+    expected = wrap_closest_texel(uvs[:, 0], width) + width * wrap_closest_texel(uvs[:, 1], height)
+    np.testing.assert_array_equal(output.numpy(), expected)
+
+    # 3D: each texel holds x + width * (y + height * z)
+    tex3d = wp.Texture3D(
+        np.arange(width * height * depth, dtype=np.float32).reshape((depth, height, width)),
+        filter_mode=wp.TextureFilterMode.CLOSEST,
+        address_mode=wp.TextureAddressMode.WRAP,
+        device=device,
+    )
+    grid_u, grid_v, grid_w = np.meshgrid(us, vs, ws, indexing="ij")
+    uvws = np.stack([grid_u.ravel(), grid_v.ravel(), grid_w.ravel()], axis=1)
+    output = wp.zeros(len(uvws), dtype=float, device=device)
+    wp.launch(
+        sample_texture3d_at_uvw,
+        dim=len(uvws),
+        inputs=[tex3d, wp.array(uvws, dtype=wp.vec3f, device=device), output],
+        device=device,
+    )
+    expected = wrap_closest_texel(uvws[:, 0], width) + width * (
+        wrap_closest_texel(uvws[:, 1], height) + height * wrap_closest_texel(uvws[:, 2], depth)
+    )
+    np.testing.assert_array_equal(output.numpy(), expected)
+
+
 def test_texture2d_wrap_linear_edge(test, device):
     """Test WRAP mode with LINEAR filtering at texture edge.
 
@@ -3217,6 +3305,8 @@ add_function_test(
     TestTexture, "test_texture3d_address_mode_tuple", test_texture3d_address_mode_tuple, devices=all_devices
 )
 add_function_test(TestTexture, "test_texture2d_wrap_linear_edge", test_texture2d_wrap_linear_edge, devices=all_devices)
+# GPU texture hardware rounds CLOSEST coordinates down, which the CPU sampler does not do next to WRAP seams
+add_function_test(TestTexture, "test_texture_closest_wrap_seam", test_texture_closest_wrap_seam, devices=cuda_devices)
 add_function_test(
     TestTexture, "test_texture2d_mirror_linear_edge", test_texture2d_mirror_linear_edge, devices=all_devices
 )

@@ -300,6 +300,27 @@ inline int cpu_apply_address_mode_index(int idx, int size, int address_mode)
     }
 }
 
+#if defined(__HIP_DEVICE_COMPILE__)
+// AMD GPUs that sample in software round a CLOSEST coordinate down to a texel index as CUDA's hardware sampler does,
+// so a WRAP coordinate just past a seam selects texel 0 rather than the last texel. The CPU sampler keeps its own
+// rounding.
+inline int cpu_nearest_texel_index(float coord, int normalized, int base_dim, int level_dim, int address_mode)
+{
+    double reduced = double(coord);
+    if (address_mode == WP_TEXTURE_ADDRESS_WRAP || address_mode == WP_TEXTURE_ADDRESS_MIRROR) {
+        const double period
+            = (normalized ? 1.0 : double(base_dim)) * (address_mode == WP_TEXTURE_ADDRESS_MIRROR ? 2.0 : 1.0);
+        // Keep negative remainders: adding the period can round them up to its
+        // endpoint. Integer addressing below handles either sign directly.
+        reduced = fmod(reduced, period);
+    }
+    double texel = normalized ? reduced * double(level_dim) : reduced * double(level_dim) / double(base_dim);
+    if (address_mode != WP_TEXTURE_ADDRESS_WRAP && address_mode != WP_TEXTURE_ADDRESS_MIRROR)
+        texel = max(-1.0, min(texel, double(level_dim)));
+    return cpu_apply_address_mode_index(int(floor(texel)), level_dim, address_mode);
+}
+#endif
+
 // Check if index is within bounds (for border mode)
 inline bool cpu_in_bounds_1d(int x, int w) { return x >= 0 && x < w; }
 
@@ -432,12 +453,16 @@ inline float cpu_sample_1d_channel_at_level(const Texture* tex, int level, float
     float tx = cpu_apply_address_mode_1d(coord_u, w, tex->address_mode_u);
 
     if (tex->filter_mode == WP_TEXTURE_FILTER_CLOSEST) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        const int x = cpu_nearest_texel_index(u, tex->use_normalized_coords, tex->width, w, tex->address_mode_u);
+#else
         // Nearest neighbor
         int x = (int)floor(tx + 0.5f);
 
         if (tex->address_mode_u != WP_TEXTURE_ADDRESS_BORDER) {
             x = cpu_clamp_index(x, w);
         }
+#endif
 
         return cpu_fetch_texel_1d(tex, level, x, channel);
     } else {
@@ -471,6 +496,10 @@ inline float cpu_sample_2d_channel_at_level(const Texture* tex, int level, float
     float ty = cpu_apply_address_mode_1d(coord_v, h, tex->address_mode_v);
 
     if (tex->filter_mode == WP_TEXTURE_FILTER_CLOSEST) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        const int x = cpu_nearest_texel_index(u, tex->use_normalized_coords, tex->width, w, tex->address_mode_u);
+        const int y = cpu_nearest_texel_index(v, tex->use_normalized_coords, tex->height, h, tex->address_mode_v);
+#else
         int x = (int)floor(tx + 0.5f);
         int y = (int)floor(ty + 0.5f);
 
@@ -480,6 +509,7 @@ inline float cpu_sample_2d_channel_at_level(const Texture* tex, int level, float
         if (tex->address_mode_v != WP_TEXTURE_ADDRESS_BORDER) {
             y = cpu_clamp_index(y, h);
         }
+#endif
 
         return cpu_fetch_texel_2d(tex, level, x, y, channel);
     } else {
@@ -523,6 +553,11 @@ inline float cpu_sample_3d_channel_at_level(const Texture* tex, int level, float
     float tz = cpu_apply_address_mode_1d(coord_w, d, tex->address_mode_w);
 
     if (tex->filter_mode == WP_TEXTURE_FILTER_CLOSEST) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        const int x = cpu_nearest_texel_index(u, tex->use_normalized_coords, tex->width, w, tex->address_mode_u);
+        const int y = cpu_nearest_texel_index(v, tex->use_normalized_coords, tex->height, h, tex->address_mode_v);
+        const int z = cpu_nearest_texel_index(w_coord, tex->use_normalized_coords, tex->depth, d, tex->address_mode_w);
+#else
         int x = (int)floor(tx + 0.5f);
         int y = (int)floor(ty + 0.5f);
         int z = (int)floor(tz + 0.5f);
@@ -536,6 +571,7 @@ inline float cpu_sample_3d_channel_at_level(const Texture* tex, int level, float
         if (tex->address_mode_w != WP_TEXTURE_ADDRESS_BORDER) {
             z = cpu_clamp_index(z, d);
         }
+#endif
 
         return cpu_fetch_texel_3d(tex, level, x, y, z, channel);
     } else {
