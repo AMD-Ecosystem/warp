@@ -1083,6 +1083,9 @@ def test_padded_bsr_capture_constructs_matrix(test, device):
 def test_padded_bsr_capture_triplets_and_overflow(test, device):
     """Test padded BSR triplet capture, including row-capacity overflow status."""
 
+    if not is_graph_copy_between_capture_allocations_supported(device):
+        test.skipTest(GRAPH_COPY_BETWEEN_CAPTURE_ALLOCATIONS_UNSUPPORTED)
+
     rows = wp.array([0, 0, 1], dtype=int, device=device)
     columns = wp.array([0, 2, 1], dtype=int, device=device)
     values = wp.array([1.0, 2.0, 3.0], dtype=float, device=device)
