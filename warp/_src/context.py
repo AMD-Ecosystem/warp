@@ -12813,8 +12813,8 @@ def copy(
     # TODO: We can skip the staging if device access is enabled.
     if src.device != dest.device:
         # HIP backs an allocation made during a capture with memory of the capturing stream's device, so a staging
-        # buffer for another device would not be on that device, and launching a graph that copies between it and
-        # pageable host memory crashes.
+        # buffer for another device would not be on that device. If that device has no peer access to the capturing
+        # stream's device, launching a graph that copies between the buffer and pageable host memory crashes.
         if runtime.is_hip and stream.is_capturing:
             for staged, other in ((src, dest), (dest, src)):
                 if (
@@ -12823,11 +12823,12 @@ def copy(
                     and staged.device != stream.device
                     and other.device.is_cpu
                     and not getattr(other, "pinned", False)
+                    and not is_peer_access_supported(stream.device, staged.device)
                 ):
                     raise RuntimeError(
                         f"Failed to allocate a staging buffer on {staged.device} during graph capture on "
                         f"{stream.device}: HIP cannot copy between pageable host memory and an allocation "
-                        "made for another device during the capture"
+                        "made for another device during the capture when the devices have no peer access"
                     )
 
         # If the source is not contiguous, make a contiguous copy on the source device.
