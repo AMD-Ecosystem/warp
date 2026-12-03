@@ -243,6 +243,8 @@ class TestCustomAllocator(unittest.TestCase):
 
         alloc = wp.CudaManagedAllocator()
         device = wp.get_device("cuda:0")
+        if not device.is_managed_memory_supported:
+            self.skipTest(f"{device} does not support CUDA managed memory")
 
         with (
             device.context_guard,
