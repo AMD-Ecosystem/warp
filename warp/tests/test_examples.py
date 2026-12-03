@@ -197,7 +197,14 @@ class TestCoreExamples(unittest.TestCase):
 # Exclude unless we can run headless somehow
 # add_example_test(TestCoreExamples, name="example_render_opengl")
 
-add_example_test(TestCoreExamples, name="core.example_dem", devices=test_devices, test_options_cpu={"num_frames": 2})
+add_example_test(
+    TestCoreExamples,
+    name="core.example_dem",
+    devices=test_devices,
+    test_options_cpu={"num_frames": 2},
+    # On MI250X it takes about 30 s alone but can exceed 600 s queued behind other examples' long kernels
+    test_options_cuda={"test_timeout": 1200} if any(wp.get_device(d).is_hip for d in test_devices) else {},
+)
 add_example_test(
     TestCoreExamples,
     name="core.example_fluid",
