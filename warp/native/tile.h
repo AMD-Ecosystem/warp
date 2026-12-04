@@ -27,9 +27,13 @@
 #include "hip_util.h"
 // AMD rocWMMA: header-only MFMA C++ API (ROCm 7.x+, gfx942+)
 // Guard: exclude from HIPRTC JIT context — headers unavailable at JIT time
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__HIPCC_RTC__)
+// and when rocWMMA is not installed (e.g. distro ROCm packages without rocwmma;
+// the MFMA path is optional, the generic tile GEMM is used instead).
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__HIPCC_RTC__) && defined(__has_include)
+#if __has_include(<rocwmma/rocwmma.hpp>)
 #include <rocwmma/rocwmma.hpp>
 #define WP_ENABLE_ROCWMMA 1
+#endif
 #endif
 #else
 #include <cuda_runtime.h>
