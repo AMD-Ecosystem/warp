@@ -14,6 +14,9 @@
   `(const char* arch)`. On HIP, callers pass `arch=0` and `arch_suffix="gfx???"`.
 - `warp/tests/test_fem.py` was removed upstream; AMD's HIP-skip filter for `test_capturability` and
   `test_integrate_high_order` is ported to `warp/tests/fem/test_fem_integrate.py`.
+- Build without rocWMMA: `tile.h` includes `<rocwmma/rocwmma.hpp>` only if the header is available,
+  so HIP builds against ROCm installs without rocWMMA (e.g. distro packages, RDNA GPUs) fall back to
+  the generic tile GEMM instead of failing to compile.
 
 ## [1.13.0] - 2026-05-04
 
