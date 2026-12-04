@@ -3014,12 +3014,13 @@ def test_texture_mipmap_matches_cpu(test, device):
                         out.append(output.numpy())
                     results.append(np.stack(out))
                 # texture hardware interpolates with reduced-precision weights; some AMD samplers quantize
-                # the blend between mip levels more coarsely (up to 0.015 observed)
+                # the blend between mip levels more coarsely (up to 0.015 observed); on a device with texture
+                # hardware, a texture HIP samples in software has bit 0 of its handle set
                 if data.ndim == 3:
                     hardware = device.is_texture3d_hardware_supported
                 else:
                     hardware = device.is_texture_hardware_supported
-                atol = 2e-2 if device.is_hip and hardware else 1e-2
+                atol = 2e-2 if device.is_hip and hardware and not tex.id & 1 else 1e-2
                 np.testing.assert_allclose(results[1], results[0], atol=atol)
 
 
