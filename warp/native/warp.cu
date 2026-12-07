@@ -14,7 +14,9 @@
 #include <cstdlib>
 #include <fstream>
 
+#if !WP_ENABLE_HIP
 #include <nvPTXCompiler.h>
+#endif
 #include <nvrtc.h>
 #if WP_ENABLE_MATHDX
 #include <libcublasdx.h>
@@ -89,6 +91,7 @@ bool check_nvrtc_result(nvrtcResult result, const char* file, int line)
     return false;
 }
 
+#if !WP_ENABLE_HIP
 bool check_nvptx_result(nvPTXCompileResult result, const char* file, int line)
 {
     if (result == NVPTXCOMPILE_SUCCESS)
@@ -125,6 +128,7 @@ bool check_nvptx_result(nvPTXCompileResult result, const char* file, int line)
     fprintf(stderr, "Warp PTX compilation error %u: %s (%s:%d)\n", unsigned(result), error_string, file, line);
     return false;
 }
+#endif
 
 bool check_generic(int result, const char* file, int line)
 {
@@ -158,6 +162,11 @@ struct DeviceInfo {
     int is_ipc_supported = -1;
     int max_smem_bytes = 0;
     CUcontext primary_context = NULL;
+    int is_texture_hardware_supported = 1;
+    int is_texture3d_hardware_supported = 1;
+#if WP_ENABLE_HIP
+    char arch_name[256] = "";  // target name, e.g. gfx942:sramecc+:xnack-
+#endif
 };
 
 struct ContextInfo {
@@ -244,6 +253,12 @@ static std::unordered_map<CUstream, StreamInfo> g_streams;
 // See wp_cuda_graph_begin_capture(), wp_cuda_graph_end_capture(), and wp_free_device_async().
 static std::unordered_map<uint64_t, CaptureInfo*> g_captures;
 
+#if WP_ENABLE_HIP
+// The capture id of each event's last record during a graph capture.
+// See note_event_record() and is_event_recorded_in_capture().
+static std::unordered_map<CUevent, uint64_t> g_capture_event_records;
+#endif
+
 // Memory allocated during graph capture requires special handling.
 // See wp_alloc_device_async() and wp_free_device_async().
 static std::unordered_map<void*, GraphAllocInfo> g_graph_allocs;
@@ -316,6 +331,25 @@ int cuda_init()
                 check_cu(
                     cuDeviceGetAttribute_f(&g_devices[i].sm_count, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, device)
                 );
+#if WP_ENABLE_HIP
+                hipDeviceProp_t props;
+                if (check_cuda(hipGetDeviceProperties(&props, device)))
+                    snprintf(g_devices[i].arch_name, sizeof(g_devices[i].arch_name), "%s", props.gcnArchName);
+                // AMD GPUs without image hardware cannot create texture arrays or objects
+                check_cu(cuDeviceGetAttribute_f(
+                    &g_devices[i].is_texture_hardware_supported, hipDeviceAttributeImageSupport, device
+                ));
+                // HIP refuses 3D linear filtering on gfx90a by target name; texture.h selects the
+                // software sampler for its 3D textures by the same name, and the two must agree
+                g_devices[i].is_texture3d_hardware_supported
+                    = g_devices[i].is_texture_hardware_supported && strncmp(g_devices[i].arch_name, "gfx90a", 6) != 0;
+                // HIP has no IPC capability attribute; IPC is available on discrete GPUs on Linux
+#if defined(_WIN32)
+                g_devices[i].is_ipc_supported = 0;
+#else
+                g_devices[i].is_ipc_supported = props.integrated ? 0 : 1;
+#endif
+#endif
 #ifdef CUDA_VERSION
 #if CUDA_VERSION >= 12000
                 int device_attribute_integrated = 0;
@@ -448,6 +482,82 @@ static inline bool is_context_capturing(CUcontext context)
     return false;
 }
 
+#if WP_ENABLE_HIP
+// remember whether an event was last recorded during a graph capture, and in which one
+static void note_event_record(CUevent event, CUstream stream)
+{
+    if (!g_captures.empty() && wp_cuda_stream_is_capturing(stream))
+        g_capture_event_records[event] = get_capture_id(stream);
+    else
+        g_capture_event_records.erase(event);
+}
+
+// HIP faults on an external wait for an event recorded earlier in the same capture (on any of its streams), or
+// returns an error and drops the wait; a default wait there orders the capture after the record instead
+static bool is_event_recorded_in_capture(CUevent event, CUstream stream)
+{
+    auto record_iter = g_capture_event_records.find(event);
+    return record_iter != g_capture_event_records.end() && record_iter->second == get_capture_id(stream);
+}
+
+// whether an event was last recorded in a capture that is still in progress
+static bool is_event_recorded_in_active_capture(CUevent event)
+{
+    auto record_iter = g_capture_event_records.find(event);
+    return record_iter != g_capture_event_records.end() && g_captures.count(record_iter->second);
+}
+
+// HIP accepts a legacy-stream wait on an event recorded in an ongoing capture and then runs the legacy stream's work
+// outside the graph; CUDA refuses that wait (cudaErrorStreamCaptureImplicit) and invalidates the capture. Refuse it
+// the same way: querying a captured event invalidates its capture on HIP.
+static CUresult refuse_legacy_stream_capture_wait(CUevent event)
+{
+    (void)hipEventQuery(event);
+    (void)hipGetLastError();
+    return hipErrorStreamCaptureImplicit;
+}
+
+static bool is_capturing_blocking_stream(CUstream stream)
+{
+    unsigned int flags = 0;
+    return hipStreamGetFlags(stream, &flags) == hipSuccess && !(flags & hipStreamNonBlocking)
+        && wp_cuda_stream_is_capturing(stream);
+}
+
+// whether a blocking stream of the context is captured, which the legacy stream synchronizes with: the stream where
+// a capture started, or a stream known to Warp that joined a capture
+static bool is_context_capturing_blocking_stream(CUcontext context)
+{
+    for (const auto& capture_iter : g_captures) {
+        CaptureInfo* capture = capture_iter.second;
+        if (capture && capture->context == context && is_capturing_blocking_stream(capture->stream))
+            return true;
+    }
+
+    ContextInfo* context_info = get_context_info(context);
+    if (!context_info || !context_info->device_info)
+        return false;
+
+    for (const auto& kv : g_streams) {
+        hipDevice_t device;
+        if (hipStreamGetDevice(kv.first, &device) == hipSuccess && device == context_info->device_info->device
+            && is_capturing_blocking_stream(kv.first))
+            return true;
+    }
+    return false;
+}
+#endif
+
+// whether a graph capture can be paused and resumed (see wp_cuda_graph_pause_capture())
+static inline bool is_capture_pause_supported()
+{
+#if WP_ENABLE_HIP
+    return true;
+#else
+    return CUDA_VERSION >= 12040 && wp_cuda_driver_version() >= 12040;
+#endif
+}
+
 // helper function to copy a value to device memory in a graph-friendly way
 static bool capturable_tmp_alloc(void* context, const void* data, size_t size, void** devptr_ret, bool* free_devptr_ret)
 {
@@ -461,7 +571,7 @@ static bool capturable_tmp_alloc(void* context, const void* data, size_t size, v
 
     if (capture_info) {
         // ongoing graph capture - need to stage the fill value so that it persists with the graph
-        if (CUDA_VERSION >= 12040 && wp_cuda_driver_version() >= 12040) {
+        if (is_capture_pause_supported()) {
             // pause the capture so that the alloc/memcpy won't be captured
             void* graph = NULL;
             if (!wp_cuda_graph_pause_capture(WP_CURRENT_CONTEXT, stream, &graph))
@@ -546,6 +656,238 @@ static bool capturable_tmp_alloc(void* context, const void* data, size_t size, v
     return true;
 }
 
+#if WP_ENABLE_HIP
+// Caching allocator for HIP devices.
+//
+// HIP's default memory pool returns freed memory to the driver at the next synchronization regardless of
+// hipMemPoolAttrReleaseThreshold, so code that allocates and frees large temporaries every step pays for the
+// release every step. Stream-ordered allocations outside graph capture are therefore served from a cache of
+// hipMalloc blocks. A block freed on stream S is reused only by later allocations on S, which stream order makes
+// safe. Allocations on a capturing stream keep the pool path and its graph memory nodes.
+//
+// A cache miss calls hipMalloc in relaxed capture mode, which is legal while another stream captures. hipFree
+// synchronizes, so cached blocks are only released while no capture is registered with Warp: beyond the release
+// threshold at context synchronization, all of them when hipMalloc runs out of memory (the allocation is then
+// retried once), and a stream's blocks when the stream is unregistered (during a capture they are set aside until
+// the next synchronization).
+
+struct AllocCache {
+    // (stream freed on, size) -> block; stream NULL: set aside for the next release
+    std::multimap<std::pair<CUstream, size_t>, void*> free_blocks;
+    std::unordered_map<void*, size_t> blocks;  // size of every block the cache owns, live or free
+    std::unordered_map<void*, size_t> offsets;  // offset of a block from its hipMalloc base, when not zero
+    size_t small_misses = 0;  // cache misses for small blocks, to rotate their offsets
+    uint64_t cached_bytes = 0;  // bytes in free_blocks
+    uint64_t live_bytes = 0;  // bytes handed out and not freed
+    uint64_t used_high = 0;  // high-water mark of memory pool usage plus live_bytes
+    uint64_t threshold = 0;  // bytes (live and cached) to keep at synchronization
+};
+
+static bool g_alloc_cache_enabled = true;
+
+// never destroyed: Python may free arrays after static destructors have run at exit
+static std::unordered_map<int, AllocCache>& g_alloc_caches = *new std::unordered_map<int, AllocCache>;  // by ordinal
+static std::recursive_mutex& g_alloc_cache_mutex = *new std::recursive_mutex;
+
+static AllocCache& alloc_cache_get(int ordinal)
+{
+    auto it = g_alloc_caches.find(ordinal);
+    if (it != g_alloc_caches.end())
+        return it->second;
+
+    AllocCache& cache = g_alloc_caches[ordinal];
+    size_t total = 0;
+    cache.threshold = check_cuda(hipDeviceTotalMem(&total, g_devices[ordinal].device)) ? total : UINT64_MAX;
+    return cache;
+}
+
+static inline size_t alloc_cache_round(size_t size)
+{
+    const size_t small = 512, large = size_t(2) << 20;
+    if (size < (size_t(1) << 20))
+        return size < small ? small : (size + small - 1) / small * small;
+    return (size + large - 1) / large * large;
+}
+
+static uint64_t mempool_used_mem(int ordinal)
+{
+    cudaMemPool_t pool;
+    uint64_t used = 0;
+    if (check_cuda(cudaDeviceGetDefaultMemPool(&pool, ordinal)))
+        check_cuda(cudaMemPoolGetAttribute(pool, cudaMemPoolAttrUsedMemCurrent, &used));
+    return used;
+}
+
+// update the high-water mark after Warp's memory usage on the device grew
+static void alloc_cache_note_usage(int ordinal)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_alloc_cache_mutex);
+    AllocCache& cache = alloc_cache_get(ordinal);
+    cache.used_high = std::max(cache.used_high, mempool_used_mem(ordinal) + cache.live_bytes);
+}
+
+// make `stream` wait for the device's other streams known to Warp, the ordering a free on the legacy null stream
+// gives (Warp's streams are blocking)
+static void order_after_device_streams(CUstream stream)
+{
+    hipDevice_t device;
+    if (hipStreamGetDevice(stream, &device) != hipSuccess)
+        return;
+
+    for (const auto& kv : g_streams) {
+        hipDevice_t other_device;
+        if (kv.first != stream && hipStreamGetDevice(kv.first, &other_device) == hipSuccess && other_device == device) {
+            check_cu(cuEventRecord_f(kv.second.cached_event, kv.first));
+            check_cu(cuStreamWaitEvent_f(stream, kv.second.cached_event, CU_EVENT_WAIT_DEFAULT));
+        }
+    }
+}
+
+// free cached blocks, largest first, until live and cached bytes fit in keep_bytes; blocks set aside for release
+// are always freed, and with `stream` all of that stream's blocks are freed instead
+static void alloc_cache_release(AllocCache& cache, uint64_t keep_bytes, CUstream stream = NULL)
+{
+    if (!g_captures.empty())
+        return;
+
+    std::vector<std::multimap<std::pair<CUstream, size_t>, void*>::iterator> order;
+    for (auto it = cache.free_blocks.begin(); it != cache.free_blocks.end(); ++it) {
+        if (!stream || it->first.first == stream)
+            order.push_back(it);
+    }
+    std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) {
+        bool a_aside = a->first.first == NULL, b_aside = b->first.first == NULL;
+        return a_aside != b_aside ? a_aside : a->first.second > b->first.second;
+    });
+
+    bool synchronized = false;
+    for (auto it : order) {
+        if (!stream && it->first.first != NULL && cache.live_bytes + cache.cached_bytes <= keep_bytes)
+            break;
+        if (!synchronized) {
+            // queued work on the block's stream may still use it
+            check_cu(cuCtxSynchronize_f());
+            synchronized = true;
+        }
+        void* ptr = it->second;
+        auto offset_iter = cache.offsets.find(ptr);
+        if (offset_iter != cache.offsets.end()) {
+            check_cuda(hipFree((char*)ptr - offset_iter->second));
+            cache.offsets.erase(offset_iter);
+        } else {
+            check_cuda(hipFree(ptr));
+        }
+        cache.cached_bytes -= it->first.second;
+        cache.blocks.erase(ptr);
+        cache.free_blocks.erase(it);
+    }
+}
+
+static hipError_t alloc_cache_hip_malloc(void** ptr, size_t size)
+{
+    // hipMalloc while a capture is active is legal only in relaxed mode, and the cache cannot see captures that
+    // were not registered with Warp
+    hipStreamCaptureMode mode = hipStreamCaptureModeRelaxed;
+    check_cuda(hipThreadExchangeStreamCaptureMode(&mode));
+    hipError_t res = hipMalloc(ptr, size);
+    check_cuda(hipThreadExchangeStreamCaptureMode(&mode));
+    return res;
+}
+
+// a stream-ordered allocation on a stream that is not capturing
+static void* alloc_cache_alloc(int ordinal, CUstream stream, size_t size)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_alloc_cache_mutex);
+    AllocCache& cache = alloc_cache_get(ordinal);
+
+    void* ptr = NULL;
+    size_t block_size = size;
+    auto it = cache.free_blocks.lower_bound(std::make_pair(stream, size));
+    if (it != cache.free_blocks.end() && it->first.first == stream && it->first.second <= size + size / 8) {
+        ptr = it->second;
+        block_size = it->first.second;
+        cache.cached_bytes -= block_size;
+        cache.free_blocks.erase(it);
+    } else {
+        // hipMalloc starts small blocks at page boundaries, where frequently updated data in different blocks can
+        // map to the same L2 channel; start each small block at one of 16 offsets 256 bytes apart instead
+        size_t offset = size < (size_t(1) << 20) ? cache.small_misses++ % 16 * 256 : 0;
+        hipError_t res = alloc_cache_hip_malloc(&ptr, size + offset);
+        if (res == hipErrorOutOfMemory && cache.cached_bytes > 0 && g_captures.empty()) {
+            (void)hipGetLastError();
+            alloc_cache_release(cache, 0);
+            res = alloc_cache_hip_malloc(&ptr, size + offset);
+        }
+        if (!check_cuda(res)) {
+            (void)hipGetLastError();
+            return NULL;
+        }
+        if (offset) {
+            ptr = (char*)ptr + offset;
+            cache.offsets[ptr] = offset;
+        }
+    }
+
+    cache.blocks[ptr] = block_size;
+    cache.live_bytes += block_size;
+    alloc_cache_note_usage(ordinal);
+    return ptr;
+}
+
+// take back a block the cache owns, freed while no capture is active; false if the cache does not own it
+static bool alloc_cache_free(void* context, void* ptr)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_alloc_cache_mutex);
+    auto cache_iter = g_alloc_caches.find(wp_cuda_context_get_device_ordinal(context));
+    if (cache_iter == g_alloc_caches.end())
+        return false;
+    AllocCache& cache = cache_iter->second;
+    auto block_iter = cache.blocks.find(ptr);
+    if (block_iter == cache.blocks.end())
+        return false;
+
+    size_t size = block_iter->second;
+    ContextInfo* context_info = get_context_info(context);
+    CUstream stream = context_info ? context_info->stream : NULL;
+    // with no stream to order its reuse on, the block waits for the next release
+    if (stream)
+        order_after_device_streams(stream);
+    cache.live_bytes -= size;
+    cache.cached_bytes += size;
+    cache.free_blocks.emplace(std::make_pair(stream, size), ptr);
+    return true;
+}
+
+static void alloc_cache_synchronize(void* context)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_alloc_cache_mutex);
+    auto cache_iter = g_alloc_caches.find(wp_cuda_context_get_device_ordinal(context));
+    if (cache_iter != g_alloc_caches.end())
+        alloc_cache_release(cache_iter->second, cache_iter->second.threshold);
+}
+
+// a stream is going away: free its cached blocks, or set them aside for the next release during a capture
+static void alloc_cache_stream_unregister(void* context, CUstream stream)
+{
+    std::lock_guard<std::recursive_mutex> lock(g_alloc_cache_mutex);
+    auto cache_iter = g_alloc_caches.find(wp_cuda_context_get_device_ordinal(context));
+    if (cache_iter == g_alloc_caches.end())
+        return;
+    AllocCache& cache = cache_iter->second;
+
+    if (g_captures.empty()) {
+        ContextGuard guard(context);
+        alloc_cache_release(cache, 0, stream);
+        return;
+    }
+    for (auto it = cache.free_blocks.lower_bound(std::make_pair(stream, size_t(0)));
+         it != cache.free_blocks.end() && it->first.first == stream;) {
+        cache.free_blocks.emplace(std::make_pair(CUstream(NULL), it->first.second), it->second);
+        it = cache.free_blocks.erase(it);
+    }
+}
+#endif
+
 static void deferred_free(void* ptr, void* context, bool is_async)
 {
     FreeInfo free_info;
@@ -569,6 +911,13 @@ static int free_deferred_allocs(void* context = NULL)
             ContextGuard guard(free_info.context);
 
             if (free_info.is_async) {
+#if WP_ENABLE_HIP
+                if (alloc_cache_free(free_info.context, free_info.ptr)) {
+                    ++num_freed_allocs;
+                    it = g_deferred_free_list.erase(it);
+                    continue;
+                }
+#endif
                 // this could be a regular stream-ordered allocation or a graph allocation
                 cudaError_t res = cudaFreeAsync(free_info.ptr, NULL);
                 if (res != cudaSuccess) {
@@ -814,9 +1163,22 @@ void* wp_alloc_device_async(void* context, size_t s, const char* tag)
     CUstream stream = context_info->stream;
 
     void* ptr = NULL;
+#if WP_ENABLE_HIP
+    if (g_alloc_cache_enabled && stream && !wp_cuda_stream_is_capturing(stream)) {
+        int ordinal = wp_cuda_context_get_device_ordinal(context);
+        ptr = alloc_cache_alloc(ordinal, stream, alloc_cache_round(s));
+        if (g_alloc_tracker.enabled && ptr)
+            g_alloc_tracker.record_alloc(ptr, s, ALLOC_KIND_DEVICE, ordinal, tag);
+        return ptr;
+    }
+#endif
     check_cuda(cudaMallocAsync(&ptr, s, stream));
 
     if (ptr) {
+#if WP_ENABLE_HIP
+        if (g_alloc_cache_enabled)
+            alloc_cache_note_usage(wp_cuda_context_get_device_ordinal(context));
+#endif
         // if the stream is capturing, the allocation requires special handling
         if (wp_cuda_stream_is_capturing(stream)) {
             // check if this is a known capture
@@ -888,6 +1250,23 @@ void* wp_alloc_device_managed(void* context, size_t s, const char* tag)
 
     return ptr;
 }
+#if defined(__HIP_PLATFORM_AMD__)
+// Free on the current stream once the device's other streams known to Warp have finished their
+// queued work, the ordering a free on the legacy null stream gives (Warp's streams are blocking).
+static void free_async_after_device_streams(void* context, void* ptr)
+{
+    ContextInfo* context_info = get_context_info(context);
+    CUstream stream = context_info ? context_info->stream : NULL;
+    hipDevice_t device;
+    if (!stream || hipStreamGetDevice(stream, &device) != hipSuccess) {
+        check_cuda(cudaFreeAsync(ptr, NULL));
+        return;
+    }
+
+    order_after_device_streams(stream);
+    check_cuda(cudaFreeAsync(ptr, stream));
+}
+#endif
 
 void wp_free_device_async(void* context, void* ptr, void** dbg_node_ret)
 {
@@ -912,7 +1291,13 @@ void wp_free_device_async(void* context, void* ptr, void** dbg_node_ret)
             // cudaFreeAsync on the null stream does not block or trigger synchronization, but it postpones
             // the deallocation until a synchronization point is reached, so preceding work on this pointer
             // should safely complete.
+#if defined(__HIP_PLATFORM_AMD__)
+            // On HIP a free on the null stream keeps the host waiting for queued device work.
+            if (!alloc_cache_free(context, ptr))
+                free_async_after_device_streams(context, ptr);
+#else
             check_cuda(cudaFreeAsync(ptr, NULL));
+#endif
         } else {
             // We must defer the free operation until graph capture completes.
             deferred_free(ptr, context, true);
@@ -1099,12 +1484,60 @@ bool wp_memcpy_d2h(void* context, void* dest, void* src, size_t n, void* stream)
 
     begin_cuda_range(WP_TIMING_MEMCPY, cuda_stream, context, "memcpy DtoH");
 
+#if WP_ENABLE_HIP
+    // HIP runs an asynchronous copy on the legacy stream while a blocking stream is captured, where CUDA refuses it
+    // (cudaErrorStreamCaptureImplicit) and invalidates the capture; HIP's synchronous copy refuses it the same way
+    if (!cuda_stream
+        && is_context_capturing_blocking_stream(context ? static_cast<CUcontext>(context) : get_current_context())) {
+        bool result = check_cuda(cudaMemcpy(dest, src, n, cudaMemcpyDeviceToHost));
+        end_cuda_range(WP_TIMING_MEMCPY, cuda_stream);
+        return result;
+    }
+#endif
+
     bool result = check_cuda(cudaMemcpyAsync(dest, src, n, cudaMemcpyDeviceToHost, cuda_stream));
 
     end_cuda_range(WP_TIMING_MEMCPY, cuda_stream);
 
     return result;
 }
+
+#if WP_ENABLE_HIP
+static __global__ void hip_memcpy_d2d_kernel(uint8_t* dest, const uint8_t* src, size_t n)
+{
+    const size_t stride = size_t(gridDim.x) * blockDim.x;
+    size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (((uintptr_t(dest) | uintptr_t(src) | n) & 15) == 0) {
+        for (; i < n / 16; i += stride)
+            reinterpret_cast<uint4*>(dest)[i] = reinterpret_cast<const uint4*>(src)[i];
+        return;
+    }
+    for (; i < n; i += stride)
+        dest[i] = src[i];
+}
+
+// HIP assigns a captured device-to-device memcpy between two allocations made in the capture to device 0, and a graph
+// captured on another device then fails to instantiate (hipErrorNotSupported), so a capture on another device copies
+// with a kernel when the memory belongs to the current device (the kernel cannot reach a peer device's memory)
+cudaError_t wp_hip_memcpy_d2d_async(void* dest, const void* src, size_t n, cudaStream_t stream)
+{
+    hipStreamCaptureStatus status = hipStreamCaptureStatusNone;
+    int stream_device = 0;
+    int current_device = 0;
+    if (n == 0 || hipStreamIsCapturing(stream, &status) != hipSuccess || status != hipStreamCaptureStatusActive
+        || hipStreamGetDevice(stream, &stream_device) != hipSuccess || stream_device == 0
+        || hipGetDevice(&current_device) != hipSuccess || current_device != stream_device)
+        return cudaMemcpyAsync(dest, src, n, cudaMemcpyDeviceToDevice, stream);
+
+    const unsigned int threads = 256;
+    const size_t items = (((uintptr_t(dest) | uintptr_t(src) | n) & 15) == 0) ? n / 16 : n;
+    const unsigned int blocks = unsigned(std::min<size_t>((items + threads - 1) / threads, 4096));
+    hip_memcpy_d2d_kernel<<<blocks, threads, 0, stream>>>(
+        static_cast<uint8_t*>(dest), static_cast<const uint8_t*>(src), n
+    );
+    return cudaGetLastError();
+}
+#endif
 
 bool wp_memcpy_d2d(void* context, void* dest, void* src, size_t n, void* stream)
 {
@@ -1118,7 +1551,11 @@ bool wp_memcpy_d2d(void* context, void* dest, void* src, size_t n, void* stream)
 
     begin_cuda_range(WP_TIMING_MEMCPY, cuda_stream, context, "memcpy DtoD");
 
+#if WP_ENABLE_HIP
+    bool result = check_cuda(wp_hip_memcpy_d2d_async(dest, src, n, cuda_stream));
+#else
     bool result = check_cuda(cudaMemcpyAsync(dest, src, n, cudaMemcpyDeviceToDevice, cuda_stream));
+#endif
 
     end_cuda_range(WP_TIMING_MEMCPY, cuda_stream);
 
@@ -1275,13 +1712,16 @@ bool wp_memcpy_batch(void* context, void** dsts, void** srcs, size_t* sizes, siz
 
 __global__ void memset_kernel(int* dest, int value, size_t n)
 {
-    const size_t tid
-        = static_cast<size_t>(blockDim.x) * static_cast<size_t>(blockIdx.x) + static_cast<size_t>(threadIdx.x);
+    const size_t tid = WP_GRID_THREAD_INDEX;
 
     if (tid < n) {
         dest[tid] = value;
     }
 }
+
+#if WP_ENABLE_HIP && defined(_WIN32)
+template <typename T> __global__ void memtile_value_kernel(T* dst, T value, size_t n);
+#endif
 
 bool wp_memset_device(void* context, void* dest, int value, size_t n, void* stream)
 {
@@ -1295,7 +1735,27 @@ bool wp_memset_device(void* context, void* dest, int value, size_t n, void* stre
 
     begin_cuda_range(WP_TIMING_MEMSET, cuda_stream, context, "memset");
 
+#if WP_ENABLE_HIP && defined(_WIN32)
+    // On Windows the HIP runtime can fail to launch a graph whose memset node targets memory
+    // allocated in the same graph (hipErrorInvalidValue), so captured memsets use a kernel.
+    bool result = true;
+    if (!wp_cuda_stream_is_capturing(cuda_stream)) {
+        result = check_cuda(cudaMemsetAsync(dest, value, n, cuda_stream));
+    } else if (n) {
+        const unsigned int byte = value & 0xff;
+        if ((reinterpret_cast<size_t>(dest) & 3) == 0 && (n & 3) == 0)
+            memset_kernel<<<wp_launch_grid((n / 4 + 255) / 256, 256), 256, 0, cuda_stream>>>(
+                (int*)dest, int(byte * 0x01010101u), n / 4
+            );
+        else
+            memtile_value_kernel<<<wp_launch_grid((n + 255) / 256, 256), 256, 0, cuda_stream>>>(
+                (uint8_t*)dest, uint8_t(byte), n
+            );
+        result = check_cuda(cudaGetLastError());
+    }
+#else
     bool result = check_cuda(cudaMemsetAsync(dest, value, n, cuda_stream));
+#endif
 
     end_cuda_range(WP_TIMING_MEMSET, cuda_stream);
 
@@ -1336,7 +1796,7 @@ template <size_t N> static FillValue<N> make_fill_value(const void* src, size_t 
 // fill memory buffer with a value: generic memtile kernel using memcpy for each element
 __global__ void memtile_kernel(void* dst, const void* src, size_t srcsize, size_t n)
 {
-    size_t tid = static_cast<size_t>(blockDim.x) * static_cast<size_t>(blockIdx.x) + static_cast<size_t>(threadIdx.x);
+    size_t tid = WP_GRID_THREAD_INDEX;
     if (tid < n) {
         memcpy((int8_t*)dst + srcsize * tid, src, srcsize);
     }
@@ -1344,7 +1804,7 @@ __global__ void memtile_kernel(void* dst, const void* src, size_t srcsize, size_
 
 template <size_t N> __global__ void memtile_kernel_by_value(void* dst, FillValue<N> value, size_t srcsize, size_t n)
 {
-    size_t tid = static_cast<size_t>(blockDim.x) * static_cast<size_t>(blockIdx.x) + static_cast<size_t>(threadIdx.x);
+    size_t tid = WP_GRID_THREAD_INDEX;
     if (tid < n) {
         memcpy((int8_t*)dst + srcsize * tid, value.bytes, srcsize);
     }
@@ -1376,7 +1836,7 @@ static bool launch_memtile_kernel_by_value(void* dst, const void* src, size_t sr
 // this should be faster than memtile_kernel, but requires proper alignment of dst
 template <typename T> __global__ void memtile_value_kernel(T* dst, T value, size_t n)
 {
-    size_t tid = static_cast<size_t>(blockDim.x) * static_cast<size_t>(blockIdx.x) + static_cast<size_t>(threadIdx.x);
+    size_t tid = WP_GRID_THREAD_INDEX;
     if (tid < n) {
         dst[tid] = value;
     }
@@ -1457,7 +1917,7 @@ static __global__ void array_copy_1d_kernel(
     size_t elem_size
 )
 {
-    size_t i = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x);
+    size_t i = WP_GRID_THREAD_INDEX;
     if (i < n) {
         size_t src_idx = src_indices ? src_indices[i] : i;
         size_t dst_idx = dst_indices ? dst_indices[i] : i;
@@ -1478,7 +1938,7 @@ static __global__ void array_copy_2d_kernel(
     size_t elem_size
 )
 {
-    size_t tid = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x);
+    size_t tid = WP_GRID_THREAD_INDEX;
     size_t n = shape[1];
     size_t i = tid / n;
     size_t j = tid % n;
@@ -1504,7 +1964,7 @@ static __global__ void array_copy_3d_kernel(
     size_t elem_size
 )
 {
-    size_t tid = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x);
+    size_t tid = WP_GRID_THREAD_INDEX;
     size_t n = shape[1];
     size_t o = shape[2];
     size_t i = tid / (n * o);
@@ -1535,7 +1995,7 @@ static __global__ void array_copy_4d_kernel(
     size_t elem_size
 )
 {
-    size_t tid = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x);
+    size_t tid = WP_GRID_THREAD_INDEX;
     size_t n = shape[1];
     size_t o = shape[2];
     size_t p = shape[3];
@@ -1565,7 +2025,7 @@ static __global__ void array_copy_from_fabric_kernel(
     wp::fabricarray_t<void> src, void* dst_data, size_t dst_stride, const int* dst_indices, size_t elem_size
 )
 {
-    size_t tid = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x);
+    size_t tid = WP_GRID_THREAD_INDEX;
 
     if (tid < src.size) {
         size_t dst_idx = dst_indices ? dst_indices[tid] : tid;
@@ -1579,7 +2039,7 @@ static __global__ void array_copy_from_fabric_indexed_kernel(
     wp::indexedfabricarray_t<void> src, void* dst_data, size_t dst_stride, const int* dst_indices, size_t elem_size
 )
 {
-    size_t tid = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x);
+    size_t tid = WP_GRID_THREAD_INDEX;
 
     if (tid < src.size) {
         size_t src_index = src.indices[tid];
@@ -1594,7 +2054,7 @@ static __global__ void array_copy_to_fabric_kernel(
     wp::fabricarray_t<void> dst, const void* src_data, size_t src_stride, const int* src_indices, size_t elem_size
 )
 {
-    size_t tid = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x);
+    size_t tid = WP_GRID_THREAD_INDEX;
 
     if (tid < dst.size) {
         size_t src_idx = src_indices ? src_indices[tid] : tid;
@@ -1612,7 +2072,7 @@ static __global__ void array_copy_to_fabric_indexed_kernel(
     size_t elem_size
 )
 {
-    size_t tid = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x);
+    size_t tid = WP_GRID_THREAD_INDEX;
 
     if (tid < dst.size) {
         size_t src_idx = src_indices ? src_indices[tid] : tid;
@@ -1627,7 +2087,7 @@ static __global__ void array_copy_to_fabric_indexed_kernel(
 static __global__ void
 array_copy_fabric_to_fabric_kernel(wp::fabricarray_t<void> dst, wp::fabricarray_t<void> src, size_t elem_size)
 {
-    size_t tid = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x);
+    size_t tid = WP_GRID_THREAD_INDEX;
 
     if (tid < dst.size) {
         const void* src_ptr = fabricarray_element_ptr(src, tid, elem_size);
@@ -1641,7 +2101,7 @@ static __global__ void array_copy_fabric_to_fabric_indexed_kernel(
     wp::indexedfabricarray_t<void> dst, wp::fabricarray_t<void> src, size_t elem_size
 )
 {
-    size_t tid = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x);
+    size_t tid = WP_GRID_THREAD_INDEX;
 
     if (tid < dst.size) {
         const void* src_ptr = fabricarray_element_ptr(src, tid, elem_size);
@@ -1656,7 +2116,7 @@ static __global__ void array_copy_fabric_indexed_to_fabric_kernel(
     wp::fabricarray_t<void> dst, wp::indexedfabricarray_t<void> src, size_t elem_size
 )
 {
-    size_t tid = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x);
+    size_t tid = WP_GRID_THREAD_INDEX;
 
     if (tid < dst.size) {
         size_t src_index = src.indices[tid];
@@ -1671,7 +2131,7 @@ static __global__ void array_copy_fabric_indexed_to_fabric_indexed_kernel(
     wp::indexedfabricarray_t<void> dst, wp::indexedfabricarray_t<void> src, size_t elem_size
 )
 {
-    size_t tid = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x);
+    size_t tid = WP_GRID_THREAD_INDEX;
 
     if (tid < dst.size) {
         size_t src_index = src.indices[tid];
@@ -1939,7 +2399,7 @@ static __global__ void array_fill_1d_kernel_by_value(
     void* data, size_t n, size_t stride, const int* indices, FillValue<N> value, size_t value_size
 )
 {
-    size_t i = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x);
+    size_t i = WP_GRID_THREAD_INDEX;
     if (i < n) {
         size_t idx = indices ? indices[i] : i;
         char* p = (char*)data + idx * stride;
@@ -1957,7 +2417,7 @@ static __global__ void array_fill_2d_kernel_by_value(
     size_t value_size
 )
 {
-    size_t tid = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x);
+    size_t tid = WP_GRID_THREAD_INDEX;
     size_t n = shape[1];
     size_t i = tid / n;
     size_t j = tid % n;
@@ -1979,7 +2439,7 @@ static __global__ void array_fill_3d_kernel_by_value(
     size_t value_size
 )
 {
-    size_t tid = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x);
+    size_t tid = WP_GRID_THREAD_INDEX;
     size_t n = shape[1];
     size_t o = shape[2];
     size_t i = tid / (n * o);
@@ -2004,7 +2464,7 @@ static __global__ void array_fill_4d_kernel_by_value(
     size_t value_size
 )
 {
-    size_t tid = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x);
+    size_t tid = WP_GRID_THREAD_INDEX;
     size_t n = shape[1];
     size_t o = shape[2];
     size_t p = shape[3];
@@ -2026,7 +2486,7 @@ template <size_t N>
 static __global__ void
 array_fill_fabric_kernel_by_value(wp::fabricarray_t<void> fa, FillValue<N> value, size_t value_size)
 {
-    size_t tid = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x);
+    size_t tid = WP_GRID_THREAD_INDEX;
     if (tid < fa.size) {
         void* dst_ptr = fabricarray_element_ptr(fa, tid, value_size);
         memcpy(dst_ptr, value.bytes, value_size);
@@ -2037,7 +2497,7 @@ template <size_t N>
 static __global__ void
 array_fill_fabric_indexed_kernel_by_value(wp::indexedfabricarray_t<void> ifa, FillValue<N> value, size_t value_size)
 {
-    size_t tid = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x);
+    size_t tid = WP_GRID_THREAD_INDEX;
     if (tid < ifa.size) {
         size_t idx = size_t(ifa.indices[tid]);
         if (idx < ifa.fa.size) {
@@ -2158,7 +2618,7 @@ static bool launch_array_fill_by_value(
 static __global__ void
 array_fill_1d_kernel(void* data, size_t n, size_t stride, const int* indices, const void* value, size_t value_size)
 {
-    size_t i = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x);
+    size_t i = WP_GRID_THREAD_INDEX;
     if (i < n) {
         size_t idx = indices ? indices[i] : i;
         char* p = (char*)data + idx * stride;
@@ -2175,7 +2635,7 @@ static __global__ void array_fill_2d_kernel(
     size_t value_size
 )
 {
-    size_t tid = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x);
+    size_t tid = WP_GRID_THREAD_INDEX;
     size_t n = shape[1];
     size_t i = tid / n;
     size_t j = tid % n;
@@ -2196,7 +2656,7 @@ static __global__ void array_fill_3d_kernel(
     size_t value_size
 )
 {
-    size_t tid = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x);
+    size_t tid = WP_GRID_THREAD_INDEX;
     size_t n = shape[1];
     size_t o = shape[2];
     size_t i = tid / (n * o);
@@ -2220,7 +2680,7 @@ static __global__ void array_fill_4d_kernel(
     size_t value_size
 )
 {
-    size_t tid = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x);
+    size_t tid = WP_GRID_THREAD_INDEX;
     size_t n = shape[1];
     size_t o = shape[2];
     size_t p = shape[3];
@@ -2240,7 +2700,7 @@ static __global__ void array_fill_4d_kernel(
 
 static __global__ void array_fill_fabric_kernel(wp::fabricarray_t<void> fa, const void* value, size_t value_size)
 {
-    size_t tid = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x);
+    size_t tid = WP_GRID_THREAD_INDEX;
     if (tid < fa.size) {
         void* dst_ptr = fabricarray_element_ptr(fa, tid, value_size);
         memcpy(dst_ptr, value, value_size);
@@ -2250,7 +2710,7 @@ static __global__ void array_fill_fabric_kernel(wp::fabricarray_t<void> fa, cons
 static __global__ void
 array_fill_fabric_indexed_kernel(wp::indexedfabricarray_t<void> ifa, const void* value, size_t value_size)
 {
-    size_t tid = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x);
+    size_t tid = WP_GRID_THREAD_INDEX;
     if (tid < ifa.size) {
         size_t idx = size_t(ifa.indices[tid]);
         if (idx < ifa.fa.size) {
@@ -2447,7 +2907,24 @@ int wp_cuda_driver_version()
         return 0;
 }
 
+#if WP_ENABLE_HIP
+// built without a CUDA Toolkit; see wp_hip_runtime_version()
+int wp_cuda_toolkit_version() { return 0; }
+
+int wp_hip_runtime_version()
+{
+    int version = 0;
+    return hipRuntimeGetVersion(&version) == hipSuccess ? version : 0;
+}
+
+void wp_hip_set_alloc_cache_enabled(int enable) { g_alloc_cache_enabled = enable != 0; }
+#else
 int wp_cuda_toolkit_version() { return CUDA_VERSION; }
+
+int wp_hip_runtime_version() { return 0; }
+
+void wp_hip_set_alloc_cache_enabled(int enable) { (void)enable; }
+#endif
 
 int wp_nvrtc_version()
 {
@@ -2469,6 +2946,12 @@ const char* wp_libmathdx_version()
 
 bool wp_cuda_driver_is_initialized() { return is_cuda_driver_initialized(); }
 
+#if WP_ENABLE_HIP
+// hipRTC compiles for any target the ROCm compiler supports and has no architecture list
+int wp_nvrtc_supported_arch_count() { return 0; }
+
+void wp_nvrtc_supported_archs(int* archs) { (void)archs; }
+#else
 int wp_nvrtc_supported_arch_count()
 {
     int count;
@@ -2484,6 +2967,7 @@ void wp_nvrtc_supported_archs(int* archs)
         check_nvrtc(nvrtcGetSupportedArchs(archs));
     }
 }
+#endif
 
 int wp_cuda_device_get_count()
 {
@@ -2519,6 +3003,17 @@ int wp_cuda_device_get_arch(int ordinal)
     if (ordinal >= 0 && ordinal < int(g_devices.size()))
         return g_devices[ordinal].arch;
     return 0;
+}
+
+const char* wp_cuda_device_get_arch_name(int ordinal)
+{
+#if WP_ENABLE_HIP
+    if (ordinal >= 0 && ordinal < int(g_devices.size()))
+        return g_devices[ordinal].arch_name;
+#else
+    (void)ordinal;
+#endif
+    return "";
 }
 
 int wp_cuda_device_get_sm_count(int ordinal)
@@ -2642,6 +3137,14 @@ int wp_cuda_pointer_get_memory_kind(void* context, void* ptr)
     return WP_MEMORY_KIND_CUDA_DEVICE;
 }
 
+int wp_cuda_device_is_texture_hardware_supported(int ordinal, int ndim)
+{
+    if (ordinal >= 0 && ordinal < int(g_devices.size()))
+        return ndim == 3 ? g_devices[ordinal].is_texture3d_hardware_supported
+                         : g_devices[ordinal].is_texture_hardware_supported;
+    return 0;
+}
+
 int wp_cuda_device_is_mempool_supported(int ordinal)
 {
     if (ordinal >= 0 && ordinal < int(g_devices.size()))
@@ -2676,6 +3179,12 @@ int wp_cuda_device_set_mempool_release_threshold(int ordinal, uint64_t threshold
         fprintf(stderr, "Warp error: Failed to set memory pool attribute on device %d\n", ordinal);
         return 0;
     }
+#if WP_ENABLE_HIP
+    if (g_alloc_cache_enabled) {
+        std::lock_guard<std::recursive_mutex> lock(g_alloc_cache_mutex);
+        alloc_cache_get(ordinal).threshold = threshold;
+    }
+#endif
 
     return 1;  // success
 }
@@ -2696,6 +3205,12 @@ uint64_t wp_cuda_device_get_mempool_release_threshold(int ordinal)
         return 0;
     }
 
+#if WP_ENABLE_HIP
+    if (g_alloc_cache_enabled) {
+        std::lock_guard<std::recursive_mutex> lock(g_alloc_cache_mutex);
+        return alloc_cache_get(ordinal).threshold;
+    }
+#endif
     uint64_t threshold = 0;
     if (!check_cuda(cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold))) {
         fprintf(stderr, "Warp error: Failed to get memory pool release threshold on device %d\n", ordinal);
@@ -2729,6 +3244,13 @@ uint64_t wp_cuda_device_get_mempool_used_mem_current(int ordinal)
         );
         return 0;
     }
+#if WP_ENABLE_HIP
+    if (g_alloc_cache_enabled) {
+        // the pool does not see the cache's blocks
+        std::lock_guard<std::recursive_mutex> lock(g_alloc_cache_mutex);
+        mem_used += alloc_cache_get(ordinal).live_bytes;
+    }
+#endif
 
     return mem_used;
 }
@@ -2757,6 +3279,13 @@ uint64_t wp_cuda_device_get_mempool_used_mem_high(int ordinal)
         );
         return 0;
     }
+#if WP_ENABLE_HIP
+    if (g_alloc_cache_enabled) {
+        std::lock_guard<std::recursive_mutex> lock(g_alloc_cache_mutex);
+        alloc_cache_note_usage(ordinal);
+        mem_high_water_mark = std::max(mem_high_water_mark, alloc_cache_get(ordinal).used_high);
+    }
+#endif
 
     return mem_high_water_mark;
 }
@@ -2890,6 +3419,10 @@ void wp_cuda_context_synchronize(void* context)
         check_cu(cuCtxSynchronize_f());
     }
 
+#if WP_ENABLE_HIP
+    alloc_cache_synchronize(context);
+#endif
+
     // check_cuda(cudaDeviceGraphMemTrim(wp_cuda_context_get_device_ordinal(context)));
 }
 
@@ -2985,7 +3518,12 @@ void wp_cuda_context_set_stream(void* context, void* stream, int sync)
             if (old_stream_info) {
                 CUevent cached_event = old_stream_info->cached_event;
                 check_cu(cuEventRecord_f(cached_event, old_stream));
-                check_cu(cuStreamWaitEvent_f(new_stream, cached_event, CU_EVENT_WAIT_DEFAULT));
+#if WP_ENABLE_HIP
+                if (!new_stream && wp_cuda_stream_is_capturing(old_stream))
+                    check_cu(refuse_legacy_stream_capture_wait(cached_event));
+                else
+#endif
+                    check_cu(cuStreamWaitEvent_f(new_stream, cached_event, CU_EVENT_WAIT_DEFAULT));
             }
         }
 
@@ -3216,7 +3754,8 @@ void wp_cuda_ipc_get_event_handle(void* context, void* event, char* out_buffer)
 {
     ContextGuard guard(context);
 
-    CUipcEventHandle eventHandle;
+    // zeroed so that a failed query reads as an invalid (all-zero) handle
+    CUipcEventHandle eventHandle = {};
     check_cu(cuIpcGetEventHandle_f(&eventHandle, static_cast<CUevent>(event)));
     memcpy(out_buffer, eventHandle.reserved, CU_IPC_HANDLE_SIZE);
 }
@@ -3292,6 +3831,10 @@ void wp_cuda_stream_unregister(void* context, void* stream)
 
     CUstream cuda_stream = static_cast<CUstream>(stream);
 
+#if WP_ENABLE_HIP
+    alloc_cache_stream_unregister(context, cuda_stream);
+#endif
+
     StreamInfo* stream_info = get_stream_info(cuda_stream);
     if (stream_info) {
         // release stream info
@@ -3315,11 +3858,25 @@ void wp_cuda_stream_wait_event(void* stream, void* event, bool external)
 {
     // the external flag can only be used during graph capture
     if (external && !g_captures.empty() && wp_cuda_stream_is_capturing(stream)) {
+#if WP_ENABLE_HIP
+        if (is_event_recorded_in_capture(static_cast<CUevent>(event), static_cast<CUstream>(stream))) {
+            check_cu(
+                cuStreamWaitEvent_f(static_cast<CUstream>(stream), static_cast<CUevent>(event), CU_EVENT_WAIT_DEFAULT)
+            );
+            return;
+        }
+#endif
         // wait for an external event during graph capture
         check_cu(
             cuStreamWaitEvent_f(static_cast<CUstream>(stream), static_cast<CUevent>(event), CU_EVENT_WAIT_EXTERNAL)
         );
     } else {
+#if WP_ENABLE_HIP
+        if (!stream && is_event_recorded_in_active_capture(static_cast<CUevent>(event))) {
+            check_cu(refuse_legacy_stream_capture_wait(static_cast<CUevent>(event)));
+            return;
+        }
+#endif
         check_cu(
             cuStreamWaitEvent_f(static_cast<CUstream>(stream), static_cast<CUevent>(event), CU_EVENT_WAIT_DEFAULT)
         );
@@ -3340,6 +3897,16 @@ void wp_cuda_stream_wait_stream(void* stream, void* other_stream, void* event, b
     }
 
     check_cu(cuEventRecordWithFlags_f(static_cast<CUevent>(event), static_cast<CUstream>(other_stream), record_flags));
+#if WP_ENABLE_HIP
+    note_event_record(static_cast<CUevent>(event), static_cast<CUstream>(other_stream));
+    if (wait_flags == CU_EVENT_WAIT_EXTERNAL
+        && is_event_recorded_in_capture(static_cast<CUevent>(event), static_cast<CUstream>(stream)))
+        wait_flags = CU_EVENT_WAIT_DEFAULT;
+    if (!stream && wp_cuda_stream_is_capturing(other_stream)) {
+        check_cu(refuse_legacy_stream_capture_wait(static_cast<CUevent>(event)));
+        return;
+    }
+#endif
     check_cu(cuStreamWaitEvent_f(static_cast<CUstream>(stream), static_cast<CUevent>(event), wait_flags));
 }
 
@@ -3393,7 +3960,13 @@ void* wp_cuda_event_create(void* context, unsigned flags)
         return NULL;
 }
 
-void wp_cuda_event_destroy(void* event) { check_cu(cuEventDestroy_f(static_cast<CUevent>(event))); }
+void wp_cuda_event_destroy(void* event)
+{
+#if WP_ENABLE_HIP
+    g_capture_event_records.erase(static_cast<CUevent>(event));
+#endif
+    check_cu(cuEventDestroy_f(static_cast<CUevent>(event)));
+}
 
 int wp_cuda_event_query(void* event)
 {
@@ -3418,6 +3991,9 @@ void wp_cuda_event_record(void* event, void* stream, bool external)
     } else {
         check_cu(cuEventRecord_f(static_cast<CUevent>(event), static_cast<CUstream>(stream)));
     }
+#if WP_ENABLE_HIP
+    note_event_record(static_cast<CUevent>(event), static_cast<CUstream>(stream));
+#endif
 }
 
 void wp_cuda_event_synchronize(void* event) { check_cu(cuEventSynchronize_f(static_cast<CUevent>(event))); }
@@ -3901,6 +4477,59 @@ int wp_cuda_graph_alloc_query(void* alloc_node, void* query_node)
 }
 
 // Support for conditional graph nodes available with CUDA 12.4+.
+// pausing and resuming a capture; HIP provides hipStreamBeginCaptureToGraph, but no conditional graph nodes
+#if CUDA_VERSION >= 12040 || WP_ENABLE_HIP
+
+bool wp_cuda_graph_pause_capture(void* context, void* stream, void** graph_ret)
+{
+    ContextGuard guard(context);
+
+    CUstream cuda_stream = static_cast<CUstream>(stream);
+    if (!check_cuda(cudaStreamEndCapture(cuda_stream, (cudaGraph_t*)graph_ret)))
+        return false;
+    return true;
+}
+
+bool wp_cuda_graph_resume_capture(void* context, void* stream, void* graph)
+{
+    ContextGuard guard(context);
+
+    CUstream cuda_stream = static_cast<CUstream>(stream);
+    cudaGraph_t cuda_graph = static_cast<cudaGraph_t>(graph);
+
+    std::vector<cudaGraphNode_t> leaf_nodes;
+    if (!get_graph_leaf_nodes(cuda_graph, leaf_nodes))
+        return false;
+
+    // Resume with the same capture mode the user picked at begin time so a
+    // pause/resume cycle (driven by conditional/while graph nodes) does not
+    // silently downgrade Global/Relaxed captures to ThreadLocal. The stream
+    // must already be known to Warp with an active CaptureInfo at this
+    // point because the resume path is only reached after a matching pause
+    // on a Warp-managed capture; if either is missing something is badly
+    // out of sync, fail fast rather than guess a mode.
+    StreamInfo* stream_info = get_stream_info(cuda_stream);
+    if (!stream_info) {
+        wp::set_error_string("Warp error: resume_capture called on unknown stream");
+        return false;
+    }
+    CaptureInfo* capture = stream_info->capture;
+    if (!capture) {
+        wp::set_error_string("Warp error: resume_capture called on stream with no active capture");
+        return false;
+    }
+    cudaStreamCaptureMode resume_mode = capture->mode;
+
+    if (!check_cuda(cudaStreamBeginCaptureToGraph(
+            cuda_stream, cuda_graph, leaf_nodes.data(), nullptr, leaf_nodes.size(), resume_mode
+        )))
+        return false;
+
+    return true;
+}
+
+#endif
+
 #if CUDA_VERSION >= 12040
 
 // CUBIN or PTX data for compiled conditional modules, loaded on demand, keyed on device architecture
@@ -4045,54 +4674,6 @@ static CUfunction get_conditional_kernel(void* context, int arch, bool use_ptx, 
     }
 
     return kernel;
-}
-
-bool wp_cuda_graph_pause_capture(void* context, void* stream, void** graph_ret)
-{
-    ContextGuard guard(context);
-
-    CUstream cuda_stream = static_cast<CUstream>(stream);
-    if (!check_cuda(cudaStreamEndCapture(cuda_stream, (cudaGraph_t*)graph_ret)))
-        return false;
-    return true;
-}
-
-bool wp_cuda_graph_resume_capture(void* context, void* stream, void* graph)
-{
-    ContextGuard guard(context);
-
-    CUstream cuda_stream = static_cast<CUstream>(stream);
-    cudaGraph_t cuda_graph = static_cast<cudaGraph_t>(graph);
-
-    std::vector<cudaGraphNode_t> leaf_nodes;
-    if (!get_graph_leaf_nodes(cuda_graph, leaf_nodes))
-        return false;
-
-    // Resume with the same capture mode the user picked at begin time so a
-    // pause/resume cycle (driven by conditional/while graph nodes) does not
-    // silently downgrade Global/Relaxed captures to ThreadLocal. The stream
-    // must already be known to Warp with an active CaptureInfo at this
-    // point because the resume path is only reached after a matching pause
-    // on a Warp-managed capture; if either is missing something is badly
-    // out of sync, fail fast rather than guess a mode.
-    StreamInfo* stream_info = get_stream_info(cuda_stream);
-    if (!stream_info) {
-        wp::set_error_string("Warp error: resume_capture called on unknown stream");
-        return false;
-    }
-    CaptureInfo* capture = stream_info->capture;
-    if (!capture) {
-        wp::set_error_string("Warp error: resume_capture called on stream with no active capture");
-        return false;
-    }
-    cudaStreamCaptureMode resume_mode = capture->mode;
-
-    if (!check_cuda(cudaStreamBeginCaptureToGraph(
-            cuda_stream, cuda_graph, leaf_nodes.data(), nullptr, leaf_nodes.size(), resume_mode
-        )))
-        return false;
-
-    return true;
 }
 
 // https://developer.nvidia.com/blog/constructing-cuda-graphs-with-dynamic-parameters/#combined_approach
@@ -4486,6 +5067,7 @@ bool wp_cuda_graph_set_condition(void* context, void* stream, int arch, bool use
 #else
 // stubs for conditional graph node API if CUDA toolkit is too old.
 
+#if !WP_ENABLE_HIP
 bool wp_cuda_graph_pause_capture(void* context, void* stream, void** graph_ret)
 {
     wp::set_error_string("Warp error: Warp must be built with CUDA Toolkit 12.4+ to enable conditional graph nodes");
@@ -4497,6 +5079,7 @@ bool wp_cuda_graph_resume_capture(void* context, void* stream, void* graph)
     wp::set_error_string("Warp error: Warp must be built with CUDA Toolkit 12.4+ to enable conditional graph nodes");
     return false;
 }
+#endif
 
 bool wp_cuda_graph_insert_if_else(
     void* context, void* stream, int arch, bool use_ptx, int* condition, void** if_graph_ret, void** else_graph_ret
@@ -4618,6 +5201,150 @@ bool check_nvjitlink_result(nvJitLinkHandle handle, nvJitLinkResult result, cons
 }
 #endif
 
+#if WP_ENABLE_HIP
+size_t wp_hip_compile_program(
+    const char* src,
+    const char* program_name,
+    const char* target,
+    const char* include_dir,
+    bool debug,
+    int optimization_level,
+    bool verbose,
+    bool verify_fp,
+    bool fast_math,
+    bool fuse_fp,
+    bool lineinfo,
+    const char* output_path
+)
+{
+    const bool print_debug = (std::getenv("WARP_DEBUG") != nullptr);
+
+    std::vector<std::string> stored_options;
+    stored_options.push_back(std::string("--offload-arch=") + target);
+    stored_options.push_back(std::string("-I") + include_dir);
+    stored_options.push_back("-std=c++17");
+    stored_options.push_back("-O" + std::to_string(std::min(std::max(optimization_level, 0), 3)));
+
+    if (debug) {
+        stored_options.push_back("-D_DEBUG");
+        stored_options.push_back("-g");
+    } else {
+        stored_options.push_back("-DNDEBUG");
+        if (lineinfo)
+            stored_options.push_back("-gline-tables-only");
+    }
+
+    stored_options.push_back(verify_fp ? "-DWP_VERIFY_FP" : "-UWP_VERIFY_FP");
+    stored_options.push_back("-DWP_ENABLE_MATHDX=0");
+#if defined(_WIN32)
+    // mipmapped textures may be sampled in software on GPUs with image support (see texture.cpp)
+    stored_options.push_back("-DWP_TEXTURE_SOFTWARE_FALLBACK=1");
+#endif
+
+    if (fast_math) {
+        // what NVRTC's --use_fast_math enables (approximate functions and division, denormals flushed to zero);
+        // Clang's -ffast-math would also reassociate, ignore signed zeros and assume finite values
+        stored_options.push_back("-fapprox-func");
+        stored_options.push_back("-freciprocal-math");
+        stored_options.push_back("-fgpu-flush-denormals-to-zero");
+    }
+
+    // Fuse multiply-adds within one expression only: contracting across statements lets the same expression,
+    // inlined in two places of one kernel, round differently on AMD GPUs. fuse_fp=False disables fusion;
+    // WP_FUSE_FP marks the one region that still contracts across statements (evaluate_node_solid_angle).
+    stored_options.push_back(fuse_fp ? "-ffp-contract=on" : "-ffp-contract=off");
+    if (fuse_fp)
+        stored_options.push_back("-DWP_FUSE_FP");
+
+    std::vector<const char*> opts;
+    for (const std::string& opt : stored_options)
+        opts.push_back(opt.c_str());
+
+    // NVRTC compiles functions without an execution space qualifier for the device
+    // (--device-as-default-execution-space); Clang's pragma makes them host and device,
+    // which gives the same result in a device-only compile
+    //
+    // __CUDA_ARCH__ is defined (after hipRTC's own headers) so that user code which selects its device
+    // branch with `#if defined(__CUDA_ARCH__)` takes it; Warp's headers test __HIP_DEVICE_COMPILE__ first.
+    // The low value keeps numeric architecture tests in user code on their portable branches.
+    std::string full_src = std::string("#pragma clang force_cuda_host_device begin\n#define __CUDA_ARCH__ 1\n#line 1\n")
+        + src + "\n#pragma clang force_cuda_host_device end\n";
+
+    hiprtcProgram prog;
+    hiprtcResult res = hiprtcCreateProgram(&prog, full_src.c_str(), program_name, 0, NULL, NULL);
+    if (!check_nvrtc(res))
+        return size_t(res);
+
+    if (print_debug) {
+        printf("hipRTC options:\n");
+        for (auto o : opts)
+            printf("%s\n", o);
+    }
+
+    res = hiprtcCompileProgram(prog, int(opts.size()), opts.data());
+
+    if (!check_nvrtc(res) || verbose) {
+        size_t log_size;
+        if (check_nvrtc(hiprtcGetProgramLogSize(prog, &log_size)) && log_size > 1) {
+            std::vector<char> log(log_size);
+            if (check_nvrtc(hiprtcGetProgramLog(prog, log.data()))) {
+                if (res != HIPRTC_SUCCESS)
+                    fprintf(stderr, "%s", log.data());
+                else
+                    fprintf(stdout, "%s", log.data());
+            }
+        }
+
+        if (res != HIPRTC_SUCCESS) {
+            hiprtcDestroyProgram(&prog);
+            return size_t(res);
+        }
+    }
+
+    // save the code object
+    size_t output_size;
+    res = hiprtcGetCodeSize(prog, &output_size);
+    if (check_nvrtc(res)) {
+        std::vector<char> output(output_size);
+        res = hiprtcGetCode(prog, output.data());
+        if (check_nvrtc(res) && !write_file(output.data(), output.size(), output_path, "wb"))
+            res = hiprtcResult(-1);
+    }
+
+    check_nvrtc(hiprtcDestroyProgram(&prog));
+
+    return res;
+}
+
+size_t wp_cuda_compile_program(
+    const char* cuda_src,
+    const char* program_name,
+    int arch,
+    const char* arch_suffix,
+    const char* include_dir,
+    int num_cuda_include_dirs,
+    const char** cuda_include_dirs,
+    bool debug,
+    int optimization_level,
+    bool verbose,
+    bool verify_fp,
+    bool fast_math,
+    bool fuse_fp,
+    bool lineinfo,
+    bool compile_time_trace,
+    bool precompiled_headers,
+    const char* output_path,
+    const char* pch_dir,
+    size_t num_ltoirs,
+    char** ltoirs,
+    size_t* ltoir_sizes,
+    int* ltoir_input_types
+)
+{
+    fprintf(stderr, "Warp error: ROCm builds compile kernels with wp_hip_compile_program()\n");
+    return size_t(-1);
+}
+#else
 size_t wp_cuda_compile_program(
     const char* cuda_src,
     const char* program_name,
@@ -4961,6 +5688,26 @@ size_t wp_cuda_compile_program(
     return res;
 }
 
+size_t wp_hip_compile_program(
+    const char* src,
+    const char* program_name,
+    const char* target,
+    const char* include_dir,
+    bool debug,
+    int optimization_level,
+    bool verbose,
+    bool verify_fp,
+    bool fast_math,
+    bool fuse_fp,
+    bool lineinfo,
+    const char* output_path
+)
+{
+    fprintf(stderr, "Warp error: hipRTC compilation requires a ROCm build of Warp\n");
+    return size_t(-1);
+}
+#endif  // WP_ENABLE_HIP
+
 #if WP_ENABLE_MATHDX
 bool check_cufftdx_result(commondxStatusType result, const char* file, int line)
 {
@@ -5285,6 +6032,13 @@ void* wp_cuda_load_module(void* context, const char* path)
     int driver_cuda_version = 0;
     CUmodule module = NULL;
 
+#if WP_ENABLE_HIP
+    (void)driver_cuda_version;
+    if (load_ptx) {
+        fprintf(stderr, "Warp error: PTX modules cannot be loaded on AMD GPUs\n");
+        return NULL;
+    }
+#else
     if (load_ptx) {
         if (check_cu(cuDriverGetVersion_f(&driver_cuda_version)) && driver_cuda_version >= CUDA_VERSION) {
             // let the driver compile the PTX
@@ -5348,7 +6102,9 @@ void* wp_cuda_load_module(void* context, const char* path)
                 return NULL;
             }
         }
-    } else {
+    } else
+#endif
+    {
         // load CUBIN
         if (!check_cu(cuModuleLoadDataEx_f(&module, input.data(), 0, NULL, NULL))) {
             fprintf(stderr, "Warp CUDA error: Loading module failed\n");
@@ -5404,6 +6160,10 @@ bool wp_cuda_set_kernel_cluster_attrs(void* kernel, int cx, int cy, int cz)
     if (!kernel)
         return false;
 
+#if WP_ENABLE_HIP
+    // Warp launches no thread block clusters on AMD GPUs; kernels run unclustered
+    return true;
+#else
     int total = cx * cy * cz;
     if (total <= 1)
         return true;  // (1,1,1) and other unit shapes are pure no-ops.
@@ -5419,6 +6179,7 @@ bool wp_cuda_set_kernel_cluster_attrs(void* kernel, int cx, int cy, int cz)
     }
 
     return true;
+#endif
 }
 
 int wp_cuda_get_max_cluster_dim(void* context, void* kernel, int block_dim, int dynamic_smem_bytes)
@@ -5426,6 +6187,10 @@ int wp_cuda_get_max_cluster_dim(void* context, void* kernel, int block_dim, int 
     if (!kernel || !context)
         return 1;
 
+#if WP_ENABLE_HIP
+    // Warp launches no thread block clusters on AMD GPUs
+    return 1;
+#else
     ContextGuard guard(context);
 
     // Opt into non-portable cluster sizes so probes above 8 are valid on
@@ -5481,6 +6246,7 @@ int wp_cuda_get_max_cluster_dim(void* context, void* kernel, int block_dim, int 
     cuFuncSetAttribute_f((CUfunction)kernel, non_portable_attr, prior_non_portable);
 
     return max_cluster_dim;
+#endif
 }
 
 void* wp_cuda_get_kernel(void* context, void* module, const char* name)
@@ -5523,12 +6289,17 @@ size_t wp_cuda_launch_kernel(
     if (cluster_dim <= 0) {
         cluster_dim = 1;
     }
+#if WP_ENABLE_HIP
+    // Warp launches no thread block clusters on AMD GPUs
+    cluster_dim = 1;
+#else
     if (cluster_dim > 1) {
         ContextInfo* context_info = get_context_info(static_cast<CUcontext>(context));
         if (!context_info || !context_info->device_info || context_info->device_info->arch < 90) {
             cluster_dim = 1;
         }
     }
+#endif
 
     unsigned int grid_x, grid_y = 1, grid_z = 1;
 
@@ -5541,6 +6312,10 @@ size_t wp_cuda_launch_kernel(
         int natural_grid_dim = (dim + block_dim - 1) / block_dim;
         int grid_dim = natural_grid_dim;
         int cap = (max_blocks > 0) ? max_blocks : 2147483647;
+#if WP_ENABLE_HIP
+        // HIP rejects a grid of more than 2^32 - 1 threads in a dimension; kernels loop over the remaining elements
+        cap = int(std::min(unsigned(cap), 0xFFFFFFFFu / unsigned(block_dim)));
+#endif
         if (grid_dim < 0)
             grid_dim = cap;
         else if (grid_dim > cap)
@@ -5705,7 +6480,7 @@ void wp_cuda_graphics_device_ptr_and_size(void* context, void* resource, uint64_
     size_t bytes;
     check_cu(cuGraphicsResourceGetMappedPointer_f(&device_ptr, &bytes, *(CUgraphicsResource*)resource));
 
-    *ptr = device_ptr;
+    *ptr = (uint64_t)device_ptr;
     *size = bytes;
 }
 

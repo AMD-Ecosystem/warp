@@ -25,6 +25,7 @@ API
    deterministic_max_records
    enable_backward
    enable_graph_capture_module_load_by_default
+   enable_hip_alloc_cache
    enable_mathdx_fft
    enable_mathdx_gemm
    enable_mathdx_solver

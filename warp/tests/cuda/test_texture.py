@@ -2059,6 +2059,94 @@ def test_texture3d_address_mode_tuple(test, device):
     test.assertEqual(tex.address_mode_w, wp.TextureAddressMode.MIRROR)
 
 
+@wp.kernel
+def sample_texture1d_at_u(
+    tex: wp.Texture1D,
+    us: wp.array[float],
+    output: wp.array[float],
+):
+    """Sample a 1D texture at specified U coordinates."""
+    tid = wp.tid()
+    output[tid] = wp.texture_sample(tex, us[tid], dtype=float)
+
+
+def wrap_seam_coords(size: int) -> np.ndarray:
+    """Normalized coordinates a tenth of a texel or more from the texel boundaries next to each WRAP seam."""
+    texels = [k + f for k in (-2, -1, 0, 1, size - 1, size, size + 1) for f in (0.1, 0.4, 0.6, 0.9)]
+    return (np.array(texels, dtype=np.float64) / size).astype(np.float32)
+
+
+def wrap_closest_texel(coords: np.ndarray, size: int) -> np.ndarray:
+    """Texel index that GPU texture hardware selects with CLOSEST filtering and WRAP addressing."""
+    u = coords.astype(np.float64)
+    return np.floor((u - np.floor(u)) * size).astype(np.int64)
+
+
+def test_texture_closest_wrap_seam(test, device):
+    """Test that CLOSEST filtering with WRAP addressing selects texel floor(frac(u) * size) next to the seams.
+
+    In the first half texel past a seam the selected texel is texel 0, not the last texel.
+    """
+    width, height, depth = 64, 8, 4
+    us, vs, ws = wrap_seam_coords(width), wrap_seam_coords(height), wrap_seam_coords(depth)
+
+    # 1D: each texel holds its index
+    tex1d = wp.Texture1D(
+        np.arange(width, dtype=np.float32),
+        filter_mode=wp.TextureFilterMode.CLOSEST,
+        address_mode=wp.TextureAddressMode.WRAP,
+        device=device,
+    )
+    output = wp.zeros(len(us), dtype=float, device=device)
+    wp.launch(
+        sample_texture1d_at_u,
+        dim=len(us),
+        inputs=[tex1d, wp.array(us, dtype=float, device=device), output],
+        device=device,
+    )
+    np.testing.assert_array_equal(output.numpy(), wrap_closest_texel(us, width))
+
+    # 2D: each texel holds x + width * y
+    tex2d = wp.Texture2D(
+        np.arange(width * height, dtype=np.float32).reshape((height, width)),
+        filter_mode=wp.TextureFilterMode.CLOSEST,
+        address_mode=wp.TextureAddressMode.WRAP,
+        device=device,
+    )
+    grid_u, grid_v = np.meshgrid(us, vs, indexing="ij")
+    uvs = np.stack([grid_u.ravel(), grid_v.ravel()], axis=1)
+    output = wp.zeros(len(uvs), dtype=float, device=device)
+    wp.launch(
+        sample_texture2d_at_uv,
+        dim=len(uvs),
+        inputs=[tex2d, wp.array(uvs, dtype=wp.vec2f, device=device), output],
+        device=device,
+    )
+    expected = wrap_closest_texel(uvs[:, 0], width) + width * wrap_closest_texel(uvs[:, 1], height)
+    np.testing.assert_array_equal(output.numpy(), expected)
+
+    # 3D: each texel holds x + width * (y + height * z)
+    tex3d = wp.Texture3D(
+        np.arange(width * height * depth, dtype=np.float32).reshape((depth, height, width)),
+        filter_mode=wp.TextureFilterMode.CLOSEST,
+        address_mode=wp.TextureAddressMode.WRAP,
+        device=device,
+    )
+    grid_u, grid_v, grid_w = np.meshgrid(us, vs, ws, indexing="ij")
+    uvws = np.stack([grid_u.ravel(), grid_v.ravel(), grid_w.ravel()], axis=1)
+    output = wp.zeros(len(uvws), dtype=float, device=device)
+    wp.launch(
+        sample_texture3d_at_uvw,
+        dim=len(uvws),
+        inputs=[tex3d, wp.array(uvws, dtype=wp.vec3f, device=device), output],
+        device=device,
+    )
+    expected = wrap_closest_texel(uvws[:, 0], width) + width * (
+        wrap_closest_texel(uvws[:, 1], height) + height * wrap_closest_texel(uvws[:, 2], depth)
+    )
+    np.testing.assert_array_equal(output.numpy(), expected)
+
+
 def test_texture2d_wrap_linear_edge(test, device):
     """Test WRAP mode with LINEAR filtering at texture edge.
 
@@ -2709,6 +2797,95 @@ def sample_texture3d_mipmap(
     output[i, j, k] = wp.texture_sample(tex, wp.vec3f(u, v, w), dtype=float, lod=lod)
 
 
+@wp.kernel
+def sample_texture2d_mipmap_float(
+    tex: wp.Texture2D,
+    output: wp.array2d(dtype=float),
+    width: int,
+    height: int,
+    lod: float,
+):
+    i, j = wp.tid()
+    u = (wp.float(j) + 0.5) / wp.float(width)
+    v = (wp.float(i) + 0.5) / wp.float(height)
+    output[i, j] = wp.texture_sample(tex, wp.vec2f(u, v), dtype=float, lod=lod)
+
+
+@wp.kernel
+def sample_texture1d_f_with_lod(
+    tex: wp.Texture1D, plain: wp.array(dtype=float), with_lod: wp.array(dtype=float), width: int, lod: float
+):
+    tid = wp.tid()
+    u = (wp.float(tid) + 0.25) / wp.float(width)
+    plain[tid] = wp.texture_sample(tex, u, dtype=float)
+    with_lod[tid] = wp.texture_sample(tex, u, dtype=float, lod=lod)
+
+
+@wp.kernel
+def sample_texture1d_v2_with_lod(
+    tex: wp.Texture1D, plain: wp.array(dtype=wp.vec2f), with_lod: wp.array(dtype=wp.vec2f), width: int, lod: float
+):
+    tid = wp.tid()
+    u = (wp.float(tid) + 0.25) / wp.float(width)
+    plain[tid] = wp.texture_sample(tex, u, dtype=wp.vec2f)
+    with_lod[tid] = wp.texture_sample(tex, u, dtype=wp.vec2f, lod=lod)
+
+
+@wp.kernel
+def sample_texture1d_v4_with_lod(
+    tex: wp.Texture1D, plain: wp.array(dtype=wp.vec4f), with_lod: wp.array(dtype=wp.vec4f), width: int, lod: float
+):
+    tid = wp.tid()
+    u = (wp.float(tid) + 0.25) / wp.float(width)
+    plain[tid] = wp.texture_sample(tex, u, dtype=wp.vec4f)
+    with_lod[tid] = wp.texture_sample(tex, u, dtype=wp.vec4f, lod=lod)
+
+
+@wp.kernel
+def sample_texture2d_f_with_lod(
+    tex: wp.Texture2D,
+    plain: wp.array2d(dtype=float),
+    with_lod: wp.array2d(dtype=float),
+    width: int,
+    height: int,
+    lod: float,
+):
+    i, j = wp.tid()
+    uv = wp.vec2f((wp.float(j) + 0.25) / wp.float(width), (wp.float(i) + 0.75) / wp.float(height))
+    plain[i, j] = wp.texture_sample(tex, uv, dtype=float)
+    with_lod[i, j] = wp.texture_sample(tex, uv, dtype=float, lod=lod)
+
+
+@wp.kernel
+def sample_texture2d_v2_with_lod(
+    tex: wp.Texture2D,
+    plain: wp.array2d(dtype=wp.vec2f),
+    with_lod: wp.array2d(dtype=wp.vec2f),
+    width: int,
+    height: int,
+    lod: float,
+):
+    i, j = wp.tid()
+    uv = wp.vec2f((wp.float(j) + 0.25) / wp.float(width), (wp.float(i) + 0.75) / wp.float(height))
+    plain[i, j] = wp.texture_sample(tex, uv, dtype=wp.vec2f)
+    with_lod[i, j] = wp.texture_sample(tex, uv, dtype=wp.vec2f, lod=lod)
+
+
+@wp.kernel
+def sample_texture2d_v4_with_lod(
+    tex: wp.Texture2D,
+    plain: wp.array2d(dtype=wp.vec4f),
+    with_lod: wp.array2d(dtype=wp.vec4f),
+    width: int,
+    height: int,
+    lod: float,
+):
+    i, j = wp.tid()
+    uv = wp.vec2f((wp.float(j) + 0.25) / wp.float(width), (wp.float(i) + 0.75) / wp.float(height))
+    plain[i, j] = wp.texture_sample(tex, uv, dtype=wp.vec4f)
+    with_lod[i, j] = wp.texture_sample(tex, uv, dtype=wp.vec4f, lod=lod)
+
+
 def test_texture2d_mipmap_full_chain(test, device):
     """A texture created with num_mip_levels=0 should expose the full chain down to 1x1."""
     width = height = 16
@@ -2816,6 +2993,105 @@ def test_texture2d_mipmap_rejects_copy(test, device):
         tex.copy_to(np.zeros_like(data))
 
 
+def test_texture2d_mipmap_copy_with_plain_texture(test, device):
+    data = np.zeros((8, 8), dtype=np.float32)
+    plain = wp.Texture2D(data=data, device=device)
+    mipmapped = wp.Texture2D(data=data, num_mip_levels=2, device=device)
+    with test.assertRaisesRegex(RuntimeError, "non-mipmapped"):
+        plain.copy_from(mipmapped)
+    with test.assertRaisesRegex(RuntimeError, "non-mipmapped"):
+        plain.copy_to(mipmapped)
+
+
+def test_texture_mipmap_matches_cpu(test, device):
+    """Sampling a mipmapped texture between and at mip levels gives the CPU texture's result."""
+    rng = np.random.default_rng(7)
+    cases = (
+        (wp.Texture1D, rng.random(32, dtype=np.float32)),
+        (wp.Texture2D, rng.random((16, 32), dtype=np.float32)),
+        (wp.Texture3D, rng.random((8, 16, 8), dtype=np.float32)),
+    )
+    for tex_type, data in cases:
+        for mip_filter_mode in (wp.TextureFilterMode.CLOSEST, wp.TextureFilterMode.LINEAR):
+            # CLOSEST rounds the LOD to a level, so avoid ties that texture hardware may break either way
+            if mip_filter_mode == wp.TextureFilterMode.CLOSEST:
+                lods = (0.0, 0.4, 0.6, 1.25, 2.0, 2.75)
+            else:
+                lods = (0.0, 0.5, 1.25, 2.0, 2.75)
+            with test.subTest(tex_type=tex_type.__name__, mip_filter_mode=mip_filter_mode):
+                results = []
+                for target in ("cpu", device):
+                    tex = tex_type(data=data, num_mip_levels=0, mip_filter_mode=mip_filter_mode, device=target)
+                    out = []
+                    for lod in lods:
+                        if data.ndim == 1:
+                            output = wp.zeros(data.shape, dtype=float, device=target)
+                            wp.launch(
+                                sample_texture1d_mipmap,
+                                dim=data.shape,
+                                inputs=[tex, output, data.shape[0], lod],
+                                device=target,
+                            )
+                        elif data.ndim == 2:
+                            output = wp.zeros(data.shape, dtype=float, device=target)
+                            wp.launch(
+                                sample_texture2d_mipmap_float,
+                                dim=data.shape,
+                                inputs=[tex, output, data.shape[1], data.shape[0], lod],
+                                device=target,
+                            )
+                        else:
+                            output = wp.zeros(data.shape, dtype=float, device=target)
+                            wp.launch(
+                                sample_texture3d_mipmap,
+                                dim=data.shape,
+                                inputs=[tex, output, data.shape[2], data.shape[1], data.shape[0], lod],
+                                device=target,
+                            )
+                        out.append(output.numpy())
+                    results.append(np.stack(out))
+                # texture hardware interpolates with reduced-precision weights; some AMD samplers quantize
+                # the blend between mip levels more coarsely (up to 0.015 observed); on a device with texture
+                # hardware, a texture HIP samples in software has bit 0 of its handle set
+                if data.ndim == 3:
+                    hardware = device.is_texture3d_hardware_supported
+                else:
+                    hardware = device.is_texture_hardware_supported
+                atol = 2e-2 if device.is_hip and hardware and not tex.id & 1 else 1e-2
+                np.testing.assert_allclose(results[1], results[0], atol=atol)
+
+
+def test_texture_lod_ignored_without_mipmaps(test, device):
+    """Sampling a texture created with a single mip level ignores ``lod``."""
+    rng = np.random.default_rng(11)
+    width, height = 16, 8
+    dtypes = {1: float, 2: wp.vec2f, 4: wp.vec4f}
+    kernels_1d = {1: sample_texture1d_f_with_lod, 2: sample_texture1d_v2_with_lod, 4: sample_texture1d_v4_with_lod}
+    kernels_2d = {1: sample_texture2d_f_with_lod, 2: sample_texture2d_v2_with_lod, 4: sample_texture2d_v4_with_lod}
+    for num_channels in (1, 2, 4):
+        shape_1d = (width,) if num_channels == 1 else (width, num_channels)
+        shape_2d = (height, width) if num_channels == 1 else (height, width, num_channels)
+        cases = (
+            (wp.Texture1D, rng.random(shape_1d, dtype=np.float32), kernels_1d[num_channels], (width,), [width]),
+            (
+                wp.Texture2D,
+                rng.random(shape_2d, dtype=np.float32),
+                kernels_2d[num_channels],
+                (height, width),
+                [width, height],
+            ),
+        )
+        for tex_type, data, kernel, dim, sizes in cases:
+            tex = tex_type(data, filter_mode=wp.TextureFilterMode.LINEAR, device=device)
+            test.assertFalse(tex.is_mipmapped)
+            for lod in (0.0, 1.5):
+                with test.subTest(tex_type=tex_type.__name__, num_channels=num_channels, lod=lod):
+                    plain = wp.zeros(dim, dtype=dtypes[num_channels], device=device)
+                    with_lod = wp.zeros(dim, dtype=dtypes[num_channels], device=device)
+                    wp.launch(kernel, dim=dim, inputs=[tex, plain, with_lod, *sizes, lod], device=device)
+                    np.testing.assert_allclose(with_lod.numpy(), plain.numpy(), rtol=0.0, atol=1e-6)
+
+
 def test_texture_mipmap_invalid_levels(test, device):
     data = np.zeros((8, 8), dtype=np.float32)
     # 5 levels for an 8x8 texture is the maximum, 6 should fail.
@@ -2830,6 +3106,17 @@ def test_texture_mipmap_invalid_levels(test, device):
 # ============================================================================
 
 
+def test_texture_interop_requires_hardware(test, device):
+    """Textures sampled in software have no CUDA array, texture or surface object to hand out."""
+    tex = wp.Texture2D(np.zeros((4, 4), dtype=np.float32), surface_access=True, device=device)
+    test.assertGreater(tex.id, 0)
+    for name in ("cuda_array", "cuda_texture", "cuda_surface"):
+        with test.assertRaisesRegex(RuntimeError, "samples textures in software"):
+            getattr(tex, name)
+    with test.assertRaisesRegex(RuntimeError, "samples textures in software"):
+        wp.Texture2D(cuda_array=1, device=device)
+
+
 class TestTexture(unittest.TestCase):
     pass
 
@@ -2837,6 +3124,18 @@ class TestTexture(unittest.TestCase):
 # Register tests - textures work on both CPU and CUDA devices
 cuda_devices = get_selected_cuda_test_devices()
 all_devices = get_test_devices()
+# the CUDA interop handles exist only where texture hardware samples (some AMD GPUs sample in software)
+interop_cuda_devices = [d for d in cuda_devices if d.is_texture_hardware_supported]
+interop_devices = [d for d in all_devices if not d.is_cuda or d.is_texture_hardware_supported]
+interop3d_cuda_devices = [d for d in cuda_devices if d.is_texture3d_hardware_supported]
+interop3d_devices = [d for d in all_devices if not d.is_cuda or d.is_texture3d_hardware_supported]
+
+add_function_test(
+    TestTexture,
+    "test_texture_interop_requires_hardware",
+    test_texture_interop_requires_hardware,
+    devices=[d for d in cuda_devices if not d.is_texture_hardware_supported],
+)
 
 # Core texture tests - run on all devices (CPU + CUDA)
 add_function_test(TestTexture, "test_texture1d_1channel", test_texture1d_1channel, devices=all_devices)
@@ -2883,31 +3182,37 @@ add_function_test(
     devices=cuda_devices,
 )
 add_function_test(
-    TestTexture, "test_texture2d_cuda_interop_handles", test_texture2d_cuda_interop_handles, devices=cuda_devices
+    TestTexture,
+    "test_texture2d_cuda_interop_handles",
+    test_texture2d_cuda_interop_handles,
+    devices=interop_cuda_devices,
 )
 add_function_test(
     TestTexture,
     "test_texture2d_cuda_array_wraps_non_mipmapped",
     test_texture2d_cuda_array_wraps_non_mipmapped,
-    devices=cuda_devices,
+    devices=interop_cuda_devices,
 )
 add_function_test(
     TestTexture,
     "test_texture2d_mipmapped_cuda_array_current_limitation",
     test_texture2d_mipmapped_cuda_array_current_limitation,
-    devices=cuda_devices,
+    devices=interop_cuda_devices,
 )
 add_function_test(
-    TestTexture, "test_texture3d_cuda_interop_handles", test_texture3d_cuda_interop_handles, devices=cuda_devices
+    TestTexture,
+    "test_texture3d_cuda_interop_handles",
+    test_texture3d_cuda_interop_handles,
+    devices=interop3d_cuda_devices,
 )
 add_function_test(
-    TestTexture, "test_texture_id_device_independent", test_texture_id_device_independent, devices=all_devices
+    TestTexture, "test_texture_id_device_independent", test_texture_id_device_independent, devices=interop_devices
 )
 add_function_test(
     TestTexture,
     "test_texture_handle_properties_host_vs_cuda",
     test_texture_handle_properties_host_vs_cuda,
-    devices=all_devices,
+    devices=interop3d_devices,
 )
 add_function_test(
     TestTexture, "test_texture2d_cuda_array_copy_api", test_texture2d_cuda_array_copy_api, devices=cuda_devices
@@ -2958,31 +3263,31 @@ add_function_test(
     TestTexture,
     "test_texture2d_cuda_surface_property_graph_capture_stability",
     test_texture2d_cuda_surface_property_graph_capture_stability,
-    devices=cuda_devices,
+    devices=interop_cuda_devices,
 )
 add_function_test(
     TestTexture,
     "test_texture2d_cuda_surface_property_api",
     test_texture2d_cuda_surface_property_api,
-    devices=cuda_devices,
+    devices=interop_cuda_devices,
 )
 add_function_test(
     TestTexture,
     "test_texture3d_cuda_surface_property_api",
     test_texture3d_cuda_surface_property_api,
-    devices=cuda_devices,
+    devices=interop3d_cuda_devices,
 )
 add_function_test(
     TestTexture,
     "test_texture2d_cuda_surface_property_requires_surface_access",
     test_texture2d_cuda_surface_property_requires_surface_access,
-    devices=cuda_devices,
+    devices=interop_cuda_devices,
 )
 add_function_test(
     TestTexture,
     "test_texture3d_cuda_surface_property_requires_surface_access",
     test_texture3d_cuda_surface_property_requires_surface_access,
-    devices=cuda_devices,
+    devices=interop3d_cuda_devices,
 )
 
 # Interpolation tests - run on all devices
@@ -3047,6 +3352,8 @@ add_function_test(
     TestTexture, "test_texture3d_address_mode_tuple", test_texture3d_address_mode_tuple, devices=all_devices
 )
 add_function_test(TestTexture, "test_texture2d_wrap_linear_edge", test_texture2d_wrap_linear_edge, devices=all_devices)
+# GPU texture hardware rounds CLOSEST coordinates down, which the CPU sampler does not do next to WRAP seams
+add_function_test(TestTexture, "test_texture_closest_wrap_seam", test_texture_closest_wrap_seam, devices=cuda_devices)
 add_function_test(
     TestTexture, "test_texture2d_mirror_linear_edge", test_texture2d_mirror_linear_edge, devices=all_devices
 )
@@ -3128,6 +3435,19 @@ add_function_test(
     TestTexture,
     "test_texture_mipmap_invalid_levels",
     test_texture_mipmap_invalid_levels,
+    devices=all_devices,
+)
+add_function_test(
+    TestTexture,
+    "test_texture2d_mipmap_copy_with_plain_texture",
+    test_texture2d_mipmap_copy_with_plain_texture,
+    devices=cuda_devices,
+)
+add_function_test(TestTexture, "test_texture_mipmap_matches_cpu", test_texture_mipmap_matches_cpu, devices=cuda_devices)
+add_function_test(
+    TestTexture,
+    "test_texture_lod_ignored_without_mipmaps",
+    test_texture_lod_ignored_without_mipmaps,
     devices=all_devices,
 )
 

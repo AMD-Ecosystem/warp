@@ -685,6 +685,9 @@ class TestUnifiedMemory(unittest.TestCase):
 
     @unittest.skipUnless(get_cuda_device_pair_with_peer_access_support(), "Requires devices with peer access support")
     @unittest.skipUnless(check_p2p(), "Peer-to-Peer transfers not supported")
+    @unittest.skipUnless(
+        is_mempool_access_revocable(get_cuda_device_pair_with_peer_access_support()), MEMPOOL_ACCESS_NOT_REVOCABLE
+    )
     def test_unified_memory_verify_uses_peer_access_for_default_cuda_allocations(self):
         """Default CUDA allocations use peer-access state for cross-GPU verification.
 
@@ -722,6 +725,9 @@ class TestUnifiedMemory(unittest.TestCase):
 
     @unittest.skipUnless(get_cuda_device_pair_with_peer_access_support(), "Requires devices with peer access support")
     @unittest.skipUnless(check_p2p(), "Peer-to-Peer transfers not supported")
+    @unittest.skipUnless(
+        is_mempool_access_revocable(get_cuda_device_pair_with_peer_access_support()), MEMPOOL_ACCESS_NOT_REVOCABLE
+    )
     def test_unified_memory_verify_uses_parent_allocator_for_default_cuda_slices(self):
         """Slices of default CUDA allocations should follow the base array's allocator.
 
@@ -760,6 +766,9 @@ class TestUnifiedMemory(unittest.TestCase):
     @unittest.skipUnless(
         get_cuda_device_pair_with_mempool_access_support(), "Requires devices with mempool access support"
     )
+    @unittest.skipUnless(
+        is_mempool_access_revocable(get_cuda_device_pair_with_mempool_access_support()), MEMPOOL_ACCESS_NOT_REVOCABLE
+    )
     def test_unified_memory_device_can_access_uses_mempool_state_when_target_mempools_enabled(self):
         """Device.can_access() follows the target device's current built-in allocator mode.
 
@@ -792,6 +801,9 @@ class TestUnifiedMemory(unittest.TestCase):
         get_cuda_device_pair_with_mempool_access_support(), "Requires devices with mempool access support"
     )
     @unittest.skipUnless(check_p2p(), "Peer-to-Peer transfers not supported")
+    @unittest.skipUnless(
+        is_mempool_access_revocable(get_cuda_device_pair_with_mempool_access_support()), MEMPOOL_ACCESS_NOT_REVOCABLE
+    )
     def test_unified_memory_verify_uses_mempool_access_for_cuda_mempool_allocations(self):
         """CUDA mempool allocations use mempool-access state for cross-GPU verification.
 
@@ -833,6 +845,9 @@ class TestUnifiedMemory(unittest.TestCase):
         get_cuda_device_pair_with_mempool_access_support(), "Requires devices with mempool access support"
     )
     @unittest.skipUnless(check_p2p(), "Peer-to-Peer transfers not supported")
+    @unittest.skipUnless(
+        is_mempool_access_revocable(get_cuda_device_pair_with_mempool_access_support()), MEMPOOL_ACCESS_NOT_REVOCABLE
+    )
     def test_unified_memory_verify_uses_parent_allocator_for_cuda_mempool_slices(self):
         """Slices of CUDA mempool allocations should follow the base array's allocator.
 
@@ -939,6 +954,10 @@ class TestUnifiedMemory(unittest.TestCase):
         The mempool access predicate is mocked instead of toggling the actual
         CUDA pool access state because CUDA recommends keeping pool
         accessibility stable over the lifetime of the pool.
+
+        With the allocation cache on AMD GPUs, the mempool allocator returns
+        hipMalloc blocks outside graph capture, so peer access is the switch
+        that governs the source array, and that predicate is mocked instead.
         """
 
         target_device, peer_device = get_cuda_device_pair_with_mempool_access_support()
@@ -954,9 +973,15 @@ class TestUnifiedMemory(unittest.TestCase):
 
             self.assertEqual(type(src._allocator).__name__, "CudaMempoolAllocator")
 
+            access_predicate = "is_mempool_access_enabled"
+            if warp_context.runtime.is_hip_alloc_cache_enabled:
+                with patch.object(warp_context, "is_mempool_access_enabled", return_value=False):
+                    self.assertTrue(wp.can_access(peer_device, src))
+                access_predicate = "is_peer_access_enabled"
+
             # Do not toggle the real CUDA default pool access here. CUDA recommends keeping pool accessibility
             # stable, and toggling it in this rejection test can make later real peer-read tests flaky on some drivers.
-            with patch.object(warp_context, "is_mempool_access_enabled", return_value=False) as mock_access:
+            with patch.object(warp_context, access_predicate, return_value=False) as mock_access:
                 self.assertFalse(wp.can_access(peer_device, src))
                 mock_access.assert_called_with(target_device, peer_device)
 
