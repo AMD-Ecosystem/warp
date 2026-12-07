@@ -11323,6 +11323,7 @@ def cuda_profiler_start(device: DeviceLike = None):
     Has no effect on CPU-only builds or when ``device`` is not a CUDA device. Profiler
     control is not reference-counted, so nested or overlapping start/stop calls on the
     same context are not tracked—each call maps directly to the underlying CUDA call.
+    On AMD GPUs the call does nothing; ``rocprofv3`` profiles the whole run.
 
     Args:
         device: Device whose CUDA context profiling is started for.
@@ -11342,6 +11343,7 @@ def cuda_profiler_stop(device: DeviceLike = None):
 
     This is equivalent to the driver API ``cuProfilerStop`` and operates on the CUDA
     context of ``device`` (the current device by default). See :func:`cuda_profiler_start`.
+    On AMD GPUs the call does nothing.
 
     Args:
         device: Device whose CUDA context profiling is stopped for.

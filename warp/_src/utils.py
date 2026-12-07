@@ -1698,7 +1698,8 @@ class ScopedCudaProfiler:
 
     The attached profiler and its configuration determine which activity is
     collected, including CUDA API calls, allocations, transfers, kernels, and
-    synchronization.
+    synchronization. On AMD GPUs the context manager does nothing; ``rocprofv3``
+    profiles the whole run.
 
     Args:
         device: Device whose CUDA context profiling is controlled for.

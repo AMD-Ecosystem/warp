@@ -166,7 +166,9 @@ static inline hipError_t wp_hip_graph_launch(hipGraphExec_t graph_exec, hipStrea
 #define cudaStreamCaptureStatusActive               hipStreamCaptureStatusActive
 #define cudaStreamCaptureStatusNone                 hipStreamCaptureStatusNone
 #define cudaStreamEndCapture                        hipStreamEndCapture
+#define cudaStreamGetFlags                          hipStreamGetFlags
 #define cudaStreamIsCapturing                       hipStreamIsCapturing
+#define cudaStreamNonBlocking                       hipStreamNonBlocking
 #define cudaStreamSetCaptureDependencies            hipStreamSetCaptureDependencies
 #define cudaStreamSynchronize                       hipStreamSynchronize
 #define cudaStream_t                                hipStream_t

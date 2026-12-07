@@ -691,6 +691,11 @@ CUresult cuMipmappedArrayGetLevel_f(CUarray* pLevelArray, CUmipmappedArray hMipm
     return hip_driver_result(hipMipmappedArrayGetLevel(pLevelArray, hMipmappedArray, level));
 }
 
+// Profiler range control does nothing on AMD GPUs; rocprofv3 profiles the whole run
+CUresult cuProfilerStart_f() { return CUDA_SUCCESS; }
+
+CUresult cuProfilerStop_f() { return CUDA_SUCCESS; }
+
 #else
 
 // the minimum CUDA version required from the driver
