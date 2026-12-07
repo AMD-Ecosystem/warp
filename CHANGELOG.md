@@ -14,6 +14,9 @@
   `(const char* arch)`. On HIP, callers pass `arch=0` and `arch_suffix="gfx???"`.
 - `warp/tests/test_fem.py` was removed upstream; AMD's HIP-skip filter for `test_capturability` and
   `test_integrate_high_order` is ported to `warp/tests/fem/test_fem_integrate.py`.
+- Fix tile reductions, scans and sorts on RDNA GPUs (gfx10, gfx11, gfx12): the warp size was fixed at
+  64 for all AMD targets, but RDNA runs wave32, so e.g. `wp.tile_sum()` returned only half the sum
+  with `block_dim >= 64`.
 
 ## [1.13.0] - 2026-05-04
 
