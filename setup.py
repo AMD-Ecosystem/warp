@@ -206,6 +206,10 @@ class BinaryDistribution(setuptools.Distribution):
         if extra_requirements:
             self.install_requires = [*self.install_requires, *extra_requirements]
             self.metadata.install_requires = self.install_requires
+        if rocm_wheel and "+" not in self.metadata.version:
+            # the version names the ROCm the wheel requires and the revision of the port (setuptools may parse the
+            # configuration more than once)
+            self.metadata.version = self.metadata.version.strip() + rocm_label
         if rocm_wheel:
             # PyPI has no ROCm classifier; a ROCm wheel only drops the CUDA ones
             self.metadata.classifiers = [
@@ -235,8 +239,9 @@ def get_warp_libraries(platform):
     return libraries
 
 
-# Returns the requirement on the ROCm Python packages for the ROCm minor version recorded in a
-# ROCm build's marker (the ROCm root on the first line, its version on the second)
+# Returns the requirement on the ROCm Python packages for the ROCm minor version recorded in a ROCm build's marker
+# (the ROCm root on the first line, its version on the second), and the local version label of the wheel, which names
+# that ROCm and the revision of the AMD GPU port (e.g. 1.16.1+rocm10.2.amd0)
 def get_rocm_requirement(marker):
     with open(marker) as f:
         lines = f.read().splitlines()
@@ -244,21 +249,22 @@ def get_rocm_requirement(marker):
     if not match:
         raise Exception(f"{marker} does not record the ROCm version. Please run build_lib.py again.")
     major, minor = int(match[1]), int(match[2])
-    # the wheel's version names the ROCm it requires (e.g. 1.14.0+rocm10.2.0)
     version = pathlib.Path("VERSION.md").read_text().strip()
-    label = re.search(r"\+rocm(\d+)\.(\d+)", version)
-    if not label or (int(label[1]), int(label[2])) != (major, minor):
+    if "+" in version:
         raise Exception(
-            f"The library was built against ROCm {major}.{minor}, but the version {version} in VERSION.md names "
-            f"{'ROCm ' + label[1] + '.' + label[2] if label else 'no ROCm release'}. "
-            "Build against the ROCm the version names, or change the version."
+            f"The version {version} in VERSION.md already has a local label; a ROCm wheel gets its label "
+            "from the build. Remove the label from VERSION.md."
         )
-    return f"rocm>={major}.{minor},<{major}.{minor + 1}"
+    revision = re.search(r"^_amd_revision: int = (\d+)$", pathlib.Path("warp/config.py").read_text(), re.MULTILINE)
+    if not revision:
+        raise Exception("warp/config.py does not define _amd_revision.")
+    return f"rocm>={major}.{minor},<{major}.{minor + 1}", f"+rocm{major}.{minor}.amd{revision[1]}"
 
 
 license_files = ["LICENSE.md", "licenses/*.txt"]
 extra_requirements = []
 rocm_wheel = False
+rocm_label = ""
 
 if wheel_platform is not None:
     warp_binary_libraries = get_warp_libraries(wheel_platform)
@@ -266,7 +272,8 @@ if wheel_platform is not None:
     rocm_wheel = bool(rocm_markers)
     if rocm_markers:
         # A ROCm wheel depends on the ROCm runtime packages and contains no NVIDIA software
-        extra_requirements.append(get_rocm_requirement("warp/" + rocm_markers[0]))
+        rocm_requirement, rocm_label = get_rocm_requirement("warp/" + rocm_markers[0])
+        extra_requirements.append(rocm_requirement)
         nvidia_licenses = ("cuda-LICENSE.txt", "libmathdx-LICENSE.txt", "nvrtc-LICENSE.txt")
         license_files = ["LICENSE.md"] + [
             path.as_posix()

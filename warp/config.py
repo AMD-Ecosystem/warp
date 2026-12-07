@@ -15,6 +15,7 @@ For information on module-level and kernel-level settings, see :doc:`/user_guide
 """
 
 import os as _os
+import re as _re
 import sys as _sys
 import types as _types
 from enum import IntEnum as _IntEnum
@@ -511,6 +512,37 @@ _git_commit_hash: str | None = None
 
 Set automatically by CI, do not modify.
 """
+
+
+_amd_revision: int = 0
+"""Revision of the AMD GPU port of this Warp version.
+
+A fix release of the port increases it. The version of a ROCm build ends with a local label naming the ROCm release
+it was built against and this revision (``1.16.1+rocm10.2.amd0``); ``setup.py`` stamps the same label into the
+wheel version.
+"""
+
+
+def _rocm_version_label() -> str:
+    """Return the local version label of a ROCm build of the Warp library, or an empty string otherwise."""
+    if _os.name == "nt":
+        lib = "warp.dll"
+    elif _sys.platform == "darwin":
+        lib = "libwarp.dylib"
+    else:
+        lib = "warp.so"
+    # a ROCm build leaves a marker next to the library: the ROCm root, then the ROCm version
+    marker = _os.path.join(_os.path.dirname(_os.path.realpath(__file__)), "bin", lib + ".rocm")
+    try:
+        with open(marker) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return ""
+    match = _re.match(r"(\d+)\.(\d+)", lines[1].strip() if len(lines) > 1 else "")
+    return f"+rocm{match[1]}.{match[2]}.amd{_amd_revision}" if match else ""
+
+
+version += _rocm_version_label()
 
 
 _install_config_module_hooks()

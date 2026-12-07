@@ -25,8 +25,9 @@ class TestVersion(unittest.TestCase):
         self.assertRegex(version, r"^\d+\.\d+\.\d+")
 
     def test_dll_versions_match_python_version(self):
-        """Test that native library versions match Python package version exactly."""
-        python_version = wp.config.version
+        """Test that native library versions match the Python package version without its local label."""
+        # the version of a ROCm build carries a local label (+rocm...) that the native libraries do not
+        python_version = wp.config.version.partition("+")[0]
         warp_version = get_warp_version()
         warp_clang_version = get_warp_clang_version()
 
@@ -70,6 +71,10 @@ class TestVerifyLibraryVersion(unittest.TestCase):
     def test_matching_version_does_not_raise(self):
         """A version equal to the expected one passes without raising."""
         _verify_library_version(self._lib(wp_version=lambda: b"1.2.3"), "warp", "wp_version", "1.2.3")
+
+    def test_local_label_is_ignored(self):
+        """A local version label, such as the one a ROCm build's version carries, does not count as a mismatch."""
+        _verify_library_version(self._lib(wp_version=lambda: b"1.2.3"), "warp", "wp_version", "1.2.3+rocm10.2.amd0")
 
     def test_mismatched_version_raises(self):
         """A decoded-but-different version raises RuntimeError naming both versions."""

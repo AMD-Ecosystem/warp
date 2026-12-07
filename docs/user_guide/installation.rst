@@ -81,13 +81,15 @@ the ``pip install`` command, e.g.
 
 The ``--force-reinstall`` option may need to be used to overwrite a previous installation.
 
-Packages for AMD GPUs (``warp_lang-{ver}+rocm10.2.{rev}-py3-none-{platform}.whl``, Linux x86-64 and Windows x86-64)
-are built with ROCm 10.2 and are available on the `AMD-Ecosystem/warp GitHub Releases <https://github.com/AMD-Ecosystem/warp/releases>`_ page.
+Packages for AMD GPUs (``warp_lang-{ver}+rocm{X.Y}.amd{rev}-py3-none-{platform}.whl``, Linux x86-64 and Windows x86-64)
+are available on the `AMD-Ecosystem/warp GitHub Releases <https://github.com/AMD-Ecosystem/warp/releases>`_ page.
+The local version label names the ROCm release a package was built with (``rocm10.2``) and the revision of the
+AMD GPU port (``amd0``); packages for a newer ROCm release are added to the same GitHub release.
 They depend on the ROCm Python packages, which are hosted on AMD's package index rather than PyPI, so pass that index as well, e.g.
 
 .. code-block:: console
 
-    $ pip install https://github.com/AMD-Ecosystem/warp/releases/download/v1.15.0+rocm10.2.0/warp_lang-1.15.0+rocm10.2.0-py3-none-manylinux_2_28_x86_64.whl --extra-index-url https://stable.repo.amd.com/rocm/whl-next/
+    $ pip install https://github.com/AMD-Ecosystem/warp/releases/download/v1.16.1-amd0/warp_lang-1.16.1+rocm10.2.amd0-py3-none-manylinux_2_28_x86_64.whl --extra-index-url https://stable.repo.amd.com/rocm/whl-next/
 
 CUDA Requirements
 -----------------

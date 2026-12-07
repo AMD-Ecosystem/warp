@@ -2482,7 +2482,8 @@ def _verify_library_version(lib, library_name: str, version_symbol: str, expecte
     if not loaded:
         raise RuntimeError(f"The {library_name} native library returned an empty version string.")
 
-    if loaded != expected:
+    # the version of a ROCm build carries a local label (+rocm...) that the native libraries do not
+    if loaded.partition("+")[0] != expected.partition("+")[0]:
         raise RuntimeError(
             f"Version mismatch detected in the {library_name} native library.\n"
             f"  Expected Warp version: {expected}\n"
@@ -7569,7 +7570,7 @@ class Runtime:
             getattr(self.core, name).restype = restype
 
         # Initialize with version verification
-        error = self.core.wp_init(warp.config.version.encode("utf-8"))
+        error = self.core.wp_init(warp.config.version.partition("+")[0].encode("utf-8"))
 
         if error != 0:
             native_error_ptr = self.core.wp_get_error_string()

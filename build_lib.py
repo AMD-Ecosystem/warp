@@ -583,7 +583,8 @@ def main(argv: list[str] | None = None) -> int:
         if nightly_version is not None:
             build_version = nightly_version
         else:
-            build_version = config.version
+            # without the local label a ROCm build's version gets at import
+            build_version = config.version.partition("+")[0]
 
         if args.verbose:
             print(f"Building Warp version {build_version}")
