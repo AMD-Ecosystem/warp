@@ -131,7 +131,6 @@ def test_tile_shared_mem_func(test, device):
     SMALL_DIM_N = 64 // 4
 
     BLOCK_DIM = 256
-    skip_if_shared_memory_exceeded(test, device, DIM_M * DIM_N * 4 * 2 * 2, BLOCK_DIM)
 
     @wp.func
     def add_tile_small():
