@@ -887,6 +887,10 @@ class TestUnifiedMemory(unittest.TestCase):
         get_cuda_device_pair_with_mempool_access_support(), "Requires devices with mempool access support"
     )
     @unittest.skipUnless(check_p2p(), "Peer-to-Peer transfers not supported")
+    @unittest.skipUnless(
+        is_mempool_pointer_kind_supported(get_cuda_device_pair_with_mempool_access_support()),
+        MEMPOOL_POINTER_KIND_UNSUPPORTED,
+    )
     def test_unified_memory_checked_warns_for_unowned_cuda_mempool_pointer(self):
         """CHECKED treats unowned CUDA mempool pointers as unknown access."""
 

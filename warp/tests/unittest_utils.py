@@ -200,6 +200,10 @@ GRAPH_HOST_COPY_OF_CAPTURE_ALLOCATION_UNSUPPORTED = (
     "memory and memory allocated during the capture"
 )
 MULTI_DEVICE_GRAPH_UNSUPPORTED = "HIP cannot instantiate a graph with kernel nodes on more than one device"
+MEMPOOL_POINTER_KIND_UNSUPPORTED = (
+    "HIP cannot classify memory pool pointers (hipPointerGetAttribute with HIP_POINTER_ATTRIBUTE_MEMPOOL_HANDLE "
+    "returns hipErrorNotSupported)"
+)
 
 
 def _devices(devices):
@@ -217,6 +221,17 @@ def is_mempool_access_revocable(devices) -> bool:
     with ``hipMemAccessFlagsProtNone`` returns ``hipErrorInvalidDevice``. Tests that turn memory pool
     peer access off, or restore it to off, skip with :data:`MEMPOOL_ACCESS_NOT_REVOCABLE` there.
     ``devices`` is a device, a sequence of devices or ``None``.
+    """
+    return not any(d.is_hip for d in _devices(devices))
+
+
+def is_mempool_pointer_kind_supported(devices) -> bool:
+    """Return whether a raw pointer into a memory pool allocation is reported as ``MemoryKind.CUDA_MEMPOOL``.
+
+    HIP does not report the memory pool of a pointer: ``hipPointerGetAttribute`` with
+    ``HIP_POINTER_ATTRIBUTE_MEMPOOL_HANDLE`` returns ``hipErrorNotSupported``, so an array that wraps
+    such a pointer reports ``MemoryKind.CUDA_DEVICE``. Tests that rely on the classification skip with
+    :data:`MEMPOOL_POINTER_KIND_UNSUPPORTED` there. ``devices`` is a device, a sequence of devices or ``None``.
     """
     return not any(d.is_hip for d in _devices(devices))
 
