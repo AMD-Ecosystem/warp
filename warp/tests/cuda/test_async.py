@@ -327,6 +327,14 @@ class CopyParams:
 
 
 def copy_template(test, src_ctor, dst_ctor, src_device, dst_device, n, params: CopyParams):
+    if (
+        src_device.is_cuda
+        and dst_device.is_cuda
+        and src_device != dst_device
+        and not is_mempool_access_revocable((src_device, dst_device))
+    ):
+        test.skipTest(MEMPOOL_ACCESS_NOT_REVOCABLE)
+
     # activate the given memory pool configuration
     with (
         wp.ScopedMempool(src_device, params.src_use_mempool),
