@@ -1318,6 +1318,18 @@ void wp_free_device_async(void* context, void* ptr, void** dbg_node_ret)
         auto capture_iter = g_captures.find(capture_id);
         if (capture_iter != g_captures.end() && capture_id == get_capture_id(capture_iter->second->stream)) {
             CaptureInfo* capture = capture_iter->second;
+#if defined(__HIP_PLATFORM_AMD__)
+            // On HIP, relaunching a graph instantiated with hipGraphInstantiateFlagAutoFreeOnLaunch
+            // crashes in hipGraphLaunch when an allocation the graph never frees was captured after
+            // an allocation the graph frees. Graphs whose allocations are all unfreed relaunch
+            // correctly, so let the graph retain the allocation until it is destroyed instead of
+            // adding a free node. External captures keep the free node, since their graphs may be
+            // instantiated without AutoFreeOnLaunch, which cannot relaunch with unfreed allocations.
+            if (!capture->external && !dbg_node_ret) {
+                alloc_info.ref_exists = false;
+                return;
+            }
+#endif
             cudaGraph_t graph = get_capture_graph(capture->stream);
             if (!graph) {
                 fprintf(stderr, "Warp warning: %s: failed to get capture graph\n", __FUNCTION__);

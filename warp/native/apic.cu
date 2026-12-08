@@ -1081,8 +1081,15 @@ void* wp_apic_get_cuda_graph_exec(APICGraph* graph)
         return nullptr;
 
     if (!graph->cuda_graph_exec) {
+#if defined(__HIP_PLATFORM_AMD__)
+        // On HIP the rebuild capture keeps its scratch allocations until the graph is destroyed
+        // (see wp_free_device_async()), so relaunching needs them freed on launch.
+        unsigned long long flags = cudaGraphInstantiateFlagAutoFreeOnLaunch;
+#else
+        unsigned long long flags = 0;
+#endif
         cudaError_t err = cudaGraphInstantiateWithFlags(
-            (cudaGraphExec_t*)&graph->cuda_graph_exec, (cudaGraph_t)graph->cuda_graph, 0
+            (cudaGraphExec_t*)&graph->cuda_graph_exec, (cudaGraph_t)graph->cuda_graph, flags
         );
         if (err != cudaSuccess) {
             wp::set_error_string("Failed to instantiate graph: %d", err);
