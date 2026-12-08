@@ -9,6 +9,7 @@ import numpy as np
 
 import warp as wp
 import warp._src.codegen as codegen
+import warp._src.context as warp_context
 from warp._src.context import ModuleBuilder
 from warp.tests.unittest_utils import add_function_test, assert_np_equal, get_cuda_test_devices, get_test_devices
 
@@ -495,8 +496,9 @@ class TestClusterDim(unittest.TestCase):
         device, so it exercises the "dropped" branch directly (the same compile-path check also fires for JIT loads
         onto a cluster-capable device compiled below sm90, e.g. with ``warp.config.ptx_target_arch`` below 90).
         """
-        if not {80, 90} <= set(wp.get_cuda_supported_archs()):
-            self.skipTest("NVRTC cannot compile for sm_80 and sm_90")
+        wp.init()
+        if warp_context.runtime.is_hip:
+            self.skipTest("Compiling for an AMD GPU requires the target device")
 
         @wp.kernel(cluster_dim=2, module="unique")
         def k(a: wp.array[float]):
