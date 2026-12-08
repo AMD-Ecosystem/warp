@@ -3933,6 +3933,11 @@ int wp_cuda_stream_is_capturing(void* stream)
 
 int wp_cuda_stream_is_blocking(void* stream)
 {
+#if WP_ENABLE_HIP
+    // the default streams are blocking; hipStreamGetFlags() rejects the null stream and crashes on hipStreamLegacy
+    if (stream == nullptr || stream == hipStreamLegacy)
+        return 1;
+#endif
     unsigned int flags = 0;
     check_cuda(cudaStreamGetFlags(static_cast<cudaStream_t>(stream), &flags));
     return !(flags & cudaStreamNonBlocking);
