@@ -1325,6 +1325,7 @@ void wp_free_device_async(void* context, void* ptr, void** dbg_node_ret)
             // correctly, so let the graph retain the allocation until it is destroyed instead of
             // adding a free node. External captures keep the free node, since their graphs may be
             // instantiated without AutoFreeOnLaunch, which cannot relaunch with unfreed allocations.
+            // ROCm issue: https://github.com/ROCm/rocm-systems/issues/17802
             if (!capture->external && !dbg_node_ret) {
                 alloc_info.ref_exists = false;
                 return;
