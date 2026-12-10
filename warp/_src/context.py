@@ -1798,7 +1798,7 @@ def kernel(
             be a positive int and cannot be combined with ``launch_bounds``. The
             ``cuda_max_registers`` option applies only to CUDA kernels and is ignored
             when Warp was built with CUDA Toolkit earlier than 12.4 or when
-            ``wp.config.llvm_cuda`` is ``True``.
+            ``wp.config.llvm_cuda`` is ``True``. It has no effect on AMD GPUs.
         enable_cuda_smem_spilling: If ``True``, allow the CUDA Toolkit used to
             build Warp, when version 13.0 or later, to use shared memory for
             register spills. Warp applies ``enable_cuda_smem_spilling`` independently
@@ -1807,6 +1807,7 @@ def kernel(
             Toolkits, in unsupported device-debug compilation, or when
             ``wp.config.llvm_cuda`` is ``True``. Explicit ``launch_bounds`` are
             recommended to avoid over-allocating shared memory and reducing occupancy.
+            The option has no effect on AMD GPUs.
         cluster_dim: CUDA Thread Block Cluster size as a 1D CTA count.
             Warp emits CUDA ``__cluster_dims__(cluster_dim, 1, 1)`` because
             kernels use a 1D hardware launch grid. Must be a positive int <= 16
@@ -11930,7 +11931,9 @@ def get_cuda_kernel_properties(
         ``"register_count"`` in registers per thread and ``"local_memory_size"``
         in bytes per thread. Values may vary with the device, CUDA toolchain,
         Warp version, compilation options, and ``block_dim``. Future Warp releases
-        may add keys.
+        may add keys. On AMD GPUs, ``"register_count"`` counts vector registers per
+        lane, which is 0 for a kernel that uses none, and ``"local_memory_size"`` is
+        scratch memory per lane.
 
     Raises:
         TypeError: If ``kernel`` is not a Warp kernel.

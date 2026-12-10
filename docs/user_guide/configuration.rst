@@ -149,6 +149,7 @@ Kernel-level settings can be passed as arguments to the :func:`@wp.kernel <warp.
        registers allocated per thread. Must be positive and cannot be combined
        with ``launch_bounds``. Ignored on CPU and when Warp was built with CUDA
        Toolkit earlier than 12.4 or when ``wp.config.llvm_cuda`` is ``True``.
+       No effect on AMD GPUs.
    * - ``enable_cuda_smem_spilling``
      - Boolean
      - ``None``
@@ -156,7 +157,7 @@ Kernel-level settings can be passed as arguments to the :func:`@wp.kernel <warp.
        13.0 or later, to spill registers into shared memory. Silently ignored
        for entry points that use dynamic shared memory, on CPU, with older CUDA
        Toolkits, in unsupported device-debug compilation, and when
-       ``wp.config.llvm_cuda`` is ``True``.
+       ``wp.config.llvm_cuda`` is ``True``. No effect on AMD GPUs.
    * - ``module_options``
      - dict
      - ``None``
