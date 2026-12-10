@@ -387,9 +387,19 @@ class TestModuleAOT(unittest.TestCase):
 
         device = wp.get_device("cuda:0")
 
-        # Explicit architecture targets must be supported by NVRTC.
-        if device.arch not in wp.get_cuda_supported_archs():
-            self.skipTest(f"NVRTC does not support sm_{device.arch}")
+        # Explicit architecture targets are NVRTC compute capabilities, so an AMD GPU
+        # compiles for its device target only.
+        if device.is_hip:
+            archs = []
+            suffix = ".hsaco"
+            target_name = device.arch_name.replace(":", "_")
+        else:
+            # Explicit architecture targets must be supported by NVRTC.
+            if device.arch not in wp.get_cuda_supported_archs():
+                self.skipTest(f"NVRTC does not support sm_{device.arch}")
+            archs = [device.arch]
+            suffix = ".ptx"
+            target_name = f"sm{device.arch}"
 
         try:
             shutil.rmtree(TEST_CACHE_DIR, ignore_errors=True)
@@ -398,17 +408,17 @@ class TestModuleAOT(unittest.TestCase):
             artifact_paths = wp.compile_aot_module(
                 warp.tests.aot.aux_test_hash_reload,
                 device=device,
-                arch=[device.arch],
+                arch=archs,
                 use_ptx=True,
                 module_dir=TEST_CACHE_DIR,
             )
 
             # One artifact for the device target, then one per requested arch, in that order.
-            self.assertEqual(len(artifact_paths), 2)
+            self.assertEqual(len(artifact_paths), 1 + len(archs))
             for path in artifact_paths:
                 self.assertIsInstance(path, Path)
-                self.assertEqual(path.suffix, ".ptx")
-                self.assertIn(f"sm{device.arch}", path.name)
+                self.assertEqual(path.suffix, suffix)
+                self.assertIn(target_name, path.name)
                 self.assertTrue(path.exists(), f"{path} does not exist")
                 self.assertGreater(len(path.read_bytes()), 0)
         finally:
