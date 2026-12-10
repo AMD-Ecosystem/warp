@@ -82,27 +82,26 @@ template <typename T> inline CUDA_CALLABLE T warp_shuffle_down(T val, int offset
     // supported. A plain word buffer (rather than a union over T) avoids the deleted
     // default constructor that a union acquires when T has a non-trivial default
     // constructor (e.g. quaternions and transforms), and is padded up to a word
-    // multiple so partial-word types stay in bounds. The buffers are over-aligned to
-    // max(alignof(T), alignof(Word)) so reinterpreting them as a T* is well-defined for
-    // over-aligned types such as wp::float64 (alignas cannot request less than the
-    // array's natural Word alignment, so the Word floor is required).
+    // multiple so partial-word types stay in bounds. The bytes are moved with memcpy:
+    // storing through a T* and reading back Words breaks strict aliasing, which Clang
+    // exploits by dropping such stores (seen on the pointers in Fabric descriptors).
     typedef unsigned int Word;
 
     constexpr int word_count = (sizeof(T) + sizeof(Word) - 1) / sizeof(Word);
 
-    constexpr size_t buffer_align = alignof(T) > alignof(Word) ? alignof(T) : alignof(Word);
+    Word input[word_count] = {};
+    Word output[word_count] = {};
 
-    alignas(buffer_align) Word input[word_count] = {};
-    alignas(buffer_align) Word output[word_count] = {};
-
-    *reinterpret_cast<T*>(input) = val;
+    memcpy(input, &val, sizeof(T));
 
     WP_PRAGMA_UNROLL
     for (int i = 0; i < word_count; ++i) {
         output[i] = __shfl_down_sync(mask, input[i], offset, WP_TILE_WARP_SIZE);
     }
 
-    return *reinterpret_cast<T*>(output);
+    T result;
+    memcpy(&result, output, sizeof(T));
+    return result;
 }
 
 // vector overload

@@ -127,24 +127,24 @@ template <typename T> inline CUDA_CALLABLE T warp_shuffle_xor(T val, int lane_ma
     // (including quaternions and transforms, which __shfl_xor_sync has no overload
     // for) is supported. Mirrors the generic warp_shuffle_down() fallback; see the
     // comment there for why a plain word buffer is used instead of a union over T and
-    // why the buffers are over-aligned to max(alignof(T), alignof(Word)).
+    // why the bytes are moved with memcpy.
     typedef unsigned int Word;
 
     constexpr int word_count = (sizeof(T) + sizeof(Word) - 1) / sizeof(Word);
 
-    constexpr size_t buffer_align = alignof(T) > alignof(Word) ? alignof(T) : alignof(Word);
+    Word input[word_count] = {};
+    Word output[word_count] = {};
 
-    alignas(buffer_align) Word input[word_count] = {};
-    alignas(buffer_align) Word output[word_count] = {};
-
-    *reinterpret_cast<T*>(input) = val;
+    memcpy(input, &val, sizeof(T));
 
     WP_PRAGMA_UNROLL
     for (int i = 0; i < word_count; ++i) {
         output[i] = __shfl_xor_sync(WP_TILE_SYNC_MASK, input[i], lane_mask);
     }
 
-    return *reinterpret_cast<T*>(output);
+    T result;
+    memcpy(&result, output, sizeof(T));
+    return result;
 }
 
 template <unsigned Length, typename T>

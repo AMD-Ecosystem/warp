@@ -294,6 +294,22 @@ def fa_struct_tile_sort_kernel(
     wp.tile_store(sorted_payloads, values)
 
 
+@wp.func
+def fa_struct_tile_max_tag(a: FabricArrayTilePayload, b: FabricArrayTilePayload):
+    if a.tag > b.tag:
+        return a
+    return b
+
+
+@wp.kernel(enable_backward=False)
+def fa_struct_tile_reduce_kernel(
+    input: wp.array[FabricArrayTilePayload],
+    reduced_payload: wp.array[FabricArrayTilePayload],
+):
+    values = wp.tile_load(input, shape=64, storage="register")
+    wp.tile_store(reduced_payload, wp.tile_reduce(fa_struct_tile_max_tag, values))
+
+
 @wp.kernel(enable_backward=False)
 def fa_struct_tile_read_kernel(
     payloads: wp.array[FabricArrayTilePayload],
@@ -469,6 +485,61 @@ def test_fabricarray_struct_tile_sort(test, device):
         np.array([307.0, 206.0, 305.0, 204.0, 303.0, 202.0, 301.0, 200.0], dtype=np.float32),
     )
     assert_np_equal(tags_out.numpy(), np.array([7, 6, 5, 4, 3, 2, 1, 0], dtype=np.int32))
+
+
+def test_fabricarray_struct_tile_reduce(test, device):
+    """Verify tile reductions keep Fabric descriptors associated with their struct payloads."""
+    payloads = []
+    keepalive = []
+    for i in range(64):
+        values_array = wp.array([100.0 + float(i)], dtype=float, device=device)
+        values_iface = _create_fabric_array_interface(values_array, "values", bucket_sizes=[1])
+        values = wp.fabricarray(data=values_iface, attrib="values")
+
+        indexed_values_array = wp.array([200.0 + float(i), 300.0 + float(i)], dtype=float, device=device)
+        indexed_values_iface = _create_fabric_array_interface(indexed_values_array, "indexed_values", bucket_sizes=[2])
+        indexed_values = wp.fabricarray(data=indexed_values_iface, attrib="indexed_values")
+        indices = wp.array([i % 2], dtype=wp.int32, device=device)
+        indexed_view = indexed_values[indices]
+
+        payload = FabricArrayTilePayload()
+        payload.values = values
+        payload.indexed_values = indexed_view
+        # The largest tag (63) belongs to i = 9, away from lane 0.
+        payload.tag = (i * 7) % 64
+        payloads.append(payload)
+        keepalive.append((values_iface, indexed_values_iface, values, indexed_values, indices, indexed_view))
+
+    input_wp = wp.array(payloads, dtype=FabricArrayTilePayload, device=device)
+    expected = input_wp.numpy()[9]
+
+    for block_dim in (32, 64, 128):
+        reduced_payload = wp.zeros(1, dtype=FabricArrayTilePayload, device=device)
+        wp.launch_tiled(
+            fa_struct_tile_reduce_kernel,
+            dim=[1],
+            inputs=[input_wp],
+            outputs=[reduced_payload],
+            block_dim=block_dim,
+            device=device,
+        )
+
+        # Compare the descriptors before dereferencing them on the device.
+        test.assertEqual(reduced_payload.numpy()[0].tobytes(), expected.tobytes())
+
+        values_out = wp.empty(1, dtype=float, device=device)
+        indexed_values_out = wp.empty(1, dtype=float, device=device)
+        tags_out = wp.empty(1, dtype=int, device=device)
+        wp.launch(
+            fa_struct_tile_read_kernel,
+            dim=1,
+            inputs=[reduced_payload],
+            outputs=[values_out, indexed_values_out, tags_out],
+            device=device,
+        )
+        assert_np_equal(values_out.numpy(), np.array([109.0], dtype=np.float32))
+        assert_np_equal(indexed_values_out.numpy(), np.array([309.0], dtype=np.float32))
+        assert_np_equal(tags_out.numpy(), np.array([63], dtype=np.int32))
 
 
 def test_fabricarray_in_struct_to(test, device):
@@ -1379,6 +1450,9 @@ add_function_test(
 )
 add_function_test(
     TestFabricArray, "test_fabricarray_struct_tile_sort", test_fabricarray_struct_tile_sort, devices=cuda_devices
+)
+add_function_test(
+    TestFabricArray, "test_fabricarray_struct_tile_reduce", test_fabricarray_struct_tile_reduce, devices=cuda_devices
 )
 add_function_test(TestFabricArray, "test_fabricarray_in_struct_to", test_fabricarray_in_struct_to, devices=devices)
 add_function_test(TestFabricArray, "test_fabricarray_empty", test_fabricarray_empty, devices=devices)
