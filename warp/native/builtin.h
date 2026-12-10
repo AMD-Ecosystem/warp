@@ -2027,9 +2027,13 @@ CUDA_CALLABLE inline void slice_assert_step_nonzero(const slice_t& slice)
         return;
     }
 
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     printf("slice step cannot be zero\n");
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_trap();
+#else
     __trap();
+#endif
 #else
     _wp_assert("slice step cannot be zero", __FILE__, unsigned(__LINE__));
 #endif
