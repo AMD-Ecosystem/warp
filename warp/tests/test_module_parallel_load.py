@@ -232,13 +232,21 @@ class TestModuleParallelLoad(unittest.TestCase):
         valid_module = _generate_modules(1)[0]
         device = wp.get_device("cuda:0")
 
+        if device.is_hip:
+            # HIP always has a current device, so the caller's context is another device's
+            if wp.get_cuda_device_count() < 2:
+                self.skipTest("Requires two AMD GPUs because HIP always has a current device")
+            caller_context = wp.get_device("cuda:1").context
+        else:
+            caller_context = None
+
         original_context = context.runtime.core.wp_cuda_context_get_current()
-        context.runtime.core.wp_cuda_context_set_current(None)
+        context.runtime.core.wp_cuda_context_set_current(caller_context)
         try:
             with self.assertRaisesRegex(AttributeError, "Could not find function wp.missing_func"):
                 wp.force_load(device=device, modules=[valid_module, failed_module], max_workers=0)
 
-            self.assertIsNone(context.runtime.core.wp_cuda_context_get_current())
+            self.assertEqual(context.runtime.core.wp_cuda_context_get_current(), caller_context)
         finally:
             context.runtime.core.wp_cuda_context_set_current(original_context)
             context.user_modules.pop(module_name, None)
