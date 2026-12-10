@@ -78,6 +78,16 @@ the ``pip install`` command, e.g.
 
 The ``--force-reinstall`` option may need to be used to overwrite a previous installation.
 
+Packages for AMD GPUs (``warp_lang-{ver}+rocm{X.Y}.amd{rev}-py3-none-{platform}.whl``, Linux x86-64 and Windows x86-64)
+are available on the `AMD-Ecosystem/warp GitHub Releases <https://github.com/AMD-Ecosystem/warp/releases>`_ page.
+The local version label names the ROCm release a package was built with (``rocm10.2``) and the revision of the
+AMD GPU port (``amd0``); packages for a newer ROCm release are added to the same GitHub release.
+They depend on the ROCm Python packages, which are hosted on AMD's package index rather than PyPI, so pass that index as well, e.g.
+
+.. code-block:: console
+
+    $ pip install https://github.com/AMD-Ecosystem/warp/releases/download/v1.16.1-amd0/warp_lang-1.16.1+rocm10.2.amd0-py3-none-manylinux_2_28_x86_64.whl --extra-index-url https://stable.repo.amd.com/rocm/whl-next/
+
 CUDA Requirements
 -----------------
 
@@ -181,6 +191,21 @@ pass ``--use-dynamic-cuda``:
 
 The corresponding shared libraries must be available at runtime when using this option.
 
+To build for AMD GPUs, install ROCm instead of the CUDA Toolkit, for example the ROCm Python packages,
+and run the same command:
+
+.. code-block:: console
+
+    $ pip install --index-url https://stable.repo.amd.com/rocm/whl-next/ "rocm[devel]==10.2.*"
+    $ python build_lib.py
+
+The build script selects ROCm when it finds a ROCm installation and no CUDA Toolkit (through the
+``WARP_ROCM_PATH`` or ``ROCM_PATH`` environment variables, ``HIP_PATH`` on Windows, the ROCm Python packages,
+or ``/opt/rocm``); if it finds both, it asks for ``--cuda-path="..."`` or ``--rocm-path="..."``. By default
+it compiles for every AMD GPU target the installed ROCm supports; ``--hip-arch`` narrows the list, for example
+``--hip-arch gfx942,gfx1100``. On Windows the build uses the Clang compilers that ROCm provides together with
+the Visual Studio linker. MathDx is not used in a ROCm build.
+
 After building, the Warp package should be installed using:
 
 .. code-block:: console
@@ -230,6 +255,9 @@ macOS, and builds both ``warp`` and ``warp-clang``. Pass
 single PTX target for fast local builds; use ``CMAKE_CUDA_ARCHITECTURES`` to
 select different GPU architectures. Use ``build_lib.py`` for release builds
 that need Warp's full GPU architecture coverage.
+The CMake build does not support AMD GPUs: on a host with ROCm and no CUDA
+Toolkit it stops at configure time. Build Warp for AMD GPUs with ``build_lib.py``
+as described above.
 
 To use a specific CUDA Toolkit:
 

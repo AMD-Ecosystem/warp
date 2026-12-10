@@ -285,6 +285,7 @@ class Texture:
         if cuda_array:
             if not device.is_cuda:
                 raise ValueError("Texture cuda_array was given, but the device is not a CUDA device")
+            Texture._require_texture_hardware(device, "cuda_array", ndim)
 
             # we don't own this CUDA array, just aliasing
             self._array_owner = False
@@ -473,6 +474,18 @@ class Texture:
             pass
 
     @staticmethod
+    def _require_texture_hardware(device, name, ndim):
+        if not device.is_texture_hardware_supported:
+            raise RuntimeError(
+                f"{name} is not available on {device}: it has no texture hardware and samples textures in software"
+            )
+        if ndim == 3 and not device.is_texture3d_hardware_supported:
+            raise RuntimeError(
+                f"{name} is not available for 3D textures on {device}: its texture hardware cannot filter 3D "
+                "textures, so they are sampled in software"
+            )
+
+    @staticmethod
     def _validate_texture_dtype(dtype):
         if dtype not in _SUPPORTED_TEXTURE_DTYPES:
             raise ValueError(
@@ -609,8 +622,10 @@ class Texture:
         if self.device.is_cuda:
             if isinstance(src, Texture):
                 if src.device == self.device:
+                    if src._is_mipmapped:
+                        raise RuntimeError("cuda_array is currently limited to non-mipmapped CUDA textures.")
                     src_memory_type = MemoryType.ARRAY
-                    src_handle = src.cuda_array
+                    src_handle = src._array_handle
                     src_pitch = 0  # ignored
                     src_height = 0  # ignored
                 elif src.device.is_cpu:
@@ -647,7 +662,7 @@ class Texture:
                 height,
                 depth,
                 MemoryType.ARRAY,
-                self.cuda_array,
+                self._array_handle,
                 0,
                 0,
                 src_memory_type,
@@ -716,8 +731,10 @@ class Texture:
         if self.device.is_cuda:
             if isinstance(dst, Texture):
                 if dst.device == self.device:
+                    if dst._is_mipmapped:
+                        raise RuntimeError("cuda_array is currently limited to non-mipmapped CUDA textures.")
                     dst_memory_type = MemoryType.ARRAY
-                    dst_handle = dst.cuda_array
+                    dst_handle = dst._array_handle
                     dst_pitch = 0  # ignored
                     dst_height = 0  # ignored
                 elif dst.device.is_cpu:
@@ -758,7 +775,7 @@ class Texture:
                 dst_pitch,
                 dst_height,
                 MemoryType.ARRAY,
-                self.cuda_array,
+                self._array_handle,
                 0,
                 0,
                 self.device.stream.cuda_stream,
@@ -1062,6 +1079,7 @@ class Texture:
         """
         if not self.device.is_cuda:
             raise RuntimeError("cuda_array is only supported for CUDA textures.")
+        Texture._require_texture_hardware(self.device, "cuda_array", self._ndim)
         if self._is_mipmapped:
             raise RuntimeError("cuda_array is currently limited to non-mipmapped CUDA textures.")
         return self._array_handle
@@ -1076,6 +1094,12 @@ class Texture:
         if not self.device.is_cuda:
             raise RuntimeError(
                 "cuda_texture is only supported for CUDA textures. Use id for a device-independent handle."
+            )
+        Texture._require_texture_hardware(self.device, "cuda_texture", self._ndim)
+        if self.device.is_hip and self._tex_handle & 1:
+            raise RuntimeError(
+                f"cuda_texture is not available for this texture on {self.device}: its mipmap levels could not be "
+                "created in texture hardware, so it is sampled in software"
             )
         return self._tex_handle
 
@@ -1092,6 +1116,7 @@ class Texture:
             return self._surface_handle
         if not self.device.is_cuda:
             raise RuntimeError("cuda_surface is only supported for CUDA textures.")
+        Texture._require_texture_hardware(self.device, "cuda_surface", self._ndim)
         if not self._surface_access:
             raise RuntimeError(
                 "Texture CUDA array was not created with surface load/store support. "

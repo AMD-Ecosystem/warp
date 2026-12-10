@@ -9,6 +9,7 @@ import numpy as np
 
 import warp as wp
 import warp._src.codegen as codegen
+import warp._src.context as warp_context
 from warp._src.context import ModuleBuilder
 from warp.tests.unittest_utils import add_function_test, assert_np_equal, get_cuda_test_devices, get_test_devices
 
@@ -26,7 +27,9 @@ def get_cluster_compile_arch(device):
 
 def cluster_compile_devices():
     """CUDA test devices that can compile and run thread block clusters."""
-    return [d for d in get_cuda_test_devices() if d.arch >= 90 and get_cluster_compile_arch(d) is not None]
+    return [
+        d for d in get_cuda_test_devices() if d.is_cluster_launch_supported and get_cluster_compile_arch(d) is not None
+    ]
 
 
 def set_cluster_compile_arch(test, device):
@@ -168,7 +171,7 @@ def test_cluster_kernel_runs_on_all_devices(test, device):
     # Keep the ambient target here rather than calling set_cluster_compile_arch(),
     # so Hopper+ devices compiling below sm90 exercise the dropped-attribute error.
     compile_arch = device.get_cuda_compile_arch() if device.is_cuda else None
-    if device.is_cuda and device.arch >= 90 and compile_arch < 90:
+    if device.is_cluster_launch_supported and compile_arch < 90:
         with test.assertRaisesRegex(RuntimeError, rf"compiling for sm_{compile_arch}.*cluster attribute is dropped"):
             wp.launch(fill_index, dim=n, inputs=[a], device=device, block_dim=128)
         return
@@ -366,8 +369,11 @@ def test_apic_save_load_preserves_clusters(test, device):
 
 
 def test_max_cluster_dim_unsupported_returns_one(test, device):
-    """Verify ``get_cuda_max_cluster_dim`` reports 1 on devices that cannot form clusters (CPU and sub-Hopper CUDA)."""
-    if not (device.is_cuda and device.arch >= 90):
+    """Verify ``get_cuda_max_cluster_dim`` reports 1 on devices that cannot form clusters.
+
+    That is the CPU, sub-Hopper CUDA devices and AMD GPUs.
+    """
+    if not device.is_cluster_launch_supported:
         test.assertEqual(wp.get_cuda_max_cluster_dim(query_probe, device), 1)
 
 
@@ -490,6 +496,9 @@ class TestClusterDim(unittest.TestCase):
         device, so it exercises the "dropped" branch directly (the same compile-path check also fires for JIT loads
         onto a cluster-capable device compiled below sm90, e.g. with ``warp.config.ptx_target_arch`` below 90).
         """
+        wp.init()
+        if warp_context.runtime.is_hip:
+            self.skipTest("Compiling for an AMD GPU requires the target device")
 
         @wp.kernel(cluster_dim=2, module="unique")
         def k(a: wp.array[float]):

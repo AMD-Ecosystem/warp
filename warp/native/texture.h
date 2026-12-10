@@ -300,6 +300,27 @@ inline int cpu_apply_address_mode_index(int idx, int size, int address_mode)
     }
 }
 
+#if defined(__HIP_DEVICE_COMPILE__)
+// AMD GPUs that sample in software round a CLOSEST coordinate down to a texel index as CUDA's hardware sampler does,
+// so a WRAP coordinate just past a seam selects texel 0 rather than the last texel. The CPU sampler keeps its own
+// rounding.
+inline int cpu_nearest_texel_index(float coord, int normalized, int base_dim, int level_dim, int address_mode)
+{
+    double reduced = double(coord);
+    if (address_mode == WP_TEXTURE_ADDRESS_WRAP || address_mode == WP_TEXTURE_ADDRESS_MIRROR) {
+        const double period
+            = (normalized ? 1.0 : double(base_dim)) * (address_mode == WP_TEXTURE_ADDRESS_MIRROR ? 2.0 : 1.0);
+        // Keep negative remainders: adding the period can round them up to its
+        // endpoint. Integer addressing below handles either sign directly.
+        reduced = fmod(reduced, period);
+    }
+    double texel = normalized ? reduced * double(level_dim) : reduced * double(level_dim) / double(base_dim);
+    if (address_mode != WP_TEXTURE_ADDRESS_WRAP && address_mode != WP_TEXTURE_ADDRESS_MIRROR)
+        texel = max(-1.0, min(texel, double(level_dim)));
+    return cpu_apply_address_mode_index(int(floor(texel)), level_dim, address_mode);
+}
+#endif
+
 // Check if index is within bounds (for border mode)
 inline bool cpu_in_bounds_1d(int x, int w) { return x >= 0 && x < w; }
 
@@ -432,12 +453,16 @@ inline float cpu_sample_1d_channel_at_level(const Texture* tex, int level, float
     float tx = cpu_apply_address_mode_1d(coord_u, w, tex->address_mode_u);
 
     if (tex->filter_mode == WP_TEXTURE_FILTER_CLOSEST) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        const int x = cpu_nearest_texel_index(u, tex->use_normalized_coords, tex->width, w, tex->address_mode_u);
+#else
         // Nearest neighbor
         int x = (int)floor(tx + 0.5f);
 
         if (tex->address_mode_u != WP_TEXTURE_ADDRESS_BORDER) {
             x = cpu_clamp_index(x, w);
         }
+#endif
 
         return cpu_fetch_texel_1d(tex, level, x, channel);
     } else {
@@ -471,6 +496,10 @@ inline float cpu_sample_2d_channel_at_level(const Texture* tex, int level, float
     float ty = cpu_apply_address_mode_1d(coord_v, h, tex->address_mode_v);
 
     if (tex->filter_mode == WP_TEXTURE_FILTER_CLOSEST) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        const int x = cpu_nearest_texel_index(u, tex->use_normalized_coords, tex->width, w, tex->address_mode_u);
+        const int y = cpu_nearest_texel_index(v, tex->use_normalized_coords, tex->height, h, tex->address_mode_v);
+#else
         int x = (int)floor(tx + 0.5f);
         int y = (int)floor(ty + 0.5f);
 
@@ -480,6 +509,7 @@ inline float cpu_sample_2d_channel_at_level(const Texture* tex, int level, float
         if (tex->address_mode_v != WP_TEXTURE_ADDRESS_BORDER) {
             y = cpu_clamp_index(y, h);
         }
+#endif
 
         return cpu_fetch_texel_2d(tex, level, x, y, channel);
     } else {
@@ -523,6 +553,11 @@ inline float cpu_sample_3d_channel_at_level(const Texture* tex, int level, float
     float tz = cpu_apply_address_mode_1d(coord_w, d, tex->address_mode_w);
 
     if (tex->filter_mode == WP_TEXTURE_FILTER_CLOSEST) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        const int x = cpu_nearest_texel_index(u, tex->use_normalized_coords, tex->width, w, tex->address_mode_u);
+        const int y = cpu_nearest_texel_index(v, tex->use_normalized_coords, tex->height, h, tex->address_mode_v);
+        const int z = cpu_nearest_texel_index(w_coord, tex->use_normalized_coords, tex->depth, d, tex->address_mode_w);
+#else
         int x = (int)floor(tx + 0.5f);
         int y = (int)floor(ty + 0.5f);
         int z = (int)floor(tz + 0.5f);
@@ -536,6 +571,7 @@ inline float cpu_sample_3d_channel_at_level(const Texture* tex, int level, float
         if (tex->address_mode_w != WP_TEXTURE_ADDRESS_BORDER) {
             z = cpu_clamp_index(z, d);
         }
+#endif
 
         return cpu_fetch_texel_3d(tex, level, x, y, z, channel);
     } else {
@@ -674,6 +710,46 @@ template <typename T> __device__ T tex3DLod(unsigned long long texObj, float x, 
 }
 #endif
 
+// Hardware sampling: NVIDIA GPUs, and AMD GPUs with image support, whose texture objects are
+// pointers stored in the 64-bit handle. AMD GPUs without image support use the software sampler
+// below on a Texture in device memory.
+#if defined(__HIP_DEVICE_COMPILE__)
+#if !defined(__HIP_NO_IMAGE_SUPPORT)
+#define WP_TEXTURE_HW_SAMPLING 1
+#define WP_TEXTURE_OBJECT(handle) reinterpret_cast<hipTextureObject_t>(handle)
+#endif
+#elif defined(__CUDA_ARCH__)
+#define WP_TEXTURE_HW_SAMPLING 1
+#define WP_TEXTURE_OBJECT(handle) (handle)
+#endif
+// gfx90a has image hardware but HIP refuses 3D linear filtering on it, so its 3D textures use the
+// software sampler too (keyed on the target name, as HIP's own check is; no feature macro exists)
+#if defined(WP_TEXTURE_HW_SAMPLING) && !defined(__gfx90a__)
+#define WP_TEXTURE_HW_SAMPLING_3D 1
+#endif
+// gfx90a has no image sample instruction with an explicit level of detail (HIP's tex1DLod/tex2DLod compile to nothing
+// for it), so its 1D and 2D hardware textures have a single mip level, which ignores lod, and are sampled without one
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx90a__)
+#define WP_TEX1D_LOD(T, obj, u, lod) tex1D<T>(obj, u)
+#define WP_TEX2D_LOD(T, obj, u, v, lod) tex2D<T>(obj, u, v)
+#else
+#define WP_TEX1D_LOD(T, obj, u, lod) tex1DLod<T>(obj, u, lod)
+#define WP_TEX2D_LOD(T, obj, u, v, lod) tex2DLod<T>(obj, u, v, lod)
+#endif
+// On Windows, where the HIP runtime may be unable to create mipmapped arrays, and on gfx90a, which cannot sample them
+// in hardware, a mipmapped texture on a GPU with image support can be kept in device memory and sampled in software
+// too; its handle is then tagged in its lowest bit
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx90a__) && !defined(WP_TEXTURE_SOFTWARE_FALLBACK)
+#define WP_TEXTURE_SOFTWARE_FALLBACK 1
+#endif
+#if defined(__HIP_DEVICE_COMPILE__) && defined(WP_TEXTURE_SOFTWARE_FALLBACK)
+#define WP_TEXTURE_SOFTWARE_TAGGED(handle) (((handle) & 1ull) != 0)
+#define WP_TEXTURE_SOFTWARE_HANDLE(handle) ((handle) & ~1ull)
+#else
+#undef WP_TEXTURE_SOFTWARE_FALLBACK
+#define WP_TEXTURE_SOFTWARE_HANDLE(handle) (handle)
+#endif
+
 // Helper to convert CUDA types to Warp types
 //
 // Each ``sample_*`` helper accepts a single ``lod`` argument. When ``lod`` is negative
@@ -686,14 +762,21 @@ template <typename T> struct texture_sample_helper;
 template <> struct texture_sample_helper<float> {
     static CUDA_CALLABLE float sample_1d(const texture1d_t& tex, float u, float lod)
     {
-#if defined(__CUDA_ARCH__)
+#if WP_TEXTURE_HW_SAMPLING && !defined(WP_TEXTURE_SOFTWARE_FALLBACK)
         if (lod < 0.0f)
-            return tex1D<float>(tex.tex, u);
-        return tex1DLod<float>(tex.tex, u, lod);
+            return tex1D<float>(WP_TEXTURE_OBJECT(tex.tex), u);
+        return tex1DLod<float>(WP_TEXTURE_OBJECT(tex.tex), u, lod);
 #else
+#if WP_TEXTURE_HW_SAMPLING
+        if (!WP_TEXTURE_SOFTWARE_TAGGED(tex.tex)) {
+            if (lod < 0.0f)
+                return tex1D<float>(WP_TEXTURE_OBJECT(tex.tex), u);
+            return WP_TEX1D_LOD(float, WP_TEXTURE_OBJECT(tex.tex), u, lod);
+        }
+#endif
         if (tex.tex == 0)
             return 0.0f;
-        const Texture* cpu_tex = (const Texture*)tex.tex;
+        const Texture* cpu_tex = (const Texture*)WP_TEXTURE_SOFTWARE_HANDLE(tex.tex);
         if (lod < 0.0f)
             return cpu_sample_1d_channel_at_level(cpu_tex, 0, u, 0);
         return cpu_sample_1d_channel(cpu_tex, u, 0, lod);
@@ -702,14 +785,21 @@ template <> struct texture_sample_helper<float> {
 
     static CUDA_CALLABLE float sample_2d(const texture2d_t& tex, float u, float v, float lod)
     {
-#if defined(__CUDA_ARCH__)
+#if WP_TEXTURE_HW_SAMPLING && !defined(WP_TEXTURE_SOFTWARE_FALLBACK)
         if (lod < 0.0f)
-            return tex2D<float>(tex.tex, u, v);
-        return tex2DLod<float>(tex.tex, u, v, lod);
+            return tex2D<float>(WP_TEXTURE_OBJECT(tex.tex), u, v);
+        return tex2DLod<float>(WP_TEXTURE_OBJECT(tex.tex), u, v, lod);
 #else
+#if WP_TEXTURE_HW_SAMPLING
+        if (!WP_TEXTURE_SOFTWARE_TAGGED(tex.tex)) {
+            if (lod < 0.0f)
+                return tex2D<float>(WP_TEXTURE_OBJECT(tex.tex), u, v);
+            return WP_TEX2D_LOD(float, WP_TEXTURE_OBJECT(tex.tex), u, v, lod);
+        }
+#endif
         if (tex.tex == 0)
             return 0.0f;
-        const Texture* cpu_tex = (const Texture*)tex.tex;
+        const Texture* cpu_tex = (const Texture*)WP_TEXTURE_SOFTWARE_HANDLE(tex.tex);
         if (lod < 0.0f)
             return cpu_sample_2d_channel_at_level(cpu_tex, 0, u, v, 0);
         return cpu_sample_2d_channel(cpu_tex, u, v, 0, lod);
@@ -718,14 +808,21 @@ template <> struct texture_sample_helper<float> {
 
     static CUDA_CALLABLE float sample_3d(const texture3d_t& tex, float u, float v, float w, float lod)
     {
-#if defined(__CUDA_ARCH__)
+#if WP_TEXTURE_HW_SAMPLING_3D && !defined(WP_TEXTURE_SOFTWARE_FALLBACK)
         if (lod < 0.0f)
-            return tex3D<float>(tex.tex, u, v, w);
-        return tex3DLod<float>(tex.tex, u, v, w, lod);
+            return tex3D<float>(WP_TEXTURE_OBJECT(tex.tex), u, v, w);
+        return tex3DLod<float>(WP_TEXTURE_OBJECT(tex.tex), u, v, w, lod);
 #else
+#if WP_TEXTURE_HW_SAMPLING_3D
+        if (!WP_TEXTURE_SOFTWARE_TAGGED(tex.tex)) {
+            if (lod < 0.0f)
+                return tex3D<float>(WP_TEXTURE_OBJECT(tex.tex), u, v, w);
+            return tex3DLod<float>(WP_TEXTURE_OBJECT(tex.tex), u, v, w, lod);
+        }
+#endif
         if (tex.tex == 0)
             return 0.0f;
-        const Texture* cpu_tex = (const Texture*)tex.tex;
+        const Texture* cpu_tex = (const Texture*)WP_TEXTURE_SOFTWARE_HANDLE(tex.tex);
         if (lod < 0.0f)
             return cpu_sample_3d_channel_at_level(cpu_tex, 0, u, v, w, 0);
         return cpu_sample_3d_channel(cpu_tex, u, v, w, 0, lod);
@@ -738,13 +835,21 @@ template <> struct texture_sample_helper<float> {
 template <> struct texture_sample_helper<vec2f> {
     static CUDA_CALLABLE vec2f sample_1d(const texture1d_t& tex, float u, float lod)
     {
-#if defined(__CUDA_ARCH__)
-        float2 val = (lod < 0.0f) ? tex1D<float2>(tex.tex, u) : tex1DLod<float2>(tex.tex, u, lod);
+#if WP_TEXTURE_HW_SAMPLING && !defined(WP_TEXTURE_SOFTWARE_FALLBACK)
+        float2 val = (lod < 0.0f) ? tex1D<float2>(WP_TEXTURE_OBJECT(tex.tex), u)
+                                  : tex1DLod<float2>(WP_TEXTURE_OBJECT(tex.tex), u, lod);
         return vec2f(val.x, val.y);
 #else
+#if WP_TEXTURE_HW_SAMPLING
+        if (!WP_TEXTURE_SOFTWARE_TAGGED(tex.tex)) {
+            float2 val = (lod < 0.0f) ? tex1D<float2>(WP_TEXTURE_OBJECT(tex.tex), u)
+                                      : WP_TEX1D_LOD(float2, WP_TEXTURE_OBJECT(tex.tex), u, lod);
+            return vec2f(val.x, val.y);
+        }
+#endif
         if (tex.tex == 0)
             return vec2f(0.0f, 0.0f);
-        const Texture* cpu_tex = (const Texture*)tex.tex;
+        const Texture* cpu_tex = (const Texture*)WP_TEXTURE_SOFTWARE_HANDLE(tex.tex);
         if (lod < 0.0f)
             return vec2f(
                 cpu_sample_1d_channel_at_level(cpu_tex, 0, u, 0), cpu_sample_1d_channel_at_level(cpu_tex, 0, u, 1)
@@ -755,13 +860,21 @@ template <> struct texture_sample_helper<vec2f> {
 
     static CUDA_CALLABLE vec2f sample_2d(const texture2d_t& tex, float u, float v, float lod)
     {
-#if defined(__CUDA_ARCH__)
-        float2 val = (lod < 0.0f) ? tex2D<float2>(tex.tex, u, v) : tex2DLod<float2>(tex.tex, u, v, lod);
+#if WP_TEXTURE_HW_SAMPLING && !defined(WP_TEXTURE_SOFTWARE_FALLBACK)
+        float2 val = (lod < 0.0f) ? tex2D<float2>(WP_TEXTURE_OBJECT(tex.tex), u, v)
+                                  : tex2DLod<float2>(WP_TEXTURE_OBJECT(tex.tex), u, v, lod);
         return vec2f(val.x, val.y);
 #else
+#if WP_TEXTURE_HW_SAMPLING
+        if (!WP_TEXTURE_SOFTWARE_TAGGED(tex.tex)) {
+            float2 val = (lod < 0.0f) ? tex2D<float2>(WP_TEXTURE_OBJECT(tex.tex), u, v)
+                                      : WP_TEX2D_LOD(float2, WP_TEXTURE_OBJECT(tex.tex), u, v, lod);
+            return vec2f(val.x, val.y);
+        }
+#endif
         if (tex.tex == 0)
             return vec2f(0.0f, 0.0f);
-        const Texture* cpu_tex = (const Texture*)tex.tex;
+        const Texture* cpu_tex = (const Texture*)WP_TEXTURE_SOFTWARE_HANDLE(tex.tex);
         if (lod < 0.0f)
             return vec2f(
                 cpu_sample_2d_channel_at_level(cpu_tex, 0, u, v, 0), cpu_sample_2d_channel_at_level(cpu_tex, 0, u, v, 1)
@@ -772,13 +885,21 @@ template <> struct texture_sample_helper<vec2f> {
 
     static CUDA_CALLABLE vec2f sample_3d(const texture3d_t& tex, float u, float v, float w, float lod)
     {
-#if defined(__CUDA_ARCH__)
-        float2 val = (lod < 0.0f) ? tex3D<float2>(tex.tex, u, v, w) : tex3DLod<float2>(tex.tex, u, v, w, lod);
+#if WP_TEXTURE_HW_SAMPLING_3D && !defined(WP_TEXTURE_SOFTWARE_FALLBACK)
+        float2 val = (lod < 0.0f) ? tex3D<float2>(WP_TEXTURE_OBJECT(tex.tex), u, v, w)
+                                  : tex3DLod<float2>(WP_TEXTURE_OBJECT(tex.tex), u, v, w, lod);
         return vec2f(val.x, val.y);
 #else
+#if WP_TEXTURE_HW_SAMPLING_3D
+        if (!WP_TEXTURE_SOFTWARE_TAGGED(tex.tex)) {
+            float2 val = (lod < 0.0f) ? tex3D<float2>(WP_TEXTURE_OBJECT(tex.tex), u, v, w)
+                                      : tex3DLod<float2>(WP_TEXTURE_OBJECT(tex.tex), u, v, w, lod);
+            return vec2f(val.x, val.y);
+        }
+#endif
         if (tex.tex == 0)
             return vec2f(0.0f, 0.0f);
-        const Texture* cpu_tex = (const Texture*)tex.tex;
+        const Texture* cpu_tex = (const Texture*)WP_TEXTURE_SOFTWARE_HANDLE(tex.tex);
         if (lod < 0.0f)
             return vec2f(
                 cpu_sample_3d_channel_at_level(cpu_tex, 0, u, v, w, 0),
@@ -794,13 +915,21 @@ template <> struct texture_sample_helper<vec2f> {
 template <> struct texture_sample_helper<vec4f> {
     static CUDA_CALLABLE vec4f sample_1d(const texture1d_t& tex, float u, float lod)
     {
-#if defined(__CUDA_ARCH__)
-        float4 val = (lod < 0.0f) ? tex1D<float4>(tex.tex, u) : tex1DLod<float4>(tex.tex, u, lod);
+#if WP_TEXTURE_HW_SAMPLING && !defined(WP_TEXTURE_SOFTWARE_FALLBACK)
+        float4 val = (lod < 0.0f) ? tex1D<float4>(WP_TEXTURE_OBJECT(tex.tex), u)
+                                  : tex1DLod<float4>(WP_TEXTURE_OBJECT(tex.tex), u, lod);
         return vec4f(val.x, val.y, val.z, val.w);
 #else
+#if WP_TEXTURE_HW_SAMPLING
+        if (!WP_TEXTURE_SOFTWARE_TAGGED(tex.tex)) {
+            float4 val = (lod < 0.0f) ? tex1D<float4>(WP_TEXTURE_OBJECT(tex.tex), u)
+                                      : WP_TEX1D_LOD(float4, WP_TEXTURE_OBJECT(tex.tex), u, lod);
+            return vec4f(val.x, val.y, val.z, val.w);
+        }
+#endif
         if (tex.tex == 0)
             return vec4f(0.0f, 0.0f, 0.0f, 0.0f);
-        const Texture* cpu_tex = (const Texture*)tex.tex;
+        const Texture* cpu_tex = (const Texture*)WP_TEXTURE_SOFTWARE_HANDLE(tex.tex);
         if (lod < 0.0f)
             return vec4f(
                 cpu_sample_1d_channel_at_level(cpu_tex, 0, u, 0), cpu_sample_1d_channel_at_level(cpu_tex, 0, u, 1),
@@ -815,13 +944,21 @@ template <> struct texture_sample_helper<vec4f> {
 
     static CUDA_CALLABLE vec4f sample_2d(const texture2d_t& tex, float u, float v, float lod)
     {
-#if defined(__CUDA_ARCH__)
-        float4 val = (lod < 0.0f) ? tex2D<float4>(tex.tex, u, v) : tex2DLod<float4>(tex.tex, u, v, lod);
+#if WP_TEXTURE_HW_SAMPLING && !defined(WP_TEXTURE_SOFTWARE_FALLBACK)
+        float4 val = (lod < 0.0f) ? tex2D<float4>(WP_TEXTURE_OBJECT(tex.tex), u, v)
+                                  : tex2DLod<float4>(WP_TEXTURE_OBJECT(tex.tex), u, v, lod);
         return vec4f(val.x, val.y, val.z, val.w);
 #else
+#if WP_TEXTURE_HW_SAMPLING
+        if (!WP_TEXTURE_SOFTWARE_TAGGED(tex.tex)) {
+            float4 val = (lod < 0.0f) ? tex2D<float4>(WP_TEXTURE_OBJECT(tex.tex), u, v)
+                                      : WP_TEX2D_LOD(float4, WP_TEXTURE_OBJECT(tex.tex), u, v, lod);
+            return vec4f(val.x, val.y, val.z, val.w);
+        }
+#endif
         if (tex.tex == 0)
             return vec4f(0.0f, 0.0f, 0.0f, 0.0f);
-        const Texture* cpu_tex = (const Texture*)tex.tex;
+        const Texture* cpu_tex = (const Texture*)WP_TEXTURE_SOFTWARE_HANDLE(tex.tex);
         if (lod < 0.0f)
             return vec4f(
                 cpu_sample_2d_channel_at_level(cpu_tex, 0, u, v, 0),
@@ -837,13 +974,21 @@ template <> struct texture_sample_helper<vec4f> {
 
     static CUDA_CALLABLE vec4f sample_3d(const texture3d_t& tex, float u, float v, float w, float lod)
     {
-#if defined(__CUDA_ARCH__)
-        float4 val = (lod < 0.0f) ? tex3D<float4>(tex.tex, u, v, w) : tex3DLod<float4>(tex.tex, u, v, w, lod);
+#if WP_TEXTURE_HW_SAMPLING_3D && !defined(WP_TEXTURE_SOFTWARE_FALLBACK)
+        float4 val = (lod < 0.0f) ? tex3D<float4>(WP_TEXTURE_OBJECT(tex.tex), u, v, w)
+                                  : tex3DLod<float4>(WP_TEXTURE_OBJECT(tex.tex), u, v, w, lod);
         return vec4f(val.x, val.y, val.z, val.w);
 #else
+#if WP_TEXTURE_HW_SAMPLING_3D
+        if (!WP_TEXTURE_SOFTWARE_TAGGED(tex.tex)) {
+            float4 val = (lod < 0.0f) ? tex3D<float4>(WP_TEXTURE_OBJECT(tex.tex), u, v, w)
+                                      : tex3DLod<float4>(WP_TEXTURE_OBJECT(tex.tex), u, v, w, lod);
+            return vec4f(val.x, val.y, val.z, val.w);
+        }
+#endif
         if (tex.tex == 0)
             return vec4f(0.0f, 0.0f, 0.0f, 0.0f);
-        const Texture* cpu_tex = (const Texture*)tex.tex;
+        const Texture* cpu_tex = (const Texture*)WP_TEXTURE_SOFTWARE_HANDLE(tex.tex);
         if (lod < 0.0f)
             return vec4f(
                 cpu_sample_3d_channel_at_level(cpu_tex, 0, u, v, w, 0),

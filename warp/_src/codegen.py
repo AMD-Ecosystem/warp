@@ -6719,7 +6719,10 @@ cuda_module_header = """
 // CUDA Thread Block Cluster shape declaration. Expands to __cluster_dims__
 // only on devices that support clusters (compute capability 9.0+); otherwise
 // expands to nothing so the same source compiles cleanly for any target arch.
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+#if defined(__HIP_DEVICE_COMPILE__)
+// AMD GPUs: Warp launches no thread block clusters
+#define WP_CLUSTER_DIMS(x, y, z)
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
 #define WP_CLUSTER_DIMS(x, y, z) __cluster_dims__(x, y, z)
 #else
 #define WP_CLUSTER_DIMS(x, y, z)
@@ -6836,7 +6839,7 @@ CUDA_CALLABLE {name} tile_adj_atomic_add_value({name}* p, {name} t)
 }}
 
 #if defined(__CUDA_ARCH__)
-CUDA_CALLABLE {name} warp_shuffle_down({name} val, int offset, int mask)
+CUDA_CALLABLE {name} warp_shuffle_down({name} val, int offset, tile_mask_t mask)
 {{
     {name} ret {{}};
 {shuffle_down_body}

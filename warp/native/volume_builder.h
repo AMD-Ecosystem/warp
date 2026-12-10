@@ -245,8 +245,8 @@ CUDA_CALLABLE inline uint32_t rebuild_find_lowest_on(uint64_t word)
     if (word == 0u) {
         return 64u;
     }
-#if defined(__CUDA_ARCH__)
-    return uint32_t(__ffsll(word) - 1);
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return uint32_t(__ffsll((long long)word) - 1);
 #else
     for (uint32_t i = 0; i < 64u; ++i) {
         if (word & (uint64_t(1) << i)) {
@@ -262,8 +262,8 @@ CUDA_CALLABLE inline uint32_t rebuild_find_highest_on(uint64_t word)
     if (word == 0u) {
         return 64u;
     }
-#if defined(__CUDA_ARCH__)
-    return 63u - uint32_t(__clzll(word));
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return 63u - uint32_t(__clzll((long long)word));
 #else
     for (uint32_t i = 64u; i > 0u; --i) {
         if (word & (uint64_t(1) << (i - 1u))) {
