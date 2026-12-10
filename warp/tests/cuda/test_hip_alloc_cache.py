@@ -409,6 +409,54 @@ def test_peer_access(test, _):
         wp.set_peer_access_enabled(target_device, peer_device, was_peer_enabled)
 
 
+def test_sort_side_alloc_during_unregistered_capture(test, device):
+    """A sort captured outside Warp takes its scratch buffer from a side stream through the cache."""
+    device = wp.get_device(device)
+    hip = hip_runtime()
+    if hip is None:
+        test.skipTest("HIP runtime functions are not reachable through ctypes")
+
+    n = 50000
+    rng = np.random.default_rng(42)
+    keys_np = rng.integers(0, 1 << 30, size=n, dtype=np.int32)
+    values_np = np.arange(n, dtype=np.int32)
+    keys = wp.zeros(2 * n, dtype=wp.int32, device=device)
+    values = wp.zeros(2 * n, dtype=wp.int32, device=device)
+    stream = wp.Stream(device)
+    wp.load_module(device=device)
+    settle(device)
+
+    graph = ctypes.c_void_p()
+    graph_exec = ctypes.c_void_p()
+    with device.context_guard, wp.ScopedStream(stream):
+        test.assertEqual(
+            hip.hipStreamBeginCapture(ctypes.c_void_p(stream.cuda_stream), HIP_STREAM_CAPTURE_MODE_GLOBAL), 0
+        )
+        try:
+            wp.utils.radix_sort_pairs(keys, values, n)
+        finally:
+            end_result = hip.hipStreamEndCapture(ctypes.c_void_p(stream.cuda_stream), ctypes.byref(graph))
+        test.assertEqual(end_result, 0)
+        test.assertTrue(graph.value)
+        try:
+            test.assertEqual(
+                hip.hipGraphInstantiate(ctypes.byref(graph_exec), graph, None, None, ctypes.c_size_t(0)), 0
+            )
+            for _ in range(2):
+                keys.assign(np.concatenate((keys_np, np.zeros(n, dtype=np.int32))))
+                values.assign(np.concatenate((values_np, np.zeros(n, dtype=np.int32))))
+                wp.synchronize_device(device)
+                test.assertEqual(hip.hipGraphLaunch(graph_exec, ctypes.c_void_p(stream.cuda_stream)), 0)
+                wp.synchronize_stream(stream)
+                order = np.argsort(keys_np, kind="stable")
+                np.testing.assert_array_equal(keys.numpy()[:n], keys_np[order])
+                np.testing.assert_array_equal(values.numpy()[:n], values_np[order])
+        finally:
+            if graph_exec.value:
+                hip.hipGraphExecDestroy(graph_exec)
+            hip.hipGraphDestroy(graph)
+
+
 def test_switch(test, device):
     """The configuration flag and its environment variable select the cache when Warp initializes."""
     device = wp.get_device(device)
@@ -479,6 +527,11 @@ add_cache_test("test_oom_recovery", test_oom_recovery, check_output=False)
 add_cache_test("test_oom_failure", test_oom_failure, check_output=False)
 add_cache_test("test_miss_and_release_during_capture", test_miss_and_release_during_capture)
 add_cache_test("test_miss_during_unregistered_capture", test_miss_during_unregistered_capture)
+add_cache_test(
+    "test_sort_side_alloc_during_unregistered_capture",
+    test_sort_side_alloc_during_unregistered_capture,
+    check_output=False,
+)
 add_cache_test("test_peer_access", test_peer_access, devices=None)
 add_function_test(TestHipAllocCache, "test_switch", test_switch, devices=hip_devices[:1])
 
