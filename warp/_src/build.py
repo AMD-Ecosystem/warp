@@ -107,6 +107,8 @@ def build_cuda(
             program_name_bytes,
             hip_target.encode("utf-8"),
             inc_path,
+            num_cuda_include_dirs,
+            cuda_include_dirs,
             config == "debug",
             optimization_level,
             warp.config.verbose or warp.config.log_level <= LOG_DEBUG,

@@ -1252,6 +1252,8 @@ WP_API size_t wp_hip_compile_program(
     const char* program_name,
     const char* target,
     const char* include_dir,
+    int num_include_dirs,
+    const char** include_dirs,
     bool debug,
     int optimization_level,
     bool verbose,

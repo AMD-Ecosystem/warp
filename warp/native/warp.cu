@@ -5226,6 +5226,8 @@ size_t wp_hip_compile_program(
     const char* program_name,
     const char* target,
     const char* include_dir,
+    int num_include_dirs,
+    const char** include_dirs,
     bool debug,
     int optimization_level,
     bool verbose,
@@ -5241,6 +5243,8 @@ size_t wp_hip_compile_program(
     std::vector<std::string> stored_options;
     stored_options.push_back(std::string("--offload-arch=") + target);
     stored_options.push_back(std::string("-I") + include_dir);
+    for (int i = 0; i < num_include_dirs; i++)
+        stored_options.push_back(std::string("-I") + include_dirs[i]);
     stored_options.push_back("-std=c++17");
     stored_options.push_back("-O" + std::to_string(std::min(std::max(optimization_level, 0), 3)));
 
@@ -5733,6 +5737,8 @@ size_t wp_hip_compile_program(
     const char* program_name,
     const char* target,
     const char* include_dir,
+    int num_include_dirs,
+    const char** include_dirs,
     bool debug,
     int optimization_level,
     bool verbose,

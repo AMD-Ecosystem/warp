@@ -7963,6 +7963,8 @@ class Runtime:
                 ctypes.c_char_p,  # program name
                 ctypes.c_char_p,  # target
                 ctypes.c_char_p,  # include_dir
+                ctypes.c_int,  # num_include_dirs
+                ctypes.POINTER(ctypes.c_char_p),  # include_dirs
                 ctypes.c_bool,  # debug
                 ctypes.c_int,  # optimization_level
                 ctypes.c_bool,  # verbose
