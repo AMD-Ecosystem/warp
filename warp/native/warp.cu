@@ -5247,6 +5247,10 @@ size_t wp_hip_compile_program(
         stored_options.push_back(std::string("-I") + include_dirs[i]);
     stored_options.push_back("-std=c++17");
     stored_options.push_back("-O" + std::to_string(std::min(std::max(optimization_level, 0), 3)));
+    // ROCm's LLVM DFA jump threading (on by default for AMD GPUs) miscompiles the loop around a kind-erased
+    // BVH query's switch at -O2 and above, dropping hits
+    stored_options.push_back("-mllvm");
+    stored_options.push_back("-enable-dfa-jump-thread=false");
 
     if (debug) {
         stored_options.push_back("-D_DEBUG");
