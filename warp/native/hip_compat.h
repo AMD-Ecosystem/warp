@@ -253,7 +253,10 @@ static inline hipError_t wp_hip_graph_launch(hipGraphExec_t graph_exec, hipStrea
 #define CU_EVENT_DISABLE_TIMING                                 hipEventDisableTiming
 #define CU_EVENT_RECORD_DEFAULT                                 hipEventRecordDefault
 #define CU_EVENT_RECORD_EXTERNAL                                hipEventRecordExternal
+#define CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES                      HIP_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES
 #define CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES         HIP_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES
+#define CU_FUNC_ATTRIBUTE_NUM_REGS                              HIP_FUNC_ATTRIBUTE_NUM_REGS
+#define CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES                     HIP_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES
 #define CU_GRAPH_NODE_TYPE_BATCH_MEM_OP                         hipGraphNodeTypeBatchMemOp
 #define CU_GRAPH_NODE_TYPE_EMPTY                                hipGraphNodeTypeEmpty
 #define CU_GRAPH_NODE_TYPE_EVENT_RECORD                         hipGraphNodeTypeEventRecord

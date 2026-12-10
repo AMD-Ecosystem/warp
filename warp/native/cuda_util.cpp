@@ -489,6 +489,11 @@ CUresult cuFuncSetAttribute_f(CUfunction hfunc, CUfunction_attribute attrib, int
     return hipErrorNotSupported;
 }
 
+CUresult cuFuncGetAttribute_f(int* pi, CUfunction_attribute attrib, CUfunction hfunc)
+{
+    return hip_driver_result(hipFuncGetAttribute(pi, attrib, hfunc));
+}
+
 CUresult cuIpcGetEventHandle_f(CUipcEventHandle* pHandle, CUevent event)
 {
     return hip_driver_result(hipIpcGetEventHandle(pHandle, event));
