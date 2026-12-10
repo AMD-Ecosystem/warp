@@ -410,7 +410,7 @@ def test_peer_access(test, _):
 
 
 def test_sort_side_alloc_during_unregistered_capture(test, device):
-    """A sort captured outside Warp takes its scratch buffer from a side stream through the cache."""
+    """A sort captured outside Warp allocates its scratch buffer outside the memory pool, with or without the cache."""
     device = wp.get_device(device)
     hip = hip_runtime()
     if hip is None:
@@ -527,13 +527,15 @@ add_cache_test("test_oom_recovery", test_oom_recovery, check_output=False)
 add_cache_test("test_oom_failure", test_oom_failure, check_output=False)
 add_cache_test("test_miss_and_release_during_capture", test_miss_and_release_during_capture)
 add_cache_test("test_miss_during_unregistered_capture", test_miss_during_unregistered_capture)
-add_cache_test(
-    "test_sort_side_alloc_during_unregistered_capture",
-    test_sort_side_alloc_during_unregistered_capture,
-    check_output=False,
-)
 add_cache_test("test_peer_access", test_peer_access, devices=None)
 add_function_test(TestHipAllocCache, "test_switch", test_switch, devices=hip_devices[:1])
+add_function_test(
+    TestHipAllocCache,
+    "test_sort_side_alloc_during_unregistered_capture",
+    test_sort_side_alloc_during_unregistered_capture,
+    devices=hip_devices,
+    check_output=False,
+)
 
 
 if __name__ == "__main__":
