@@ -11,10 +11,19 @@
 #pragma clang diagnostic ignored "-Wc++17-extensions"
 #endif  // __clang__
 
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+// Number of lanes that the warp-level reduction, scan and sort primitives
+// operate on. It must match the hardware wavefront size of the target:
+// GCN and CDNA (gfx8, gfx9) run wave64, everything else (CUDA, RDNA) runs
+// 32 lanes. Recent ROCm compilers no longer define __AMDGCN_WAVEFRONT_SIZE__,
+// so the size is derived from the architecture macros. Building RDNA code with
+// -mwavefrontsize64 is not supported; define WP_TILE_WARP_SIZE explicitly in
+// that case.
+#ifndef WP_TILE_WARP_SIZE
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX8__) || defined(__GFX9__))
 #define WP_TILE_WARP_SIZE 64
 #else
 #define WP_TILE_WARP_SIZE 32
+#endif
 #endif
 
 namespace wp {

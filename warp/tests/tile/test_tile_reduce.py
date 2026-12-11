@@ -1031,6 +1031,68 @@ def test_tile_reduce_vector(test, device, block_dim=TILE_DIM):
     assert_np_equal(out.numpy(), np.array([[8.0, 8.0, 8.0]]))
 
 
+TILE_BLOCK_DIMS_N = wp.constant(256)
+
+
+@wp.kernel
+def tile_reduce_scan_block_dims_kernel(
+    x: wp.array(dtype=float),
+    xi: wp.array(dtype=int),
+    s: wp.array(dtype=float),
+    si: wp.array(dtype=int),
+    mx: wp.array(dtype=float),
+    amx: wp.array(dtype=int),
+    inc: wp.array(dtype=float),
+    exc: wp.array(dtype=float),
+):
+    t = wp.tile_load(x, shape=TILE_BLOCK_DIMS_N)
+    ti = wp.tile_load(xi, shape=TILE_BLOCK_DIMS_N)
+    wp.tile_store(s, wp.tile_sum(t))
+    wp.tile_store(si, wp.tile_sum(ti))
+    wp.tile_store(mx, wp.tile_max(t))
+    wp.tile_store(amx, wp.tile_argmax(t))
+    wp.tile_store(inc, wp.tile_scan_inclusive(t))
+    wp.tile_store(exc, wp.tile_scan_exclusive(t))
+
+
+def test_tile_reduce_scan_block_dims(test, device):
+    # Block sizes below, equal to and above the hardware warp/wavefront size
+    # (32 on NVIDIA and AMD RDNA, 64 on AMD CDNA). Each one must combine the
+    # partial results of all warps in the block.
+    n = TILE_BLOCK_DIMS_N
+    rng = np.random.default_rng(42)
+    x_np = rng.random(n, dtype=np.float32)
+    xi_np = rng.integers(0, 100, n, dtype=np.int32)
+    cumsum = np.cumsum(x_np)
+
+    for block_dim in (32, 64, 128, 256):
+        with test.subTest(block_dim=block_dim):
+            x = wp.array(x_np, device=device)
+            xi = wp.array(xi_np, device=device)
+            s = wp.zeros(1, dtype=float, device=device)
+            si = wp.zeros(1, dtype=int, device=device)
+            mx = wp.zeros(1, dtype=float, device=device)
+            amx = wp.zeros(1, dtype=int, device=device)
+            inc = wp.zeros(n, dtype=float, device=device)
+            exc = wp.zeros(n, dtype=float, device=device)
+
+            wp.launch_tiled(
+                tile_reduce_scan_block_dims_kernel,
+                dim=[1],
+                inputs=[x, xi],
+                outputs=[s, si, mx, amx, inc, exc],
+                block_dim=block_dim,
+                device=device,
+            )
+
+            np.testing.assert_allclose(s.numpy()[0], x_np.sum(), rtol=1e-5)
+            test.assertEqual(si.numpy()[0], xi_np.sum())
+            test.assertEqual(mx.numpy()[0], x_np.max())
+            test.assertEqual(amx.numpy()[0], x_np.argmax())
+            np.testing.assert_allclose(inc.numpy(), cumsum, rtol=1e-5, atol=1e-6)
+            np.testing.assert_allclose(exc.numpy(), cumsum - x_np, rtol=1e-5, atol=1e-6)
+
+
 devices = get_test_devices()
 
 
@@ -1096,6 +1158,7 @@ add_function_test(
     TestTileReduce, "test_tile_reduce_matrix_single_warp", test_tile_reduce_matrix, devices=devices, block_dim=32
 )
 add_function_test(TestTileReduce, "test_tile_reduce_vector", test_tile_reduce_vector, devices=devices)
+add_function_test(TestTileReduce, "test_tile_reduce_scan_block_dims", test_tile_reduce_scan_block_dims, devices=devices)
 add_function_test(
     TestTileReduce, "test_tile_reduce_vector_single_warp", test_tile_reduce_vector, devices=devices, block_dim=32
 )
