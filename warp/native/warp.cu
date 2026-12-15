@@ -5247,13 +5247,13 @@ size_t wp_hip_compile_program(
         stored_options.push_back(std::string("-I") + include_dirs[i]);
     stored_options.push_back("-std=c++17");
     stored_options.push_back("-O" + std::to_string(std::min(std::max(optimization_level, 0), 3)));
-    // ROCm's LLVM DFA jump threading (on by default for AMD GPUs) miscompiles at -O2 and above: it threads a
-    // loop around a switch on a value that is constant per kernel and drops results. Found by
-    // test_bvh_query_runtime_kind (a kind-erased BVH query loses hits; correct at -O0/-O1, -opt-bisect-limit
-    // names this pass), seen on gfx942 and gfx1100. It is off for every kernel, not only the BVH query, because
-    // the pass also rewrites user kernels and every BVH/mesh traversal loop, where a miscompile is silent. Cost:
-    // 2 to 10 percent on per-thread BVH/mesh queries, tiled queries unchanged. Re-enable it once a ROCm
-    // compiler release fixes the pass, checked with that test.
+    // DFA jump threading (on by default for AMD GPUs at -O2 and above) is correct itself, but it turns loops
+    // into loops with two entries, and the AMDGPU FixIrreducible step in ROCm 10.2's compiler miscompiles those
+    // (llvm/llvm-project#232399, fixed by 2edd62c274ea): a kind-erased BVH query loses hits, found by
+    // test_bvh_query_runtime_kind. It is off for every kernel, not only the BVH query, because the pass also
+    // rewrites user kernels and every BVH/mesh traversal loop, where a miscompile is silent. Cost: 2 to 10
+    // percent on per-thread BVH/mesh queries, tiled queries unchanged. It stays off for every compiler because
+    // neither hiprtcVersion nor the HIP runtime version tells a fixed compiler from an affected one.
     stored_options.push_back("-mllvm");
     stored_options.push_back("-enable-dfa-jump-thread=false");
 
