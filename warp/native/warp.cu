@@ -1049,6 +1049,31 @@ static int run_deferred_actions(void* context = NULL)
     return num_actions;
 }
 
+#if WP_ENABLE_HIP && defined(_WIN32)
+// Returns the distinct contexts of all pending deferred actions.
+static std::vector<void*> get_deferred_action_contexts()
+{
+    std::vector<void*> contexts;
+    auto add = [&contexts](void* context) {
+        if (std::find(contexts.begin(), contexts.end(), context) == contexts.end())
+            contexts.push_back(context);
+    };
+
+    for (const FreeInfo& info : g_deferred_free_list)
+        add(info.context);
+    for (const ModuleInfo& info : g_deferred_module_list)
+        add(info.context);
+    for (const GraphDestroyInfo& info : g_deferred_graph_list)
+        add(info.context);
+
+    std::lock_guard<std::mutex> lock(g_graph_destroy_mutex);
+    for (const GraphDestroyCallbackInfo* info : g_deferred_graph_destroy_list)
+        add(info->context);
+
+    return contexts;
+}
+#endif
+
 // Callback used when a graph is destroyed.
 // NOTE: this runs on an internal CUDA thread and requires synchronization.
 static void CUDART_CB on_graph_destroy(void* user_data)
@@ -4222,10 +4247,15 @@ bool wp_cuda_graph_end_capture(void* context, void* stream, void** graph_ret)
     // process deferred free list if no more captures are ongoing
     if (g_captures.empty()) {
 #if WP_ENABLE_HIP && defined(_WIN32)
-        // On Windows a graph launched while the frees and graph destructions deferred during this
-        // capture are still pending never completes in the HIP runtime, so wait for them here.
-        if (run_deferred_actions() > 0)
-            check_cu(cuCtxSynchronize_f());
+        // On Windows the HIP runtime can hang the next graph launch while the graph destructions
+        // and frees run here are still pending, so wait for them on every device they belong to.
+        std::vector<void*> contexts = get_deferred_action_contexts();
+        if (run_deferred_actions() > 0) {
+            for (void* deferred_context : contexts) {
+                ContextGuard deferred_guard(deferred_context);
+                check_cu(cuCtxSynchronize_f());
+            }
+        }
 #else
         run_deferred_actions();
 #endif
