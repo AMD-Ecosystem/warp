@@ -4221,7 +4221,14 @@ bool wp_cuda_graph_end_capture(void* context, void* stream, void** graph_ret)
 
     // process deferred free list if no more captures are ongoing
     if (g_captures.empty()) {
+#if WP_ENABLE_HIP && defined(_WIN32)
+        // On Windows a graph launched while the frees and graph destructions deferred during this
+        // capture are still pending never completes in the HIP runtime, so wait for them here.
+        if (run_deferred_actions() > 0)
+            check_cu(cuCtxSynchronize_f());
+#else
         run_deferred_actions();
+#endif
     }
 
     if (graph_ret)
