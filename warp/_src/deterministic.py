@@ -95,8 +95,8 @@ def det_buffer_allocation_scope(device, stream_is_capturing):
     if previous_mode < 0:
         raise RuntimeError(f"Failed to switch thread capture mode: {runtime.get_error_string()}")
     try:
-        # HIP refuses stream-ordered allocations on every stream while a blocking stream is captured, whatever the
-        # capture mode, so allocate these buffers without the memory pool there
+        # While a blocking stream is captured, HIP refuses stream-ordered allocations on any stream outside the
+        # capture, whatever the capture mode, so allocate these buffers without the memory pool there
         mempool_scope = warp.ScopedMempool(device, False) if device.is_hip else nullcontext()
         with warp.ScopedStream(alloc_stream, sync_enter=False), mempool_scope:
             yield

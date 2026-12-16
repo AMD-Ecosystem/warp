@@ -176,8 +176,8 @@ static bool acquire_temp_buffer(size_t size, TempBuffer& temp_ret)
             temp_ret.is_ephemeral = true;
         } else {
 #if WP_ENABLE_HIP
-            // HIP refuses stream-ordered allocations on every stream while a blocking stream is captured, whatever
-            // the capture mode, so allocate the side buffer without the memory pool there
+            // While a blocking stream is captured, HIP refuses stream-ordered allocations on any stream outside the
+            // capture, whatever the capture mode, so allocate the side buffer without the memory pool there
             cached_side_alloc(size, false, stream, capture_id, capture, temp_ret);
 #else
             cached_side_alloc(size, mempool_supported, stream, capture_id, capture, temp_ret);
