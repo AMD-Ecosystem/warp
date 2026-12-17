@@ -112,6 +112,38 @@ def test_tile_sort_keys_and_values_across_dtypes_and_sizes(test, device):
             )
 
 
+def test_tile_sort_radix_path(test, device):
+    """Sort a length above the bitonic threshold, which takes the radix sort, at block sizes of one and more warps."""
+    length = 2049
+    for dtype in [wp.int32, wp.float32]:
+        kernel = create_sort_kernel(dtype, length)
+        for block_dim in [32, 64, 256]:
+            rng = np.random.default_rng(block_dim)
+            if dtype == wp.int32:
+                np_keys = rng.integers(-500000000, 500000000, size=length, dtype=np.int32)
+            else:
+                np_keys = rng.uniform(-500000000, 500000000, size=length).astype(np.float32)
+            np_values = np.arange(length, dtype=np.int32)
+
+            input_keys = wp.array(np_keys, dtype=dtype, device=device)
+            input_values = wp.array(np_values, dtype=wp.int32, device=device)
+            output_keys = wp.zeros_like(input_keys)
+            output_values = wp.zeros_like(input_values)
+
+            wp.launch_tiled(
+                kernel,
+                dim=1,
+                inputs=[input_keys, input_values, output_keys, output_values],
+                block_dim=block_dim,
+                device=device,
+            )
+
+            sorted_indices = np.argsort(np_keys, kind="stable")
+            context = f"dtype={dtype}, block_dim={block_dim}, length={length}"
+            np.testing.assert_array_equal(output_keys.numpy(), np_keys[sorted_indices], err_msg=context)
+            np.testing.assert_array_equal(output_values.numpy(), np_values[sorted_indices], err_msg=context)
+
+
 def _run_large_cpu_tile_sort():
     """Exercise the heap-backed radix path outside the parent runner."""
     wp.config.enable_cpu_blocks = True
@@ -303,6 +335,7 @@ add_function_test(
     devices=devices,
 )
 add_function_test(TestTileSort, "test_tile_sort_bfloat16_payload", test_tile_sort_bfloat16_payload, devices=devices)
+add_function_test(TestTileSort, "test_tile_sort_radix_path", test_tile_sort_radix_path, devices=get_cuda_test_devices())
 add_function_test(
     TestTileSort,
     "test_tile_sort_heap_backed_cpu",

@@ -680,8 +680,8 @@ inline CUDA_CALLABLE int warp_scan_inclusive(int lane, wp_tile_lane_mask_bits_t 
 
 template <typename T> inline CUDA_CALLABLE T warp_scan_inclusive(int lane, T value)
 {
-// Computes an inclusive cumulative sum over the warp: one doubling step per
-// bit of WP_TILE_WARP_SIZE.
+// Computes an inclusive cumulative sum over the 32-thread group: one doubling
+// step per bit of WP_TILE_RADIX_SORT_GROUP_SIZE.
 #pragma unroll
     for (int i = 1; i < WP_TILE_RADIX_SORT_GROUP_SIZE; i *= 2) {
         auto n = __shfl_up_sync(WP_TILE_SYNC_MASK, value, i, WP_TILE_RADIX_SORT_GROUP_SIZE);
@@ -707,10 +707,10 @@ inline CUDA_CALLABLE void radix_sort_thread_block_core(
 
     int num_bits_to_sort = 32;  // Sort all bits because that's what the bitonic fast pass does as well
 
-    // shared_mem holds one row per tile warp, so warp_id must be derived from
-    // the same WP_TILE_WARP_SIZE the callers use to size it.
-    const int warp_id = thread_id / WP_TILE_WARP_SIZE;
-    const int lane_id = thread_id & (WP_TILE_WARP_SIZE - 1);
+    // shared_mem holds one row per 32-thread group, so warp_id must be derived from
+    // the same WP_TILE_RADIX_SORT_GROUP_SIZE the callers use to size it.
+    const int warp_id = thread_id / WP_TILE_RADIX_SORT_GROUP_SIZE;
+    const int lane_id = thread_id & (WP_TILE_RADIX_SORT_GROUP_SIZE - 1);
 
     const int bits_per_pass
         = 4;  // Higher than 5 is currently not supported - 2^5=32 is the warp size and is still just fine
@@ -746,7 +746,7 @@ inline CUDA_CALLABLE void radix_sort_thread_block_core(
                 bool contributes = digit == b;
                 int sum_per_warp = warp_scan_inclusive(lane_id, WP_TILE_SYNC_MASK, contributes);
 
-                if (lane_id == WP_TILE_WARP_SIZE - 1)
+                if (lane_id == WP_TILE_RADIX_SORT_GROUP_SIZE - 1)
                     shared_mem[warp_id][b] = sum_per_warp;
             }
             __syncthreads();
@@ -754,7 +754,7 @@ inline CUDA_CALLABLE void radix_sort_thread_block_core(
             for (int b = warp_id; b < num_warp_passes * num_warps; b += num_warps) {
                 int f = lane_id < num_warps ? shared_mem[lane_id][b] : 0;
                 f = warp_scan_inclusive(lane_id, f);
-                if (lane_id == WP_TILE_WARP_SIZE - 1)
+                if (lane_id == WP_TILE_RADIX_SORT_GROUP_SIZE - 1)
                     buckets[b] += f;
             }
             __syncthreads();
@@ -841,7 +841,7 @@ inline CUDA_CALLABLE void radix_sort_thread_block_core(
 
                 int f = lane_id < num_warps ? shared_mem[lane_id][b] : 0;
                 int inclusive_scan = warp_scan_inclusive(lane_id, f);
-                if (lane_id == WP_TILE_WARP_SIZE - 1 && warp_id == 0) {
+                if (lane_id == WP_TILE_RADIX_SORT_GROUP_SIZE - 1 && warp_id == 0) {
                     buckets2[b] += inclusive_scan;
                 }
 
