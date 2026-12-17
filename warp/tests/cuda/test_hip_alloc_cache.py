@@ -2,6 +2,7 @@
 
 """Tests for the device allocation cache used on AMD GPUs (see ``warp.config.enable_hip_alloc_cache``)."""
 
+import contextlib
 import ctypes
 import gc
 import os
@@ -488,7 +489,11 @@ def test_switch(test, device):
     )
     for name, extra_env, expected in cases:
         with test.subTest(name):
-            env = {k: v for k, v in os.environ.items() if k != "WARP_ENABLE_HIP_ALLOC_CACHE"}
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("WARP_ENABLE_HIP_ALLOC_CACHE", "WARP_ENABLE_MEMPOOLS_AT_INIT")
+            }
             env.update(extra_env)
             result = subprocess.run(
                 [sys.executable, "-c", script, name], env=env, capture_output=True, text=True, timeout=300, check=False
@@ -510,11 +515,23 @@ else:
     skip_reason = None
 
 
+def with_mempool(func):
+    """Run a test with the memory pool on, which the cache allocates from (``WARP_ENABLE_MEMPOOLS_AT_INIT=0`` turns it off)."""
+
+    def run(test, device):
+        with contextlib.ExitStack() as stack:
+            for d in hip_devices if device is None else [device]:
+                stack.enter_context(wp.ScopedMempool(d, True))
+            func(test, device)
+
+    return run
+
+
 def add_cache_test(name, func, devices=hip_devices, **kwargs):
     if skip_reason:
         setattr(TestHipAllocCache, name, lambda self: self.skipTest(skip_reason))
     else:
-        add_function_test(TestHipAllocCache, name, func, devices=devices, **kwargs)
+        add_function_test(TestHipAllocCache, name, with_mempool(func), devices=devices, **kwargs)
 
 
 add_cache_test("test_reuse_same_stream", test_reuse_same_stream)
