@@ -3312,7 +3312,7 @@ def test_texture_uint32_storage_round_trip(test, device):
     tex.copy_to(dst)
     np.testing.assert_array_equal(dst.numpy(), data)
 
-    if device.is_cuda:
+    if device.is_cuda and device.is_texture_hardware_supported:
         # An external CUDA array reporting a 32-bit integer format must still be wrappable.
         wrapped = wp.Texture2D(cuda_array=tex.cuda_array, device=device)
         test.assertIs(wrapped.dtype, wp.uint32)
