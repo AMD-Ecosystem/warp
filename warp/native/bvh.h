@@ -585,6 +585,72 @@ CUDA_CALLABLE inline bool bvh_query_next_impl(bvh_query_t& query, int& index, co
 {
     BVH bvh = query.bvh;
 
+#if defined(__HIP_DEVICE_COMPILE__)
+    // On AMD GPUs the flat loop below makes per-thread queries markedly slower than
+    // this one, which keeps a packed leaf on the stack while prim_cur counts the
+    // primitives already emitted from it (prim_cur == 0 between leaves).
+    while (query.count) {
+        const int node_index = query.stack[--query.count];
+
+        BVHPackedNodeHalf node_lower = bvh_load_node(bvh.node_lowers, node_index);
+        BVHPackedNodeHalf node_upper = bvh_load_node(bvh.node_uppers, node_index);
+
+        if (query.prim_cur == 0) {
+            if (!bvh_query_test<QUERY_KIND>(
+                    query, reinterpret_cast<vec3&>(node_lower), reinterpret_cast<vec3&>(node_upper), max_dist
+                )) {
+                continue;
+            }
+        }
+
+        const int left_index = node_lower.i;
+        const int right_index = node_upper.i;
+
+        if (node_lower.b) {
+            const int start = left_index;
+            const int end = right_index;
+
+            // Fast path when the actual leaf range contains exactly one primitive:
+            // its AABB is the leaf node's AABB, which just passed the test above
+            if (end - start == 1) {
+                int primitive_index = bvh_load_int(bvh.primitive_indices, start);
+                index = primitive_index;
+                query.bounds_nr = primitive_index;
+                return true;
+            }
+
+            const int primitive_index = bvh_load_int(bvh.primitive_indices, start + (query.prim_cur++));
+
+            // after the leaf's last primitive move on to the next node,
+            // otherwise keep the leaf on the stack for the next call
+            if (start + query.prim_cur == end) {
+                query.prim_cur = 0;
+            } else {
+                query.stack[query.count++] = node_index;
+            }
+
+            if constexpr (QUERY_KIND == BvhQueryKind::AABB) {
+                const vec3 item_lower = bvh_load_vec3(bvh.item_lowers, primitive_index);
+                const vec3 item_upper = bvh_load_vec3(bvh.item_uppers, primitive_index);
+                if (!bvh_query_test<QUERY_KIND>(query, item_lower, item_upper, max_dist)) {
+                    continue;
+                }
+            } else if (!bvh_query_test<QUERY_KIND>(
+                           query, bvh.item_lowers[primitive_index], bvh.item_uppers[primitive_index], max_dist
+                       )) {
+                continue;
+            }
+            index = primitive_index;
+            query.bounds_nr = primitive_index;
+            return true;
+        } else {
+            query.prim_cur = 0;
+            query.stack[query.count++] = left_index;
+            query.stack[query.count++] = right_index;
+        }
+    }
+    return false;
+#else
     // A single flat loop: every iteration either emits one primitive from the
     // packed leaf currently being enumerated, or pops and processes one node.
     for (;;) {
@@ -646,6 +712,7 @@ CUDA_CALLABLE inline bool bvh_query_next_impl(bvh_query_t& query, int& index, co
             query.stack[query.count++] = right_index;
         }
     }
+#endif
 }
 
 // Per-kind public iterators. Each is a thin wrapper around the shared template skeleton;
