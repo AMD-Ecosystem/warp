@@ -783,8 +783,9 @@ inline CUDA_CALLABLE void radix_sort_thread_block_core(
             if (lane_id < num_scan_buckets)
                 buckets_cumulative_sum[lane_id] = value;
 
+            // the exclusive sum of the last bucket plus its own count is the total
             if (lane_id == num_scan_buckets - 1)
-                assert(value == num_elements_to_sort);
+                assert(value + buckets[lane_id] == num_elements_to_sort);
         }
 
         __syncthreads();
