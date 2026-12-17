@@ -679,6 +679,7 @@ def build_dll_for_arch(
             *[f"--offload-arch={hip_arch}" for hip_arch in args.hip_arch],
             "-fno-gpu-rdc",
             "-std=c++17",
+            "-DWP_BUILD_DLL",
             "-DWP_ENABLE_HIP=1",
             f'-I"{os.path.join(warp_home, "native", "hip")}"',
             # nvcc includes the CUDA runtime implicitly; give HIP sources the same view
