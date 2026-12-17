@@ -24,7 +24,12 @@ namespace wp {
 // group. The overloads below are not full-warp collectives when WP_TILE_WARP_SIZE
 // differs from WP_TILE_BITONIC_GROUP_SIZE.
 #define WP_TILE_BITONIC_GROUP_SIZE 32
+#if defined(__HIP_PLATFORM_AMD__)
+// a 64-bit mask of the executing lanes, as HIP requires (see WP_TILE_SYNC_MASK)
+#define WP_TILE_BITONIC_GROUP_MASK WP_TILE_SYNC_MASK
+#else
 #define WP_TILE_BITONIC_GROUP_MASK 0xffffffffu
+#endif
 
 struct UintKeyToUint {
     inline CUDA_CALLABLE uint32_t convert(uint32 value) { return value; }

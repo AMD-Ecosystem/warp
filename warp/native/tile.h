@@ -5,11 +5,29 @@
 
 // Internal lane-participation masks for tile warp collectives, not logical
 // tile masks. Keep this block before builtin.h because its tile headers use it.
+#if defined(__HIP_PLATFORM_AMD__)
+// AMD GPUs run 64-wide wavefronts on gfx9 (CDNA) and HIP compiles gfx10+ (RDNA) for 32. HIP's warp functions take
+// and return 64-bit lane masks on every target, which Clang also checks in the host pass of a HIP compile.
+#if defined(__GFX9__)
+#define WP_TILE_WARP_SIZE 64
+#define WP_TILE_LANE_MASK_ALL (~0ull)
+#else
+#define WP_TILE_WARP_SIZE 32
+#define WP_TILE_LANE_MASK_ALL 0xffffffffull
+#endif
+#define WP_TILE_LANE_MASK_POPC(mask) __popcll(mask)
+#define WP_TILE_LANE_MASK_FFS(mask) __ffsll(mask)
+// Mask passed to the warp functions: HIP checks in debug builds that it names exactly the executing lanes, which a
+// partial wavefront (a block narrower than 64 threads, or a branch on a 32-thread group) does not fill.
+#define WP_TILE_SYNC_MASK __activemask()
+#else
 #define WP_TILE_WARP_SIZE 32
 
 #define WP_TILE_LANE_MASK_ALL 0xffffffffu
 #define WP_TILE_LANE_MASK_POPC(mask) __popc(mask)
 #define WP_TILE_LANE_MASK_FFS(mask) __ffs(mask)
+#define WP_TILE_SYNC_MASK WP_TILE_LANE_MASK_ALL
+#endif
 
 using wp_tile_lane_mask_bits_t = decltype(WP_TILE_LANE_MASK_ALL);
 
