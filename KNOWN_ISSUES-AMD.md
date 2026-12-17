@@ -46,14 +46,18 @@ synchronizes on it. This is a stronger wait than CUDA's, but correct.
 The device side is not covered: a captured wait on another graph's replayed
 external record can proceed before that record runs. See section 3.
 
-### cuBQL BVH constructor unavailable
+### cuBQL BVH constructor replaced by SAH
 
 cuBQL is CUDA-only and the HIP build defines `WP_DISABLE_CUBQL`.
-`wp.is_cubql_available()` returns `False`; requesting the `"cubql"`
-constructor for `wp.Mesh` or `wp.Bvh` fails with
-`Warp error: cuBQL support disabled (WP_DISABLE_CUBQL)`. Use the `"sah"`,
-`"median"` or `"lbvh"` constructors. MuJoCo-Warp's ray and render paths
-request cuBQL and fail with this error.
+`wp.is_cubql_available()` returns `False`. Requesting the `"cubql"`
+constructor for `wp.Mesh` or `wp.Bvh` on a HIP device builds the tree
+with the `"sah"` constructor instead and emits one warning per process.
+The restrictions of the cuBQL constructor (no groups, no winding
+numbers) still apply to such a request, and a leaf size of 0 selects
+the SAH default. `wp.Bvh.rebuild(constructor="cubql")` is treated like
+a rebuild with `"sah"`: on the device it rebuilds in place with LBVH,
+as every in-place device rebuild does. MuJoCo-Warp's ray and render
+paths request cuBQL and run on the SAH tree.
 
 ### OpenGL interop always copies
 
@@ -394,12 +398,10 @@ Skipped on HIP:
   — flaky in serial full-suite runs (HSA signal-pool state); passes in
   isolation.
 
-Downstream (Newton, MuJoCo-Warp):
+Downstream (Newton):
 
 - Newton `determinism/test_solver_determinism` particle tests — deterministic
   mode (section 2).
 - Newton `test_solver_vbd` `test_edge_face_pushes_vertices_out` — the contact
   lands on a face-selection tie of the box SDF; floating-point path
   differences select the other face.
-- MuJoCo-Warp `ray_test`, `render_test` and one `io_test` case — cuBQL
-  constructor unavailable (section 1).

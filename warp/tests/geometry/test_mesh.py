@@ -1,7 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2023 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+import io
 import itertools
+import sys
 import unittest
+import warnings
 from unittest import mock
 
 import numpy as np
@@ -262,6 +265,50 @@ def test_mesh_query_ray(test, device):
         )
 
 
+def test_mesh_cubql_fallback_on_hip(test, device):
+    """Build with SAH, and say so, when cuBQL is requested on a HIP device."""
+    if not device.is_hip or wp.is_cubql_available():
+        test.skipTest("Requires a HIP device without cuBQL")
+
+    message = "cuBQL is not available on HIP devices; using the 'sah' BVH constructor instead."
+    seen = wp._src.logger._warnings_seen
+    saved_seen = seen.copy()
+    seen.clear()
+
+    points = wp.array(POINT_POSITIONS, dtype=wp.vec3, device=device)
+    indices = wp.array(RIGHT_HANDED_FACE_VERTEX_INDICES, dtype=int, device=device)
+    lowers = wp.array([[0.0, 0.0, 0.0], [2.0, 2.0, 2.0]], dtype=wp.vec3, device=device)
+    uppers = wp.array([[1.0, 1.0, 1.0], [3.0, 3.0, 3.0]], dtype=wp.vec3, device=device)
+
+    old_stderr = sys.stderr
+    sys.stderr = io.StringIO()
+    try:
+        with warnings.catch_warnings():
+            warnings.resetwarnings()
+            mesh = wp.Mesh(points=points, indices=indices, bvh_constructor="cubql")
+            bvh = wp.Bvh(lowers, uppers, constructor="cubql")
+            # a leaf size of 0, cuBQL's default, selects the default of the stand-in constructor
+            wp.Mesh(points=points, indices=indices, bvh_constructor="cubql", bvh_leaf_size=0)
+        output = sys.stderr.getvalue()
+    finally:
+        sys.stderr = old_stderr
+        seen.clear()
+        seen.update(saved_seen)
+
+    test.assertEqual(output.count(message), 1, "the fallback is announced once per process")
+    test.assertEqual(bvh._constructor, wp._src.types.BvhConstructor.SAH)
+
+    # the query kernels check the hit and the closest point against fixed expected values
+    wp.launch(query_ray_kernel, dim=1, inputs=[mesh.id, -1.0], device=device)
+    wp.launch(query_point_kernel, dim=1, inputs=[mesh.id, -1.0], device=device)
+    wp.synchronize_device(device)
+
+    # the restrictions of the cuBQL constructor still apply
+    groups = wp.zeros(indices.shape[0] // 3, dtype=int, device=device)
+    with test.assertRaisesRegex(RuntimeError, "not supported with bvh_constructor='cubql'"):
+        wp.Mesh(points=points, indices=indices, groups=groups, bvh_constructor="cubql")
+
+
 def test_grouped_mesh_query_ray(test, device):
     if device.is_cpu:
         constructors = ["sah", "median"]
@@ -488,6 +535,7 @@ class TestMesh(unittest.TestCase):
 add_function_test(TestMesh, "test_mesh_read_properties", test_mesh_read_properties, devices=devices)
 add_function_test(TestMesh, "test_mesh_query_point", test_mesh_query_point, devices=devices)
 add_function_test(TestMesh, "test_mesh_query_ray", test_mesh_query_ray, devices=devices)
+add_function_test(TestMesh, "test_mesh_cubql_fallback_on_hip", test_mesh_cubql_fallback_on_hip, devices=devices)
 add_function_test(TestMesh, "test_grouped_mesh_query_ray", test_grouped_mesh_query_ray, devices=devices)
 add_function_test(TestMesh, "test_mesh_refit", test_mesh_refit, devices=devices)
 add_function_test(TestMesh, "test_mesh_refit_graph", test_mesh_refit_graph, devices=cuda_devices_with_mempool)

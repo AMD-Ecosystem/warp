@@ -2186,6 +2186,20 @@ class range_t:
 
 
 # definition just for kernel type (cannot be a parameter), see bvh.h
+def _hip_cubql_fallback(device, constructor):
+    """Return the constructor that stands in for ``"cubql"`` on ``device``.
+
+    cuBQL is not built for HIP devices; the SAH constructor is used there instead,
+    with one warning per process. Other devices keep the requested constructor.
+    """
+    if not device.is_hip:
+        return constructor
+
+    log_warning("cuBQL is not available on HIP devices; using the 'sah' BVH constructor instead.", once=True)
+
+    return BvhConstructor.SAH
+
+
 class BvhQuery:
     """Object used to track state during BVH traversal.
 
@@ -5999,6 +6013,7 @@ class Bvh:
         if constructor == BvhConstructor.CUBQL:
             if groups is not None:
                 raise RuntimeError("Grouped BVHs are not supported with constructor='cubql'")
+            constructor = _hip_cubql_fallback(self.device, constructor)
 
         if leaf_size < 1:
             raise ValueError(f"leaf_size must be greater than or equal to 1, current value: {leaf_size}")
@@ -6110,6 +6125,9 @@ class Bvh:
 
         if not isinstance(constructor, BvhConstructor):
             constructor = BvhConstructor.from_str(constructor)
+
+        if constructor == BvhConstructor.CUBQL:
+            constructor = _hip_cubql_fallback(self.device, constructor)
 
         if constructor == BvhConstructor.CUBQL:
             if self._constructor != BvhConstructor.CUBQL:
@@ -6236,6 +6254,12 @@ class Mesh:
 
         if not isinstance(bvh_constructor, BvhConstructor):
             bvh_constructor = BvhConstructor.from_str(bvh_constructor)
+
+        if bvh_constructor == BvhConstructor.CUBQL and groups is None and not support_winding_number:
+            bvh_constructor = _hip_cubql_fallback(self.device, bvh_constructor)
+            if bvh_constructor != BvhConstructor.CUBQL and bvh_leaf_size == 0:
+                # 0 selects cuBQL's own default; use the default of the constructor that stands in
+                bvh_leaf_size = None
 
         if bvh_constructor == BvhConstructor.CUBQL:
             if groups is not None:
