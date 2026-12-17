@@ -848,7 +848,8 @@ template <> struct texture_sample_helper<float> {
 // targets. Keep the compiler and architecture checks in this header so both
 // NVRTC and external NVCC builds use the same call boundary. Clang CUDA does
 // not define the CUDA compiler version macros and retains the inline path.
-#if defined(__CUDA_ARCH__)
+// HIP device code samples through WP_TEXTURE_OBJECT instead and never takes it.
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
 #if defined(__CUDACC_VER_MAJOR__) && defined(__CUDACC_VER_MINOR__)
 constexpr bool use_cuda_texture_mixed_width_workaround = (__CUDA_ARCH__ < 900)
     && ((__CUDACC_VER_MAJOR__ < 13) || ((__CUDACC_VER_MAJOR__ == 13) && (__CUDACC_VER_MINOR__ < 1)));
@@ -858,7 +859,7 @@ constexpr bool use_cuda_texture_mixed_width_workaround = false;
 #endif
 
 template <> struct texture_sample_helper<vec2f> {
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
     static CUDA_CALLABLE_DEVICE __noinline__ float2 sample_base_1d(const texture1d_t& tex, float u)
     {
         return tex1D<float2>(tex.tex, u);
@@ -979,7 +980,7 @@ template <> struct texture_sample_helper<vec2f> {
 };
 
 template <> struct texture_sample_helper<vec4f> {
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
     static CUDA_CALLABLE_DEVICE __noinline__ float4 sample_base_1d(const texture1d_t& tex, float u)
     {
         return tex1D<float4>(tex.tex, u);
@@ -1128,9 +1129,13 @@ CUDA_CALLABLE inline void texture_assert_sampleable(int32 dtype)
         return;
     }
 
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     printf("texture_sample() does not support 32-bit integer textures\n");
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_trap();
+#else
     __trap();
+#endif
 #else
     _wp_assert("texture_sample() does not support 32-bit integer textures", __FILE__, unsigned(__LINE__));
 #endif
