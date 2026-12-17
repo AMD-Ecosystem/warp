@@ -7299,7 +7299,7 @@ CUDA_CALLABLE {name} tile_adj_atomic_add_value({name}* p, {name} t)
 }}
 
 #if defined(__CUDA_ARCH__)
-CUDA_CALLABLE {name} warp_shuffle_down({name} val, int offset, wp_tile_lane_mask_bits_t mask)
+CUDA_CALLABLE {name} warp_shuffle_down({name} val, int offset, int mask)
 {{
     {name} ret {{}};
 {shuffle_down_body}

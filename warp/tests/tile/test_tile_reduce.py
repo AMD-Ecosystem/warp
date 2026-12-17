@@ -710,6 +710,76 @@ def test_tile_reduce_custom_struct_argmax(test, device, block_dim=TILE_DIM):
     assert_np_equal(prod_wp, expected)
 
 
+@wp.struct
+class KeyValueTexture:
+    key: wp.int32
+    value: wp.float32
+    tex: wp.Texture2D
+
+
+@wp.func
+def kvt_max(a: KeyValueTexture, b: KeyValueTexture) -> KeyValueTexture:
+    return wp.where(a.value < b.value, b, a)
+
+
+@wp.kernel(enable_backward=False)
+def tile_reduce_struct_texture_field_kernel(
+    even: KeyValueTexture,
+    odd: KeyValueTexture,
+    values: wp.array2d[wp.float32],
+    keys: wp.array[wp.int32],
+    samples: wp.array[wp.float32],
+):
+    i, j = wp.tid()
+
+    s = even
+    if j % 2 == 1:
+        s = odd
+    s.key = j
+    s.value = values[i, j]
+
+    t = wp.tile(s)
+    r = wp.tile_reduce(kvt_max, t)[0]
+
+    if j == 0:
+        keys[i] = r.key
+        samples[i] = wp.texture_sample(r.tex, wp.vec2f(0.5, 0.5), dtype=float)
+
+
+def test_tile_reduce_struct_texture_field(test, device, block_dim=TILE_DIM):
+    """Reduce structs whose texture field must travel with the selected element."""
+    batch_count = 16
+
+    def make_struct(fill):
+        s = KeyValueTexture()
+        s.tex = wp.Texture2D(
+            np.full((4, 4), fill, dtype=np.float32),
+            filter_mode=wp.TextureFilterMode.CLOSEST,
+            address_mode=wp.TextureAddressMode.CLAMP,
+            device=device,
+        )
+        return s
+
+    rng = np.random.default_rng(42)
+    values = rng.permutation(batch_count * block_dim).astype(np.float32).reshape(batch_count, block_dim)
+
+    keys = wp.zeros(batch_count, dtype=wp.int32, device=device)
+    samples = wp.zeros(batch_count, dtype=wp.float32, device=device)
+
+    wp.launch_tiled(
+        tile_reduce_struct_texture_field_kernel,
+        dim=[batch_count],
+        inputs=[make_struct(10.0), make_struct(20.0), wp.array(values, device=device)],
+        outputs=[keys, samples],
+        block_dim=block_dim,
+        device=device,
+    )
+
+    expected_keys = np.argmax(values, axis=1)
+    assert_np_equal(keys.numpy(), expected_keys)
+    assert_np_equal(samples.numpy(), np.where(expected_keys % 2 == 1, 20.0, 10.0).astype(np.float32))
+
+
 @wp.kernel
 def tile_grouped_sum_kernel(input: wp.array3d[float], output: wp.array[float]):
     # output tile index
@@ -1284,6 +1354,19 @@ add_function_test(
     "test_tile_reduce_custom_struct_argmax_single_warp",
     test_tile_reduce_custom_struct_argmax,
     devices=devices,
+    block_dim=32,
+)
+add_function_test(
+    TestTileReduce,
+    "test_tile_reduce_struct_texture_field",
+    test_tile_reduce_struct_texture_field,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestTileReduce,
+    "test_tile_reduce_struct_texture_field_single_warp",
+    test_tile_reduce_struct_texture_field,
+    devices=get_cuda_test_devices(),
     block_dim=32,
 )
 add_function_test(TestTileReduce, "test_tile_reduce_grouped_sum", test_tile_reduce_grouped_sum, devices=devices)
