@@ -259,7 +259,7 @@ inline CUDA_CALLABLE void cooperative_scalar_cholesky_adj(TileA& adj_A, TileOut&
     }
     WP_TILE_SYNC();
 
-#if !defined(__CUDA_ARCH__)
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
     if constexpr (WP_TILE_BLOCK_DIM > 1) {
         tile_shared_storage_t::alloc(-int(sizeof(T) * n * n));
         tile_shared_storage_t::alloc(-int(sizeof(T) * n * n));

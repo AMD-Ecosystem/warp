@@ -24,7 +24,8 @@
 // Cross-compiler inline control for generated functions and native helpers.
 // CUDA compilation uses Clang-style attributes because Warp's JIT omits the
 // toolkit header that normally defines __noinline__ and __forceinline__.
-#if defined(__CUDA_ARCH__) || defined(__CUDACC_RTC__) || (defined(__clang__) && defined(__CUDA__))
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__) || defined(__CUDACC_RTC__)                               \
+    || (defined(__clang__) && defined(__CUDA__))
 #define WP_NOINLINE __attribute__((noinline))
 #define WP_FORCEINLINE inline __attribute__((always_inline))
 #elif defined(_MSC_VER)
@@ -669,7 +670,7 @@ template <typename T> inline CUDA_CALLABLE T floordiv_signed(T a, T b)
 {
     T q = a / b;
 
-#if !defined(__CUDA_ARCH__) && (defined(__clang__) || defined(__GNUC__))
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && (defined(__clang__) || defined(__GNUC__))
     // Keep the quotient/remainder form below for constant divisors so the
     // compiler can strength-reduce both operations. For runtime divisors,
     // checking the operand signs first avoids unnecessary correction work.

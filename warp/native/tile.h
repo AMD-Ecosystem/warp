@@ -39,7 +39,7 @@ using wp_tile_lane_mask_bits_t = decltype(WP_TILE_LANE_MASK_ALL);
 
 #include "rand.h"
 
-#if !defined(__CUDA_ARCH__)
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
 #include "cpu_block_runtime.h"
 #endif
 
@@ -1310,7 +1310,7 @@ private:
 public:
     static inline void bind(tile_shared_storage_t* storage)
     {
-#if !defined(__CUDA_ARCH__) && defined(WP_ENABLE_TILES_IN_STACK_MEMORY)
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && defined(WP_ENABLE_TILES_IN_STACK_MEMORY)
         shared_tile_storage = storage;
 #else
         (void)storage;
@@ -1350,7 +1350,7 @@ public:
     {
         unsigned int* smem_base = get_smem_base();
 
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
         smem_base[WP_TILE_THREAD_IDX] = 0;
 #else
         if constexpr (WP_TILE_BLOCK_DIM == 1) {
@@ -1366,7 +1366,7 @@ public:
     {
         unsigned int* smem_base = get_smem_base();
 
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
         assert(smem_base[WP_TILE_THREAD_IDX] == 0);
 #else
         if constexpr (WP_TILE_BLOCK_DIM == 1) {
@@ -1383,7 +1383,7 @@ public:
         unsigned int* smem_base = get_smem_base();
         char* dynamic_smem_base = get_dynamic_smem_base();
 
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
         // Keep this path separate from the checked CPU arithmetic below. NVRTC
         // targeting sm_89 otherwise fails to hoist repeated shared-memory
         // address calculations in tiled kernels.
@@ -2438,8 +2438,8 @@ template <typename T, typename L> inline CUDA_CALLABLE void tile_register_t<T, L
 template <typename T, typename L> CUDA_CALLABLE void tile_register_t<T, L>::print() const
 {
     // Create a temporary shared tile so that we can print it deterministically.
-#if defined(__CUDA_ARCH__)
-    __shared__ T smem[L::Size];
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    WP_TILE_SHARED_ARRAY(T, smem, L::Size);
     print_from_shared(smem);
 #else
     if constexpr (WP_TILE_BLOCK_DIM == 1) {
@@ -6202,7 +6202,7 @@ template <typename T, int Capacity> struct tile_stack_t {
     // (cinit allocates, the forward call triggers init via assignment).
     inline CUDA_CALLABLE tile_stack_t& operator=(int)
     {
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
         if (WP_TILE_THREAD_IDX == 0)
             *count = 0;
         for (int i = WP_TILE_THREAD_IDX; i < Capacity; i += WP_TILE_BLOCK_DIM)
@@ -6267,7 +6267,7 @@ inline CUDA_CALLABLE int tile_stack_push(tile_stack_t<T, Capacity>& s, T value, 
     // Non-atomic clamp is safe: the preceding barrier guarantees all atomics are
     // complete, and the following barrier ensures all threads see the clamped value
     // before any subsequent operation.
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     if (WP_TILE_THREAD_IDX == 0 && *s.count > Capacity)
 #else
     if (*s.count > Capacity)
@@ -6293,7 +6293,7 @@ inline CUDA_CALLABLE void tile_stack_pop(tile_stack_t<T, Capacity>& s, T& out_va
     WP_TILE_SYNC();
     // Count may be deeply negative (all threads decrement atomically).
     // Non-atomic clamp is safe: barriers bracket this write (see push comment).
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     if (WP_TILE_THREAD_IDX == 0 && *s.count < 0)
 #else
     if (*s.count < 0)
@@ -6306,7 +6306,7 @@ template <typename T, int Capacity> inline CUDA_CALLABLE void tile_stack_clear(t
 {
     // Leading barrier: see tile_stack_push comment.
     WP_TILE_SYNC();
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     if (WP_TILE_THREAD_IDX == 0)
         *s.count = 0;
 #else
