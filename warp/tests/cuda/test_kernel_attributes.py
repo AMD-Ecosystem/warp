@@ -186,7 +186,12 @@ def test_cuda_kernel_properties_accepts_external_constant_params(test, device):
         block_dim=ATTRIBUTE_BLOCK_DIM,
     )
 
-    test.assertGreater(properties["register_count"], 0)
+    # The kernel body is dead code, so on AMD GPUs it compiles to no instructions
+    # and reports the vector registers it uses: none.
+    if device.is_hip:
+        test.assertGreaterEqual(properties["register_count"], 0)
+    else:
+        test.assertGreater(properties["register_count"], 0)
     test.assertGreaterEqual(properties["local_memory_size"], 0)
 
 
@@ -212,8 +217,8 @@ def test_cuda_kernel_properties_avoids_shared_memory_configuration(test, device)
 
 def test_cuda_kernel_properties_avoids_cluster_configuration(test, device):
     """Verify that a fresh resource query avoids cluster configuration."""
-    if device.arch < 90:
-        test.skipTest("CUDA thread block clusters require sm_90 or newer.")
+    if not device.is_cluster_launch_supported:
+        test.skipTest("Device does not support thread block clusters.")
 
     compile_arch = max((arch for arch in wp.get_cuda_supported_archs() if 90 <= arch <= device.arch), default=None)
     if compile_arch is None:

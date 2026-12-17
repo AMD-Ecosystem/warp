@@ -95,6 +95,7 @@ def test_tile_shared_memory_supports_64_kib_allocation(test, device):
     DIM_N = 128
 
     BLOCK_DIM = 256
+    skip_if_shared_memory_exceeded(test, device, DIM_M * DIM_N * 4 * 2, BLOCK_DIM)
 
     # we disable backward kernel gen since 128k is not supported on most architectures
     @wp.kernel(enable_backward=False, module="unique")

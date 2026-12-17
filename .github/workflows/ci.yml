@@ -40,8 +40,6 @@ on:
           - snapshot
         default: source
   push:
-    tags:
-      - v*
     branches:
       - main
       - release-*

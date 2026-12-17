@@ -46,7 +46,7 @@ struct FloatKeyToUint {
     // http://stereopsis.com/radix.html
     inline CUDA_CALLABLE uint32_t convert(float value)
     {
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
         unsigned int i = __float_as_uint(value);
 #else
         union {
@@ -98,7 +98,7 @@ constexpr inline CUDA_CALLABLE int next_higher_pow2(int input)
 }
 
 
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
 
 
 // Bitonic sort fast pass for small arrays
@@ -134,24 +134,24 @@ template <typename T> inline CUDA_CALLABLE T warp_shuffle_xor(T val, int lane_ma
     // (including quaternions and transforms, which __shfl_xor_sync has no overload
     // for) is supported. Mirrors the generic warp_shuffle_down() fallback; see the
     // comment there for why a plain word buffer is used instead of a union over T and
-    // why the buffers are over-aligned to max(alignof(T), alignof(Word)).
+    // why the bytes are moved with memcpy.
     typedef unsigned int Word;
 
     constexpr int word_count = (sizeof(T) + sizeof(Word) - 1) / sizeof(Word);
 
-    constexpr size_t buffer_align = alignof(T) > alignof(Word) ? alignof(T) : alignof(Word);
+    Word input[word_count] = {};
+    Word output[word_count] = {};
 
-    alignas(buffer_align) Word input[word_count] = {};
-    alignas(buffer_align) Word output[word_count] = {};
-
-    *reinterpret_cast<T*>(input) = val;
+    memcpy(input, &val, sizeof(T));
 
     WP_PRAGMA_UNROLL
     for (int i = 0; i < word_count; ++i) {
         output[i] = __shfl_xor_sync(WP_TILE_BITONIC_GROUP_MASK, input[i], lane_mask, WP_TILE_BITONIC_GROUP_SIZE);
     }
 
-    return *reinterpret_cast<T*>(output);
+    T result;
+    memcpy(&result, output, sizeof(T));
+    return result;
 }
 
 template <unsigned Length, typename T>
@@ -493,10 +493,10 @@ bitonic_sort_thread_block_shared_mem(int thread_id, K* keys_input, V* values_inp
 
         constexpr int shared_mem_count = next_higher_pow2(max_num_elements);
 
-        __shared__ K keys_shared_mem[shared_mem_count];  // TODO: This shared memory can be avoided if keys_input is
-                                                         // already shared memory
-        __shared__ V values_shared_mem[shared_mem_count];  // TODO: This shared memory can be avoided if values_input is
-                                                           // already shared memory
+        WP_TILE_SHARED_ARRAY(K, keys_shared_mem, shared_mem_count);  // TODO: This shared memory can be avoided if
+                                                                     // keys_input is already shared memory
+        WP_TILE_SHARED_ARRAY(V, values_shared_mem, shared_mem_count);  // TODO: This shared memory can be avoided if
+                                                                       // values_input is already shared memory
 
         for (int i = thread_id; i < shared_mem_count; i += WP_TILE_BLOCK_DIM) {
             if (i < num_elements_to_sort) {
@@ -650,13 +650,22 @@ bitonic_sort_thread_block_direct(int thread_id, uint64_t* keys_input, V* values_
 
 // End bitonic sort
 
+// The radix sort works on groups of 32 threads, also on 64-wide AMD wavefronts, which hold two groups.
+#define WP_TILE_RADIX_SORT_GROUP_SIZE 32
+
 // Position of `lane` among the lanes set in `ballot_mask`, counting itself.
 inline CUDA_CALLABLE int warp_scan_inclusive(int lane, wp_tile_lane_mask_bits_t ballot_mask)
 {
+#if defined(__HIP_DEVICE_COMPILE__)
+    // this thread's 32-lane group of the wavefront-wide ballot
+    unsigned int group_mask = static_cast<unsigned int>(ballot_mask >> (__lane_id() & 32));
+    return __popc(group_mask & (0xFFFFFFFFu >> (31 - lane)));
+#else
     // Lanes 0..lane inclusive: LANES_BELOW(lane) is exclusive, so add this lane.
     wp_tile_lane_mask_bits_t mask
         = WP_TILE_LANE_MASK_BELOW(lane) | (((wp_tile_lane_mask_bits_t)1) << (wp_tile_lane_mask_bits_t)lane);
     return (int)WP_TILE_LANE_MASK_POPC(ballot_mask & mask);
+#endif
 }
 
 inline CUDA_CALLABLE int warp_scan_inclusive(int lane, wp_tile_lane_mask_bits_t mask, bool thread_contributes_element)
@@ -669,8 +678,8 @@ template <typename T> inline CUDA_CALLABLE T warp_scan_inclusive(int lane, T val
 // Computes an inclusive cumulative sum over the warp: one doubling step per
 // bit of WP_TILE_WARP_SIZE.
 #pragma unroll
-    for (int i = 1; i < WP_TILE_WARP_SIZE; i *= 2) {
-        auto n = __shfl_up_sync(WP_TILE_LANE_MASK_ALL, value, i, WP_TILE_WARP_SIZE);
+    for (int i = 1; i < WP_TILE_RADIX_SORT_GROUP_SIZE; i *= 2) {
+        auto n = __shfl_up_sync(WP_TILE_SYNC_MASK, value, i, WP_TILE_RADIX_SORT_GROUP_SIZE);
 
         if (lane >= i)
             value = value + n;
@@ -730,7 +739,7 @@ inline CUDA_CALLABLE void radix_sort_thread_block_core(
 
             for (int b = 0; b < num_scan_buckets; b++) {
                 bool contributes = digit == b;
-                int sum_per_warp = warp_scan_inclusive(lane_id, WP_TILE_LANE_MASK_ALL, contributes);
+                int sum_per_warp = warp_scan_inclusive(lane_id, WP_TILE_SYNC_MASK, contributes);
 
                 if (lane_id == WP_TILE_WARP_SIZE - 1)
                     shared_mem[warp_id][b] = sum_per_warp;
@@ -811,8 +820,8 @@ inline CUDA_CALLABLE void radix_sort_thread_block_core(
 
             for (int b = 0; b < num_scan_buckets; b++) {
                 bool contributes = digit == b;
-                int sum_per_warp = warp_scan_inclusive(lane_id, WP_TILE_LANE_MASK_ALL, contributes);
-                if (lane_id == WP_TILE_WARP_SIZE - 1)
+                int sum_per_warp = warp_scan_inclusive(lane_id, WP_TILE_SYNC_MASK, contributes);
+                if (lane_id == WP_TILE_RADIX_SORT_GROUP_SIZE - 1)
                     shared_mem[warp_id][b] = sum_per_warp;
 
                 if (contributes)
@@ -832,7 +841,7 @@ inline CUDA_CALLABLE void radix_sort_thread_block_core(
                 }
 
                 int warp_offset = __shfl_sync(
-                    WP_TILE_LANE_MASK_ALL, inclusive_scan - f, warp_id
+                    WP_TILE_SYNC_MASK, inclusive_scan - f, warp_id, WP_TILE_RADIX_SORT_GROUP_SIZE
                 );  //-f because warp_offset needs to be an exclusive scan
 
                 bool contributes = digit == b;
@@ -955,10 +964,11 @@ template <typename TileK, typename TileV> CUDA_CALLABLE_DEVICE void tile_sort(Ti
                 WP_TILE_THREAD_IDX, keys, values, num_elements_to_sort
             );
     } else {
-        __shared__ T keys_tmp[num_elements_to_sort];
-        __shared__ V values_tmp[num_elements_to_sort];
+        WP_TILE_SHARED_ARRAY(T, keys_tmp, num_elements_to_sort);
+        WP_TILE_SHARED_ARRAY(V, values_tmp, num_elements_to_sort);
 
-        constexpr int warp_count = (WP_TILE_BLOCK_DIM + WP_TILE_WARP_SIZE - 1) / WP_TILE_WARP_SIZE;
+        constexpr int warp_count
+            = (WP_TILE_BLOCK_DIM + WP_TILE_RADIX_SORT_GROUP_SIZE - 1) / WP_TILE_RADIX_SORT_GROUP_SIZE;
 
         radix_sort_thread_block<warp_count, WP_TILE_BLOCK_DIM, V>(
             WP_TILE_THREAD_IDX, keys, keys_tmp, values, values_tmp, num_elements_to_sort
@@ -990,10 +1000,11 @@ CUDA_CALLABLE_DEVICE void tile_sort(TileK& t, TileV& t2, int start, int length)
             );
     } else {
         if constexpr (max_elements_to_sort > BITONIC_SORT_THRESHOLD) {
-            __shared__ T keys_tmp[max_elements_to_sort];
-            __shared__ V values_tmp[max_elements_to_sort];
+            WP_TILE_SHARED_ARRAY(T, keys_tmp, max_elements_to_sort);
+            WP_TILE_SHARED_ARRAY(V, values_tmp, max_elements_to_sort);
 
-            constexpr int warp_count = (WP_TILE_BLOCK_DIM + WP_TILE_WARP_SIZE - 1) / WP_TILE_WARP_SIZE;
+            constexpr int warp_count
+                = (WP_TILE_BLOCK_DIM + WP_TILE_RADIX_SORT_GROUP_SIZE - 1) / WP_TILE_RADIX_SORT_GROUP_SIZE;
 
             radix_sort_thread_block<warp_count, WP_TILE_BLOCK_DIM, V>(
                 WP_TILE_THREAD_IDX, keys, keys_tmp, values, values_tmp, num_elements_to_sort

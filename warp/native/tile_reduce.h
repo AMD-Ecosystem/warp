@@ -11,6 +11,10 @@
 #pragma clang diagnostic ignored "-Wc++17-extensions"
 #endif  // __clang__
 
+// threads of a warp that belong to the block: a block narrower than a warp (e.g. 32 threads on a 64-wide
+// AMD wavefront) fills only part of it
+#define WP_TILE_WARP_THREADS (WP_TILE_BLOCK_DIM < WP_TILE_WARP_SIZE ? WP_TILE_BLOCK_DIM : WP_TILE_WARP_SIZE)
+
 namespace wp {
 
 
@@ -25,7 +29,7 @@ template <typename T> int argmin_tracker(T champion_value, T current_value, int 
 }
 
 
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
 
 // half / float16 uses a dedicated overload to shuffle its 16-bit payload directly.
 inline CUDA_CALLABLE half warp_shuffle_down(half val, int offset, wp_tile_lane_mask_bits_t mask)
@@ -56,27 +60,26 @@ template <typename T> inline CUDA_CALLABLE T warp_shuffle_down(T val, int offset
     // supported. A plain word buffer (rather than a union over T) avoids the deleted
     // default constructor that a union acquires when T has a non-trivial default
     // constructor (e.g. quaternions and transforms), and is padded up to a word
-    // multiple so partial-word types stay in bounds. The buffers are over-aligned to
-    // max(alignof(T), alignof(Word)) so reinterpreting them as a T* is well-defined for
-    // over-aligned types such as wp::float64 (alignas cannot request less than the
-    // array's natural Word alignment, so the Word floor is required).
+    // multiple so partial-word types stay in bounds. The bytes are moved with memcpy:
+    // storing through a T* and reading back Words breaks strict aliasing, which Clang
+    // exploits by dropping such stores (seen on the pointers in Fabric descriptors).
     typedef unsigned int Word;
 
     constexpr int word_count = (sizeof(T) + sizeof(Word) - 1) / sizeof(Word);
 
-    constexpr size_t buffer_align = alignof(T) > alignof(Word) ? alignof(T) : alignof(Word);
+    Word input[word_count] = {};
+    Word output[word_count] = {};
 
-    alignas(buffer_align) Word input[word_count] = {};
-    alignas(buffer_align) Word output[word_count] = {};
-
-    *reinterpret_cast<T*>(input) = val;
+    memcpy(input, &val, sizeof(T));
 
     WP_PRAGMA_UNROLL
     for (int i = 0; i < word_count; ++i) {
         output[i] = __shfl_down_sync(mask, input[i], offset, WP_TILE_WARP_SIZE);
     }
 
-    return *reinterpret_cast<T*>(output);
+    T result;
+    memcpy(&result, output, sizeof(T));
+    return result;
 }
 
 // vector overload
@@ -287,11 +290,11 @@ block_combine_thread_results(T thread_sum, bool thread_has_data, Op f, T* partia
     const int lane_index = threadIdx.x % WP_TILE_WARP_SIZE;
 
     // determine which threads have data
-    wp_tile_lane_mask_bits_t mask = __ballot_sync(WP_TILE_LANE_MASK_ALL, thread_has_data);
+    wp_tile_lane_mask_bits_t mask = __ballot_sync(WP_TILE_SYNC_MASK, thread_has_data);
     bool warp_is_active = mask != 0;
 
     // warp reduction
-    T warp_sum;
+    T warp_sum {};
     if (thread_has_data)
         warp_sum = warp_reduce(thread_sum, f, mask);
 
@@ -305,7 +308,7 @@ block_combine_thread_results(T thread_sum, bool thread_has_data, Op f, T* partia
     WP_TILE_SYNC();
 
     // thread 0 performs final reduction across active warps
-    T block_sum;
+    T block_sum {};
     if (threadIdx.x == 0) {
         block_sum = partials[0];
 
@@ -344,10 +347,10 @@ template <typename Tile, typename Op> CUDA_CALLABLE_DEVICE auto tile_reduce_impl
     }
 
     // step 2: combine thread results across block
-    T block_sum;
+    T block_sum {};
     if constexpr (warp_count == 1) {
         // fast path: single warp, just do warp reduction
-        wp_tile_lane_mask_bits_t mask = __ballot_sync(WP_TILE_LANE_MASK_ALL, thread_has_data);
+        wp_tile_lane_mask_bits_t mask = __ballot_sync(WP_TILE_SYNC_MASK, thread_has_data);
         if (thread_has_data)
             block_sum = warp_reduce(thread_sum, f, mask);
 
@@ -444,7 +447,7 @@ tile_reduce_axis_impl(Op f, Tile& t, typename Tile::Type empty_identity, bool ha
         const int warp_index = threadIdx.x / WP_TILE_WARP_SIZE;
         const int lane_index = threadIdx.x % WP_TILE_WARP_SIZE;
 
-        constexpr int chunks_per_slice = (reduce_dim_size + WP_TILE_WARP_SIZE - 1) / WP_TILE_WARP_SIZE;
+        constexpr int chunks_per_slice = (reduce_dim_size + WP_TILE_WARP_THREADS - 1) / WP_TILE_WARP_THREADS;
 
         // shared memory: one accumulator per warp
         // CUDA ignores the constructor a __shared__ array of T would run, and NVRTC
@@ -460,9 +463,9 @@ tile_reduce_axis_impl(Op f, Tile& t, typename Tile::Type empty_identity, bool ha
         for (int out_idx = warp_index; out_idx < output_size; out_idx += warp_count) {
             auto out_coord = OutputLayout::coord_from_linear(out_idx);
 
-            // process the reduction axis in chunks of 32
+            // process the reduction axis in chunks of one warp
             for (int chunk = 0; chunk < chunks_per_slice; ++chunk) {
-                int axis_idx = chunk * WP_TILE_WARP_SIZE + lane_index;
+                int axis_idx = chunk * WP_TILE_WARP_THREADS + lane_index;
                 bool valid = axis_idx < reduce_dim_size;
 
                 T val;
@@ -473,7 +476,7 @@ tile_reduce_axis_impl(Op f, Tile& t, typename Tile::Type empty_identity, bool ha
 
                 // warp reduce this chunk (only valid lanes may call warp_reduce,
                 // because __shfl_down_sync requires all executing threads to be in the mask)
-                wp_tile_lane_mask_bits_t mask = __ballot_sync(WP_TILE_LANE_MASK_ALL, valid);
+                wp_tile_lane_mask_bits_t mask = __ballot_sync(WP_TILE_SYNC_MASK, valid);
                 T chunk_result;
                 if (valid)
                     chunk_result = warp_reduce(val, f, mask);
@@ -531,10 +534,10 @@ tile_reduce_axis_impl(Op f, Tile& t, typename Tile::Type empty_identity, bool ha
             }
 
             // step 2: combine thread results across block
-            T block_sum;
+            T block_sum {};
             if constexpr (warp_count == 1) {
                 // fast path: single warp, just do warp reduction
-                wp_tile_lane_mask_bits_t mask = __ballot_sync(WP_TILE_LANE_MASK_ALL, thread_has_data);
+                wp_tile_lane_mask_bits_t mask = __ballot_sync(WP_TILE_SYNC_MASK, thread_has_data);
                 if (thread_has_data)
                     block_sum = warp_reduce(thread_sum, f, mask);
 
@@ -605,12 +608,12 @@ CUDA_CALLABLE_DEVICE auto tile_arg_reduce_impl(Op f, OpTrack track, Tile& t)
     }
 
     // determine which threads have valid data
-    wp_tile_lane_mask_bits_t mask = __ballot_sync(WP_TILE_LANE_MASK_ALL, thread_has_data);
+    wp_tile_lane_mask_bits_t mask = __ballot_sync(WP_TILE_SYNC_MASK, thread_has_data);
     bool warp_is_active = mask != 0;
 
     // warp reduction (only threads with valid data may participate,
     // because __shfl_down_sync requires all executing threads to be in the mask)
-    ValueAndIndex<T> warp_sum;
+    ValueAndIndex<T> warp_sum {};
     if (thread_has_data)
         warp_sum = warp_reduce_tracked(thread_sum, champion_index, f, track, mask);
 
@@ -1002,7 +1005,7 @@ template <typename Tile, typename AdjTile> CUDA_CALLABLE void adj_tile_sum(Tile&
 
     auto adj_reg = adj_ret.grad_to_register();
 
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     // broadcast incoming adjoint to block
     // CUDA ignores the constructor a __shared__ T would run, and NVRTC
     // diagnoses it, so reserve raw storage and view it as T.
@@ -1079,13 +1082,13 @@ template <typename TileA, typename TileB> CUDA_CALLABLE auto tile_dot(TileA& a, 
     }
 
     // Phase 2: cross-thread reduction (same pattern as tile_reduce_impl)
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     constexpr int warp_count = (WP_TILE_BLOCK_DIM + WP_TILE_WARP_SIZE - 1) / WP_TILE_WARP_SIZE;
     auto add_op = [](ScalarT x, ScalarT y) { return x + y; };
 
     ScalarT result {};
     if constexpr (warp_count == 1) {
-        wp_tile_lane_mask_bits_t mask = __ballot_sync(WP_TILE_LANE_MASK_ALL, has_data);
+        wp_tile_lane_mask_bits_t mask = __ballot_sync(WP_TILE_SYNC_MASK, has_data);
         if (has_data)
             result = warp_reduce(thread_sum, add_op, mask);
 
@@ -1160,7 +1163,7 @@ CUDA_CALLABLE void adj_tile_dot(TileA& a, TileB& b, AdjTileA& adj_a, AdjTileB& a
 
     auto adj_reg = adj_ret.grad_to_register();
 
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     // broadcast incoming adjoint to block
     // CUDA ignores the constructor a __shared__ ScalarT would run, and NVRTC
     // diagnoses it, so reserve raw storage and view it as ScalarT.
