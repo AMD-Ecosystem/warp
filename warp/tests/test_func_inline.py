@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 
 import warp as wp
+import warp._src.context as warp_context
 from warp._src.context import ModuleBuilder
 from warp.tests.unittest_utils import add_function_test, assert_np_equal, get_test_devices, run_test_in_subprocess
 
@@ -175,6 +176,10 @@ class TestFuncInline(unittest.TestCase):
         choice, so an ignored attribute would leave no ``.func`` behind. In debug mode nothing is
         inlined anyway and the assertion would hold with or without the attribute.
         """
+        wp.init()
+        if warp_context.runtime.is_hip:
+            self.skipTest("Compiling for an AMD GPU requires the target device")
+
         ptx = self._compile_ptx("release")
         defined, called = self._out_of_line(ptx, "kept_out_of_line")
         self.assertTrue(defined, "inline=False helper was inlined away")
@@ -188,6 +193,10 @@ class TestFuncInline(unittest.TestCase):
         compiler would leave the helper out of line unless the attribute is honored. In release
         mode it inlines small helpers anyway and the assertion would hold either way.
         """
+        wp.init()
+        if warp_context.runtime.is_hip:
+            self.skipTest("Compiling for an AMD GPU requires the target device")
+
         if run_test_in_subprocess(self):
             return
 
