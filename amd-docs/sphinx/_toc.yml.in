@@ -19,6 +19,8 @@ subtrees:
 
 - caption: About
   entries:
+  - url: https://rocm.blogs.amd.com/artificial-intelligence/mujoco-warp/README.html
+    title: ROCm Warp and MuJoCo Warp blog
   - url: https://github.com/AMD-Ecosystem/warp/blob/amd-integration/CONTRIBUTING.md
     title: Contribute to Warp
   - file: about/license.rst
