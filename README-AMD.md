@@ -1,6 +1,6 @@
 # Warp on AMD HIP/ROCm
 
-AMD HIP/ROCm build of NVIDIA Warp, development branch: the port on NVIDIA's current main.
+AMD HIP/ROCm build of NVIDIA Warp 1.20.1 (release tag v1.20.1).
 
 ## Quickstart
 
