@@ -1,0 +1,326 @@
+# Warp on AMD HIP/ROCm: reference
+
+Platform details for the AMD build of Warp. Installation and first steps are in
+[README-AMD.md](README-AMD.md); known issues are in [KNOWN_ISSUES-AMD.md](KNOWN_ISSUES-AMD.md).
+
+## Supported hardware
+
+This port is **validated only on `gfx1151`** (AMD Radeon 8060S / Strix Halo iGPU). Other RDNA architectures are buildable but untested by the port maintainers.
+
+| Architecture | Status | Notes |
+|---|---|---|
+| `gfx1151` | Validated | Known issues in `KNOWN_ISSUES-AMD.md` |
+| `gfx1100`, `gfx1101`, `gfx1102` | Buildable | RDNA 3 dGPU; untested |
+| `gfx1030` | Buildable | RDNA 2; untested |
+
+If you run on something other than gfx1151 — pass or fail — please open an issue.
+
+Confirm your GPU:
+
+```bash
+rocminfo | grep -E 'Name:|gfx'
+# or, if rocminfo is not on PATH:
+find /opt/rocm -name rocminfo -executable 2>/dev/null
+```
+
+## Choosing a ROCm version
+
+**Recommended: ROCm 7.14.1.** ROCm 7.14.0 and 7.2.x are also validated; 7.2.x
+remains necessary for one workload class below.
+
+The two releases fail in opposite directions:
+
+**ROCm 7.2.x does not reclaim memory allocated inside a captured graph.** Every
+graph replay leaks, so sustained simulation degrades badly: the ANYmal C
+walking example loses most of its throughput within a few hundred frames and
+keeps degrading. On ROCm 7.14 the same example holds a steady rate.
+
+**ROCm 7.14 fails small device allocations under capture-heavy load.**
+`hipMalloc` returns NULL for small requests while most device memory is free,
+which makes several Newton test modules fail.
+
+For sustained simulation and reinforcement-learning rollouts, use 7.14.1. For
+workloads that trip the allocation failure, 7.2.x remains necessary. Both are
+described in `KNOWN_ISSUES-AMD.md`.
+
+Two 7.14 specifics:
+
+- The runtime libraries live under `/opt/rocm/core-7.14/lib` behind an
+  `/etc/alternatives` symlink chain, and no `ld.so.conf.d` entry is installed,
+  so `warp.so` does not load until that directory is on `LD_LIBRARY_PATH`
+  (command in [README-AMD.md](README-AMD.md#install)).
+- A native 7.14 install is not required: the validated configuration runs the
+  7.14 userspace in a container over the host's existing kernel driver
+  (7.2.1-era driver confirmed working underneath). See
+  [ROCm 7.14 in a container](#rocm-714-in-a-container).
+
+### ROCm 7.14 in a container
+
+The validated container is `rocm/dev-ubuntu-24.04:7.14.1-full` under rootless
+podman with GPU passthrough. Build from the repository checkout:
+
+```bash
+podman run --rm \
+  --device /dev/kfd --device /dev/dri --group-add keep-groups \
+  --security-opt seccomp=unconfined \
+  -v "$PWD":/work rocm/dev-ubuntu-24.04:7.14.1-full \
+  bash -c 'export PIP_BREAK_SYSTEM_PACKAGES=1 && \
+           pip install numpy setuptools packaging wheel && \
+           cd /work && python3 build_lib.py --no-cuda --rocm-path=/opt/rocm --hip-arch=gfx1151 --quick'
+```
+
+The image ships `pip` but not `python3.12-venv`; with `--rm`, packages
+installed into the container filesystem are gone on exit, so for repeated use
+install them onto the mounted volume with `pip install --target` and put that
+directory on `PYTHONPATH`. To run the resulting `warp.so` (in or out of the
+container) set `LD_LIBRARY_PATH` as in [README-AMD.md](README-AMD.md#install).
+
+The container's ROCm tree can also be installed natively, side by side with an
+existing apt-installed ROCm: copy `/opt/rocm/core-7.14` out of the image to
+`/opt/rocm-7.14.1`, register it with
+`update-alternatives --install /opt/rocm rocm /opt/rocm-7.14.1 <priority>`,
+and point one `ld.so.conf.d` entry at `/opt/rocm/lib` (replacing any entry
+pinned to another version — two registered versions in the linker path let a
+process mix libraries). This layout is validated: the host build, smoke test,
+and Newton examples run against it with no environment variables, and versions
+switch with `update-alternatives --set rocm /opt/rocm-<version>` plus
+`ldconfig`.
+
+## Tested configuration
+
+| Component | Version |
+|---|---|
+| OS | Ubuntu 24.04.3 |
+| Kernel | 7.0.0-44-generic, in-tree `amdgpu` (7.0.0-34-generic, 7.0.0-28-generic and 6.17.0-1017-oem also validated; some other kernels are known bad — see [Troubleshooting](#troubleshooting)) |
+| GPU | AMD Radeon 8060S (gfx1151), 96 GiB unified memory |
+| ROCm | 7.14.1 (recommended), installed natively at `/opt/rocm-7.14.1` from the `rocm/dev-ubuntu-24.04:7.14.1-full` image and selected via `update-alternatives`; the same image also validated as a container. 7.14.0 and 7.2.1 validated earlier. **See [Choosing a ROCm version](#choosing-a-rocm-version).** |
+| Newton | 1.9.0 from PyPI (`newton[sim,importers,examples]`) |
+| MuJoCo | 4.1.0 (`mujoco-core`) |
+| MuJoCo-Warp | 4.1.0 |
+| usd-core | 26.11 |
+| PyTorch | 2.10.0+rocm7.13.0a20260513, the newest build on `https://rocm.nightlies.amd.com/v2/gfx1151/`, on the ROCm 7.14.1 host. Not usable inside the 7.14.0 container: the wheel bundles a rocm-sdk whose `libamd_comgr` conflicts with the container's LLVM. |
+| Python | 3.12 (3.12.3 tested; 3.11 also tested) |
+| GCC | 13 (13.3.0 tested) |
+
+### Kernel selection
+
+The in-tree `amdgpu` module must work correctly on gfx1151; not every
+kernel's does.
+
+| Kernel | Status |
+|---|---|
+| `7.0.0-44-generic` | Validated (current test configuration) |
+| `7.0.0-34-generic` | Validated |
+| `7.0.0-28-generic` | Validated |
+| `6.17.0-1017-oem` (srcversion `FC7DA320ED9D733CA6A3F1E`) | Validated |
+| `6.17.0-1020-oem` | Known bad: page-faults on the first GPU dispatch (CPF MAPPING_ERROR / PERMISSION_FAULTS), hanging the process at 100% CPU |
+| `amdgpu-dkms` 30.30 (6.16.x) and 31.20 (6.19.x) series | Known bad: same fault class |
+
+See [Troubleshooting](#troubleshooting) for symptoms and recovery. If your
+distribution's update mechanism can replace a working kernel (observed with
+Ubuntu OEM kernels via `unattended-upgrade`), hold the kernel and its
+meta-package:
+
+```bash
+sudo apt-mark hold \
+    linux-image-6.17.0-1017-oem \
+    linux-modules-6.17.0-1017-oem \
+    linux-headers-6.17.0-1017-oem \
+    linux-image-oem-24.04d \
+    linux-oem-24.04c \
+    linux-oem-24.04d \
+    linux-headers-oem-24.04d
+```
+
+The meta-package (`linux-image-oem-24.04d` or whichever your system
+tracks) is the critical one — that is what `unattended-upgrade`
+follows. Confirm the holds with `apt-mark showhold | grep linux`.
+
+
+## Build options
+
+`build_amd.sh` detects `python` or `python3`; set `PYTHON=/path/to/python` to
+choose another interpreter. Its other variables:
+
+- `HIP_ARCH`: comma-separated target architectures (default: `gfx1151`)
+- `ROCM_PATH`: ROCm install path (default: `/opt/rocm`)
+
+The equivalent explicit invocation:
+
+```bash
+python build_lib.py --no-cuda --rocm-path=/opt/rocm --hip-arch=gfx1151 --quick
+```
+
+The build writes `warp/bin/warp.so` and `warp/bin/warp-clang.so` (the CPU kernel
+compiler).
+
+A conda environment works in place of the `venv` of the install steps:
+
+```bash
+conda create -n warp-amd python=3.12 -y
+conda activate warp-amd
+```
+
+The smoke test `tools/run_gfx1151_smoke.py` covers kernel compilation, device
+memory allocation and two elementwise kernel launches.
+
+## Newton
+
+Conditional graph nodes are emulated on HIP (see `KNOWN_ISSUES-AMD.md`), so
+Newton's MuJoCo solver uses its default graph-conditional path. No wrapper or
+patch is needed. The `patches/newton/` directory targets Newton 1.0.0.
+
+Newton's benchmark mode prints the rate an example sustains:
+
+```bash
+python -m newton.examples robot_anymal_c_walk --viewer null --benchmark --num-frames 1200
+```
+
+## PyTorch
+
+PyTorch is optional (Warp's torch interop and nothing else requires it). If it
+is installed, import `torch` before `warp` in any process so the correct ROCm
+runtime is loaded first.
+
+> **This PyTorch build is GPU-accelerated on the iGPU** — it is not a CPU-only
+> build. ROCm PyTorch reuses PyTorch's **CUDA** namespace for the AMD GPU, so
+> `torch.device("cuda")`, `torch.cuda.is_available()`, and `tensor.to("cuda")`
+> all target the gfx1151 iGPU via HIP (this is *not* NVIDIA CUDA). Verify:
+>
+> ```bash
+> python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0), torch.version.hip)"
+> # -> True AMD Radeon 8060S Graphics 7.2.xxxxx
+> ```
+>
+> If `is_available()` is `False` or `torch.version.hip` is `None`, the wrong
+> (CPU-only or non-gfx1151) wheel is installed — reinstall from the gfx1151
+> index ([README-AMD.md](README-AMD.md#pytorch)).
+
+## Troubleshooting
+
+### `Warp must be built with CUDA Toolkit 12.4+ to enable conditional graph nodes`
+
+The imported Warp predates conditional graph emulation on HIP. Build and
+install this branch; `python -c "import warp; print(warp.is_conditional_graph_supported())"`
+prints `True`.
+
+### `hsa_queue_create` page fault / hang at first kernel launch
+
+Two causes share the same symptom: first GPU op hangs at 100% CPU, GPU
+idle on `rocm-smi`, kernel log shows a CPF (Command Processor Fetch)
+page fault — typically `GCVM_L2_PROTECTION_FAULT_STATUS` with
+`MAPPING_ERROR: 0x1`, `PERMISSION_FAULTS: 0x3`.
+
+**Cause A — `amdgpu-dkms` overriding the in-tree module.**
+The DKMS packages in the 30.30 (6.16.x) and 31.20 (6.19.x) series
+trigger this on gfx1151 (ROCm issue #6118). Fix:
+
+```bash
+sudo apt remove amdgpu-dkms
+sudo reboot
+```
+
+Keep `amdgpu-dkms-firmware` — it only provides firmware blobs and is safe.
+
+**Cause B — newer in-tree kernel (Ubuntu OEM kernel updates).**
+The Ubuntu OEM kernel `6.17.0-1020-oem` (and likely later) ships an
+in-tree `amdgpu` with a different srcversion (`0AA0C630...` vs the
+known-good `FC7DA320...` in 1017). It hits the same fault class on the
+first GPU dispatch even though no DKMS is involved.
+`unattended-upgrade` can replace 1017 with 1020.
+
+Fix: reboot into the known-good kernel via GRUB, then hold it.
+
+```bash
+# Find the entry
+sudo awk -F"'" '/menuentry / {print $2}' /boot/grub/grub.cfg | grep 1017
+
+# Set next-boot only (not permanent)
+sudo grub-reboot 'Advanced options for Ubuntu>Ubuntu, with Linux 6.17.0-1017-oem'
+sudo reboot
+
+# After login, pin so the meta-package can't move it again
+sudo apt-mark hold \
+    linux-image-6.17.0-1017-oem linux-modules-6.17.0-1017-oem linux-headers-6.17.0-1017-oem \
+    linux-image-oem-24.04d linux-oem-24.04c linux-oem-24.04d linux-headers-oem-24.04d
+```
+
+The meta-package name (`linux-image-oem-24.04d` above) varies; check
+`apt-cache rdepends --installed linux-image-6.17.0-<current>-oem` to
+find which meta is pulling new kernels in.
+
+### Confirming which `amdgpu` module is loaded
+
+```bash
+modinfo amdgpu | grep -E 'filename|srcversion'
+```
+
+A working gfx1151 setup loads the in-tree module from your distribution kernel — the `filename` should be under `/lib/modules/$(uname -r)/kernel/...`, not `.../updates/dkms/`. The known-good srcversion for `6.17.0-1017-oem` is `FC7DA320ED9D733CA6A3F1E`.
+
+### `HSA_STATUS_ERROR_EXCEPTION code 0x1016` in cloth/softbody examples
+
+Historically an illegal-opcode trap from sub-warp (`block_dim < 32`)
+`wp.tile_reduce` in Newton VBD/Style3D kernels. It does **not** occur on this
+build with ROCm 7.2 — verified that ROCm 7.2 runs one workgroup per wave, so the
+reduction is correctly scoped and no patch is needed. If you hit it on an older
+ROCm, pad those launches to a full wave (32) with passenger-thread gating.
+
+### Segfault during `wp.capture_launch` on long differentiable simulations
+
+This was an HIP runtime stack overflow during `hipGraphInstantiate` on long
+graph dependency chains. It is fixed in this build via a worker-thread
+workaround inside `wp_cuda_graph_create_exec`. If you still see segfaults,
+verify you are running the patched `warp.so` (not a stale install).
+
+### Diffsim examples appear to hang (`diffsim_bear`, etc.)
+
+They are not hung — differentiable-simulation examples JIT-compile very
+large forward+adjoint tile kernels, and HIPRTC (which cannot use
+precompiled headers) takes **~15 minutes on the first run** on gfx1151.
+The kernel cache makes subsequent runs skip this entirely. `diffsim_bear`
+then takes ~10 minutes of actual training on the iGPU. If you need to
+demo one, prewarm the cache first (run it once with `--viewer null`).
+Watch progress by listing new module directories in the kernel cache
+(`ls -lat ~/.cache/warp/<version>/ | head`) — if new entries keep
+appearing, compilation is progressing.
+
+### `libmathdx` errors
+
+`libmathdx` is unsupported on HIP builds. There is no workaround on AMD currently.
+
+### `texture_sample_*` returns zero
+
+Fixed. The HIP device branches of ``texture_sample_helper`` were stubs;
+they now call the ``tex1D/tex2D/tex3D`` intrinsics (HIPRTC compiles them
+fine on ROCm 7.2). Validated bit-exact against the CPU sampler on gfx1151.
+If you still see zeros, the kernel using ``texture_sample`` may have a
+stale cached cubin compiled against the old stub header — Warp's module
+hash does not include native headers, so touch the kernel source (or use
+a fresh ``WARP_CACHE_PATH``) to force a recompile.
+
+## Optional settings
+
+The defaults are the validated configuration: the fast float atomics are on, the others off.
+
+| Setting | Effect |
+|---|---|
+| `WARP_HIP_FAST_FP_ATOMICS=0` | Restore the compare-and-swap retry loop HIP emits for float32 atomic accumulation; by default it is lowered to the hardware atomic. Also available as `warp.config.hip_fast_fp_atomics = False` or the `"hip_fast_fp_atomics"` module option set to `False`. |
+| `WARP_ENABLE_UMA_HYBRID=1` | Serve allocations of 64 KB or more from unified (managed) memory for zero-copy CPU access. |
+| `WARP_HIP_GRAPH_FREE_NODES=1` | Enable graph memory-free nodes. |
+| `WARP_HIP_USE_ASYNC_POOL=1` | Use the stream-ordered pool for all allocations rather than only during graph capture. |
+| `WARP_HIP_ALLOC_CACHE=1` | Reuse freed device memory instead of returning each block with a plain free, which costs the device. Freed blocks wait until one device synchronize shows that no queued work uses them, then serve new allocations of the same size; up to 2 GiB is kept. Blocks whose synchronize cannot run, because a capture is active, or fails are returned with plain frees instead, so no more than one batch of frees waits at any time. Helps workloads that free many temporaries per step, such as MuJoCo-Warp through Newton. The synchronize invalidates a graph capture that another library runs at the same time in relaxed mode on another stream or in thread-local mode on another thread (for example `torch.cuda.graph` with `capture_error_mode="relaxed"` or `"thread_local"`); a plain free would leave it intact. |
+| `WARP_MEMPOOL_RELEASE_THRESHOLD=0.5` | Let each device's memory pool keep freed memory, here up to half of the device's memory, instead of returning it to the driver at every synchronization. A workload that frees temporaries on every step and synchronizes in between, such as MuJoCo-Warp through Newton, otherwise pays that release at each synchronization. Also available as `warp.config.mempool_release_threshold`; not specific to HIP. On HIP the unset default is the maximum unless another library set a threshold first, so the pool keeps freed blocks across synchronizations; `0` restores the driver default. See [Look-back kernels hang on freshly mapped pool memory](KNOWN_ISSUES-AMD.md#look-back-kernels-hang-on-freshly-mapped-pool-memory). |
+
+`WARP_HIP_FAST_FP_ATOMICS` matters if a kernel funnels a reduction through one
+atomic address, where HIP's own lowering is slow — see
+[Single-address atomic contention](KNOWN_ISSUES-AMD.md#single-address-atomic-contention).
+It is safe on Warp's own allocations, including the UMA hybrid allocator and
+`ReadbackBuffer`, which are marked coarse-grained so the hardware instruction
+works on them. It is **not** safe on managed memory Warp did not allocate that
+way, such as `CudaManagedAllocator` arrays: the hardware atomic silently discards
+updates to host-coherent memory.
+
+The others change allocation or graph behaviour that the validated baseline
+does not use. `WARP_HIP_GRAPH_FREE_NODES=1` in particular fixes a small number of
+examples and breaks a larger number — see
+[KNOWN_ISSUES-AMD.md](KNOWN_ISSUES-AMD.md).
