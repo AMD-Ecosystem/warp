@@ -59,6 +59,8 @@ generated compilation artifacts as Warp does not automatically try to keep the c
 Note that these functions only clear Warp's own cache. The NVIDIA CUDA driver
 maintains a separate compute cache that is not affected by Warp's cache-clearing
 functions (see :ref:`benchmarking-cold-start-compilation`).
+For guidance on reducing startup latency and improving cache reuse, see
+:doc:`execution_and_performance/reducing_compilation_and_startup_time`.
 
 
 .. _Runtime Kernel Creation:
@@ -249,10 +251,10 @@ Pass the *data* array together with a list of :class:`wp.int32 <warp.int32>` ind
     import warp as wp
 
     # Base data.
-    arr = wp.array((1.23, 2.34, 3.45, 4.56, 5.67, 6.78), device="cuda")
+    arr = wp.array((1.23, 2.34, 3.45, 4.56, 5.67, 6.78))
 
     # Only view elements at odd indices.
-    idx = wp.array((1, 3, 5), dtype=wp.int32, device="cuda")
+    idx = wp.array((1, 3, 5), dtype=wp.int32)
     sub = wp.indexedarray(arr, [idx])  # Same as wp.indexedarray1d(...)
     print(sub)
 
@@ -419,7 +421,7 @@ Structured arrays fully support nested structs and Warp vector (and matrix) type
     na["f"][2] = 13.37
     na["bar"]["x"][4] = wp.vec3(1.0)
 
-    a = wp.array(na, dtype=Foo, device="cuda:0")
+    a = wp.array(na, dtype=Foo)
 
     print(a.numpy())
 
@@ -540,6 +542,8 @@ The following scalar storage types are supported for array structures:
 +----------+-------------------------------+
 | uint64   | unsigned long integer         |
 +----------+-------------------------------+
+| handle   | 64-bit Warp object reference  |
++----------+-------------------------------+
 | float16  | half-precision float          |
 +----------+-------------------------------+
 | bfloat16 | Brain Floating Point (16-bit) |
@@ -550,6 +554,18 @@ The following scalar storage types are supported for array structures:
 +----------+-------------------------------+
 
 Warp supports ``float`` and ``int`` as aliases for :class:`wp.float32 <warp.float32>` and :class:`wp.int32 <warp.int32>` respectively.
+
+Use :class:`wp.handle <warp.handle>` for object IDs, such as those of meshes, volumes, BVHs, and hash grids.
+It shares the native unsigned 64-bit representation of ``wp.uint64`` while identifying an object reference.
+Use ``wp.uint64`` for ordinary unsigned integers and raw pointers.
+
+Use :func:`wp.dtype_to_numpy() <warp.dtype_to_numpy>` to convert Warp scalar types to NumPy dtype specifications. See :ref:`numpy-scalar-dtypes` for examples and behavior across NumPy versions.
+
+Builtins return :class:`wp.float16 <warp.float16>` results for float16 arguments but may compute in float32 internally.
+Squaring a float16 value overflows above about 256 and rounds to zero below about 2\ :sup:`-12`, so functions that square their
+arguments, such as :func:`wp.length() <warp.length>`, :func:`wp.normalize() <warp.normalize>`, :func:`wp.atan() <warp.atan>`,
+and :func:`wp.atan2() <warp.atan2>`, form those squares in float32 for their values, their gradients, and their
+:ref:`forward-mode jet <forward_mode_jets>` derivatives.
 
 bfloat16 and NumPy Interop
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -1152,6 +1168,8 @@ Users should explicitly cast variables to compatible types using constructors li
     Numeric conversions are only guaranteed to produce correct results when the value being converted is in the range
     supported by the target data type.
 
+.. _runtime-constants:
+
 Constants
 ---------
 
@@ -1176,6 +1194,11 @@ A Warp kernel can access Python variables defined outside of the kernel, which a
             print("capsule")
 
 Note that using :func:`wp.constant() <warp.constant>` is no longer required, but it performs some type checking and can serve as a reminder that the variables are meant to be used as Warp constants.
+
+A :func:`wp.constant() <warp.constant>` used without an explicit type constructor is treated as
+:class:`wp.float32 <float32>` (for Python floats) or :class:`wp.int32 <int32>` (for Python integers).
+To preserve full 64-bit precision, wrap the constant in an explicit type constructor
+(e.g., ``wp.float64(wp.PI)`` or ``wp.int64(large_value)``).
 
 The behavior is simple and intuitive when the referenced Python variables never change. For details and more complex scenarios, refer to :ref:`External References and Constants<external_references>`. The :ref:`Code Generation<code_generation>` section contains additional information and tips for advanced usage.
 
@@ -1286,7 +1309,7 @@ Users should use type constructors such as ``float()``, ``int()``, :class:`wp.in
 to the correct type.
 
 The multiplication expression ``a * b`` can also be used to perform matrix multiplication
-between `matrix types <Matrices>`_.
+between :ref:`matrix types <mat>`.
 
 Mapping Functions
 #################
@@ -1607,7 +1630,8 @@ useful when the graph will be launched more than once.
 Conditional Execution
 #####################
 
-CUDA 12.4+ supports conditional graph nodes that enable dynamic control flow in CUDA graphs.
+Graph capture supports dynamic control flow on both CPU and CUDA devices.
+CUDA graph capture implements it with conditional graph nodes, which require CUDA 12.4+.
 
 :func:`wp.capture_if <warp.capture_if>` creates a dynamic branch based on a condition. The condition value is read from a single-element ``int`` array, where a non-zero value means that the condition is True.
 
@@ -1638,12 +1662,13 @@ The condition value can be updated by kernels launched prior to ``capture_if()``
     cond.fill_(0)
     wp.capture_launch(capture.graph)
 
-For CUDA graph capture with ``apic=False``, ``on_true`` and ``on_false`` can
-be previously captured graph objects or Python callback functions. Python
-callbacks are captured as child graphs of the enclosing graph.
+``on_true`` and ``on_false`` can be previously captured graph objects or Python callback functions,
+subject to the restrictions on graph objects in the notes at the end of this section.
+Python callbacks are captured as child graphs of the enclosing graph.
 It's possible to specify only one or both callbacks, as needed.
 When the parent graph is launched, the correct child graph is executed based on the value of the condition.
-This is done efficiently on the device without involving the CPU. 
+On CUDA devices, this is done efficiently on the GPU without involving the CPU.
+On CPU devices, graph replay evaluates the condition in native code without calling back into Python.
 
 Here is an example that uses previously captured graphs:
 
@@ -1770,9 +1795,10 @@ When using Python callback functions, any extra keyword arguments to :func:`wp.c
 
 The ``while_body`` callback will be executed as long as the condition is
 non-zero. The callback is responsible for updating the condition value so that
-the loop eventually terminates. For CUDA graph capture with ``apic=False``,
-``while_body`` can be a previously captured graph or a Python callback
-function. Here is an example that will run some number of iterations, using the
+the loop eventually terminates.
+``while_body`` can be a previously captured graph or a Python callback function,
+subject to the restrictions on graph objects in the notes at the end of this section.
+Here is an example that will run some number of iterations, using the
 condition value as a counter:
 
 .. code:: python
@@ -1829,13 +1855,42 @@ condition value as a counter:
     CUDA graph conditional nodes.
 
 .. note::
-    Due to a current CUDA limitation, graphs with conditional nodes cannot be
-    used as child graphs. It means that it's not possible to create nested
-    conditional constructs using previously captured graphs. If nesting is
-    required, use Python callback functions. APIC recording—all CPU captures
-    and CUDA captures with ``apic=True``—also requires Python callbacks for
-    ``capture_if()`` / ``capture_while()`` bodies; passing previously captured
-    :class:`Graph` objects is not yet implemented.
+    Due to a current CUDA limitation, CUDA graphs with conditional nodes cannot be used as child graphs.
+    A previously captured graph used as a branch or loop body therefore cannot itself contain conditionals,
+    and CPU capture enforces the same rule so that code behaves the same on both devices.
+    If nesting is required, use Python callback functions.
+    CUDA captures with ``apic=True`` also require Python callbacks
+    for ``capture_if()`` / ``capture_while()`` bodies.
+    CPU captures accept previously captured CPU :class:`Graph` objects as branches and loop bodies,
+    but not yet graphs loaded with :func:`wp.capture_load() <warp.capture_load>`.
+    :func:`wp.capture_save() <warp.capture_save>` rejects a CPU graph that records a :class:`Graph` branch.
+
+.. note::
+    CUDA does not allow memory allocations inside conditional body graphs, so
+    operations that allocate temporary storage on each call cannot be captured
+    in a :func:`wp.capture_if <warp.capture_if>` or
+    :func:`wp.capture_while <warp.capture_while>` body. For prefix sums, pass a
+    preallocated buffer through the ``temp_storage`` argument of
+    :func:`wp.utils.array_scan() <warp.utils.array_scan>`, sized with
+    :func:`wp.utils.array_scan_temp_storage_size() <warp.utils.array_scan_temp_storage_size>`:
+
+    .. code:: python
+
+        n = counts.size
+        temp = wp.empty(wp.utils.array_scan_temp_storage_size(n, counts.dtype), dtype=wp.uint8)
+
+        def body():
+            wp.utils.array_scan(counts, offsets, inclusive=False, temp_storage=temp)
+            ...
+
+        with wp.ScopedCapture() as capture:
+            wp.capture_while(cond, while_body=body)
+
+    The same applies to CUDA graph captures that Warp did not start, such as a
+    capture begun by another framework. Graphs saved with
+    :func:`wp.capture_save() <warp.capture_save>` do not store the buffer; a
+    graph loaded on a CUDA device allocates its own scan storage once, when it
+    is loaded.
 
 .. note::
     :func:`wp.capture_if <warp.capture_if>` and :func:`wp.capture_while <warp.capture_while>` will work even without graph capture on any device. If there is no active capture, the condition will be evaluated on the CPU and the correct branch will be executed immediately. This makes it possible to write code that works similarly with and without graph capture.
@@ -1888,22 +1943,36 @@ CPU graph capture currently supports:
   :meth:`Tape.backward() <warp.Tape.backward>`).
 - Reusable launches created with ``wp.launch(..., record_cmd=True)`` when they
   are replayed with :meth:`Launch.launch() <warp.Launch.launch>`.
-- Memory copies (:func:`wp.copy() <warp.copy>`) and zero-initialization
-  (:meth:`array.zero_() <warp.array.zero_>`), plus contiguous
-  :meth:`array.fill_() <warp.array.fill_>`.
+- Memory copies (:func:`wp.copy() <warp.copy>`), and :meth:`array.zero_() <warp.array.zero_>`
+  and :meth:`array.fill_() <warp.array.fill_>` on contiguous arrays, strided views, and
+  :class:`wp.indexedarray <warp.indexedarray>`. Indexed fills read the index arrays on each
+  replay.
 - Host library helpers including
   :func:`wp.utils.array_sum() <warp.utils.array_sum>`,
   :func:`wp.utils.array_inner() <warp.utils.array_inner>`,
   :func:`wp.utils.array_scan() <warp.utils.array_scan>`,
   :func:`wp.utils.radix_sort_pairs() <warp.utils.radix_sort_pairs>`,
   :func:`wp.utils.segmented_sort_pairs() <warp.utils.segmented_sort_pairs>`,
-  :func:`wp.utils.runlength_encode() <warp.utils.runlength_encode>`, and the
-  ``warp.sparse`` BSR ``from_triplets`` / ``transpose`` topology builders.
+  :func:`wp.utils.runlength_encode() <warp.utils.runlength_encode>`, the
+  ``warp.sparse`` BSR ``from_triplets`` / ``transpose`` topology builders, and
+  :func:`wp.sparse.bsr_compress() <warp.sparse.bsr_compress>`, which replays on the
+  current offsets, row counts, columns, and values.
 - Bounding-volume-hierarchy updates (:meth:`wp.Bvh.refit() <warp.Bvh.refit>` and
   :meth:`wp.Bvh.rebuild() <warp.Bvh.rebuild>`), re-run on replay against the
   current ``lowers`` / ``uppers`` so a captured graph queries the updated tree.
   For CPU graphs, these operations are live-only and cannot be saved (see the
   limitations below).
+- Mesh updates (:meth:`wp.Mesh.refit() <warp.Mesh.refit>` and assignments to
+  :attr:`Mesh.points <warp.Mesh.points>` or :attr:`Mesh.velocities <warp.Mesh.velocities>`),
+  applied on replay in capture order and against the current point data, so a
+  captured graph queries the updated mesh. Like BVH updates, they are live-only.
+- Volume topology updates (:meth:`wp.Volume.rebuild() <warp.Volume.rebuild>`, and rebuildable
+  :meth:`Volume.allocate_by_tiles() <warp.Volume.allocate_by_tiles>` /
+  :meth:`Volume.allocate_by_voxels() <warp.Volume.allocate_by_voxels>` called inside the capture)
+  and the coordinate queries :meth:`Volume.get_tiles() <warp.Volume.get_tiles>` and
+  :meth:`Volume.get_voxels() <warp.Volume.get_voxels>`, re-run on replay against the
+  current points, point mask, and status arrays. Allocation reserves the volume's
+  storage at capture time; its topology is built on every replay. These are live-only too.
 - Live CPU graphs record :meth:`HashGrid.build() <warp.HashGrid.build>` in
   operation order. Each replay reads the current contents of the normalized
   point and optional group arrays, and the first replay may allocate or grow
@@ -1940,30 +2009,48 @@ Important CPU graph behavior and current limitations:
   ``run_count`` array during CPU graph capture; the host-return form (``run_count=None``)
   raises :exc:`NotImplementedError`, because its capture-time host integer cannot
   represent the replay-time result.
-- Non-contiguous :func:`wp.copy() <warp.copy>`, non-contiguous
-  :meth:`array.fill_() <warp.array.fill_>`, and fills on
-  :class:`wp.indexedarray <warp.indexedarray>` / ``wp.fabricarray`` raise
-  :exc:`NotImplementedError` inside a CPU :class:`ScopedCapture`.
+- Non-contiguous :func:`wp.copy() <warp.copy>`, and :meth:`array.fill_() <warp.array.fill_>`
+  or :meth:`array.zero_() <warp.array.zero_>` on arrays with negative strides or on
+  ``wp.fabricarray`` / ``wp.indexedfabricarray``, raise :exc:`NotImplementedError` inside a CPU
+  :class:`ScopedCapture`. So do strided and indexed fills with a value that holds an array, a
+  non-zero ``wp.handle``, or a texture, directly or in a struct field.
+- Building a :class:`wp.Mesh <warp.Mesh>` or :class:`wp.Bvh <warp.Bvh>`, and allocating a
+  volume without rebuild capacity with :meth:`Volume.allocate_by_tiles() <warp.Volume.allocate_by_tiles>` or
+  :meth:`Volume.allocate_by_voxels() <warp.Volume.allocate_by_voxels>`, raise :exc:`NotImplementedError`
+  inside a CPU :class:`ScopedCapture`. These run on the host and cannot be recorded, so they would
+  run once at capture time and never on replay. Build meshes, BVHs, and volumes before the capture
+  and update them inside it with the recorded operations listed above.
 - Reusable launches with array parameters must be updated through Warp-level
   setters such as :meth:`Launch.set_param_at_index() <warp.Launch.set_param_at_index>`.
   Raw ctype array parameters passed through
   :meth:`Launch.set_param_at_index_from_ctype() <warp.Launch.set_param_at_index_from_ctype>`
   cannot be recorded because APIC needs the original :class:`warp.array`
   object to preserve its replay-time memory reference.
-- Kernel parameters of type ``wp.fixedarray``, ``wp.fabricarray``, or
-  ``wp.indexedfabricarray`` cannot yet be recorded by APIC.
-- :meth:`BsrMatrix.nnz_sync() <warp.sparse.BsrMatrix.nnz_sync>` cannot read the
-  result of a topology update recorded earlier in the same CPU capture. Read the
-  count after replay, or avoid the readback inside the captured region.
+- Kernel parameters of type ``wp.fabricarray`` or ``wp.indexedfabricarray``
+  cannot yet be recorded by APIC. ``wp.fixedarray`` is a compiler-only stack
+  array type and cannot be passed as a host kernel argument.
+- :meth:`BsrMatrix.nnz_sync() <warp.sparse.BsrMatrix.nnz_sync>` and
+  :meth:`BsrMatrix.mean_row_count_sync() <warp.sparse.BsrMatrix.mean_row_count_sync>`
+  cannot read the result of a topology update recorded earlier in the same CPU
+  capture. Read the count after replay, or avoid the readback inside the captured
+  region.
 - :meth:`BsrMatrix.status_sync() <warp.sparse.BsrMatrix.status_sync>` cannot read
   the sparse status during a live CUDA graph capture (it requires a device-to-host
   readback) or during CPU graph capture (a recorded status update is applied only
   on replay). Read the status after replay instead.
-- :meth:`wp.Bvh.refit() <warp.Bvh.refit>` and
-  :meth:`wp.Bvh.rebuild() <warp.Bvh.rebuild>` have APIC records only for live
-  CPU graphs. Their BVH handle is process-local, so
+- :meth:`wp.Bvh.refit() <warp.Bvh.refit>`,
+  :meth:`wp.Bvh.rebuild() <warp.Bvh.rebuild>`, :meth:`wp.Mesh.refit() <warp.Mesh.refit>`,
+  assignments to :attr:`Mesh.points <warp.Mesh.points>` or
+  :attr:`Mesh.velocities <warp.Mesh.velocities>`, :meth:`wp.Volume.rebuild() <warp.Volume.rebuild>`,
+  :meth:`Volume.get_tiles() <warp.Volume.get_tiles>`, and
+  :meth:`Volume.get_voxels() <warp.Volume.get_voxels>` have APIC records only for live
+  CPU graphs. Their BVH, mesh, or volume handle is process-local, so
   :func:`wp.capture_save() <warp.capture_save>` rejects a graph that records
-  either operation.
+  any of these operations.
+- Recorded operations take effect only when the graph is launched. For example,
+  after capturing ``mesh.points = new_points``, :attr:`Mesh.points <warp.Mesh.points>`
+  returns ``new_points`` immediately, but kernels launched outside the graph keep
+  seeing the previous points until the first replay.
 - Recording is scoped to the capture's device: a host (CPU) helper op invoked while a CUDA
   graph capture is active executes immediately instead of being recorded into the CUDA graph,
   and vice versa.
@@ -1992,9 +2079,10 @@ API Capture: Saving and Loading Graphs
     API Capture (APIC) is experimental. The ``.wrp`` file format, the Python
     :func:`wp.capture_save() <warp.capture_save>` / :func:`wp.capture_load() <warp.capture_load>`
     surface, the C ``wp_apic_*`` API, and the recorded operation set are all
-    subject to change without a formal deprecation cycle. ``.wrp`` files written
-    by one version of Warp may not be loadable by another. The current writer
-    emits format version 15, and the reader accepts versions 13 through 15.
+    subject to change without a formal deprecation cycle. The writer and loader
+    must use the same Warp version. The current writer and reader use format
+    version 20, which adds records for strided and indexed array fills.
+    Recapture graphs saved with earlier formats.
 
 The APIC operation stream lets Warp serialize a supported captured graph to
 disk and load it back later from another Python program or a standalone C++
@@ -2015,20 +2103,33 @@ mechanism), and ``apic=True`` simply enables
 
 On CUDA, ``apic=True`` records the following supported operations so saved
 graphs replay them from current inputs: kernel launches (forward, adjoint, and reusable
-``record_cmd=True`` launches), contiguous same-device memory copies and memsets, contiguous
-:meth:`array.fill_() <warp.array.fill_>`,
+``record_cmd=True`` launches), contiguous same-device memory copies and memsets,
+:meth:`array.fill_() <warp.array.fill_>` on contiguous arrays, strided views, and
+:class:`wp.indexedarray <warp.indexedarray>`,
 :func:`wp.utils.array_sum() <warp.utils.array_sum>`,
 :func:`wp.utils.array_inner() <warp.utils.array_inner>`,
 :func:`wp.utils.array_scan() <warp.utils.array_scan>`,
 :func:`wp.utils.radix_sort_pairs() <warp.utils.radix_sort_pairs>`,
 :func:`wp.utils.segmented_sort_pairs() <warp.utils.segmented_sort_pairs>`,
 :func:`wp.utils.runlength_encode() <warp.utils.runlength_encode>` (with an explicit
-``run_count``), :func:`wp.sparse.bsr_set_transpose() <warp.sparse.bsr_set_transpose>`, and
+``run_count``), :func:`wp.sparse.bsr_from_triplets() <warp.sparse.bsr_from_triplets>`,
+:func:`wp.sparse.bsr_set_from_triplets() <warp.sparse.bsr_set_from_triplets>` with compact or padded topology,
+:func:`wp.sparse.bsr_assign() <warp.sparse.bsr_assign>`,
+:func:`wp.sparse.bsr_axpy() <warp.sparse.bsr_axpy>`,
+:func:`wp.sparse.bsr_mm() <warp.sparse.bsr_mm>` when no host count readback is required,
+:func:`wp.sparse.bsr_set_transpose() <warp.sparse.bsr_set_transpose>`,
+:func:`wp.sparse.bsr_compress() <warp.sparse.bsr_compress>`, and
 :func:`wp.capture_if() <warp.capture_if>` / :func:`wp.capture_while() <warp.capture_while>`
 conditionals. Unlike the CPU path, CUDA host code for these helper operations
 issues CUDA operations while CUDA stream capture is active so the driver
 records graph nodes. No GPU reduction executes during capture; GPU work begins
 only when the graph is launched.
+
+The graph-capturable :func:`wp.sparse.bsr_mm() <warp.sparse.bsr_mm>` forms are
+also saveable with APIC: use ``topology="masked"``, ``reuse_topology=True``,
+``max_new_nnz``, or padded topology with supplied work arrays. The default compact
+path without a reusable topology or an explicit bound requires a host count
+readback and remains unavailable during graph capture.
 
 During a matching-device CUDA ``apic=True`` capture, non-empty calls to
 :func:`wp.utils.array_sum() <warp.utils.array_sum>` and
@@ -2046,11 +2147,10 @@ region:
 - :meth:`HashGrid.build() <warp.HashGrid.build>`, because ``HashGrid``
   resources and their process-local IDs cannot yet be serialized. Use
   ``apic=False`` for live CUDA graph capture.
-- :func:`wp.sparse.bsr_set_from_triplets() <warp.sparse.bsr_set_from_triplets>` (and the
-  ``warp.sparse`` matrix products that build topology with it), because it reads the resulting
-  ``nnz`` back to the host after its own kernels, which a captured graph cannot reproduce.
-- Non-contiguous :meth:`array.fill_() <warp.array.fill_>`, indexed/Fabric ``fill_()``, and
-  contiguous fills whose value is larger than 3968 bytes.
+- :meth:`array.fill_() <warp.array.fill_>` on arrays with negative strides or on Fabric
+  arrays, fills whose value is larger than 3968 bytes, and strided and indexed fills with a
+  value that holds an array, a non-zero ``wp.handle``, or a texture, directly or in a struct
+  field.
 - The host-return form of :func:`wp.utils.runlength_encode() <warp.utils.runlength_encode>`
   (``run_count=None``).
 - :func:`wp.copy() <warp.copy>` other than a contiguous same-device copy: cross-device copies
@@ -2107,6 +2207,41 @@ This writes:
 - ``simulation_modules/`` — a directory containing the compiled kernel binaries
   (``.cubin`` / ``.ptx`` for CUDA, ``.o`` for CPU) referenced by the operation
   stream.
+
+By default, :func:`wp.capture_save() <warp.capture_save>` uses
+``source_fallback=False``: CUDA artifacts contain compiled binaries without
+generated ``.cu`` source, and saving does not report source portability
+limitations. To package generated CUDA source for replay on another supported
+GPU, pass ``source_fallback=True`` alongside any ``inputs`` and ``outputs``.
+
+When source fallback is requested, every captured CUDA module must have
+generated source that has not changed since the module loaded and a
+reproducible compile recipe. Warp uses the shared ``.cu`` file that code
+generation wrote beside the module binary, in the kernel cache or an
+ahead-of-time module directory, and checks its file identity before and after
+reading it at save time. Source reads, hashing, and dependency checks for APIC
+occur only when saving with source fallback enabled. Keep the generated source
+available until saving completes.
+
+Missing or changed source, binary names that cannot be verified against the
+hashed module identifier (including any module that uses ``strip_hash=True``),
+caller-provided CUDA include directories, LLVM-CUDA builds, and LTO-IR or
+fatbin link inputs cause saving to fail before publishing the artifact. The
+error lists all affected modules and their reasons. If the source was missing
+when the module loaded or changed afterwards, restore source known to match the
+binary or force a rebuild of the binary and generated source together, then
+reload the module and capture again. Reloading alone can reuse the cached
+binary and does not verify that it matches the source. Hashed AOT modules are
+supported when their generated source is present and unchanged. File identity
+checks detect changes on a best-effort basis; they do not prove which source
+produced the binary. Link-input detection is similarly
+best-effort because it inspects only the generated source. Guest hardware,
+driver, and compiler compatibility are checked when loading; successful saving
+does not guarantee that every guest can replay the graph.
+
+Saving stages the graph and its companion files before replacing the
+destination. Failed exports or serialization leave an existing artifact
+intact. If publication fails, Warp restores the previous companion directory.
 
 For a graph with recorded kernels, the ``.wrp`` file and its companion
 ``_modules`` directory are one artifact. Keep their relative names and
@@ -2167,13 +2302,55 @@ graphs returned by :func:`wp.capture_end() <warp.capture_end>`.
 address of a binding (a host address for CPU graphs or a device address for CUDA
 graphs), which remains valid only until the graph is destroyed.
 
-A ``.wrp`` file captured on a CUDA device must be loaded on a CUDA device with
-a compatible companion module; a file captured on a CPU device must be loaded
-on a CPU device. The ``device`` passed to
-:func:`wp.capture_load() <warp.capture_load>` must match the captured device
-family. This is currently a caller requirement: the experimental loader does
-not reliably diagnose a mismatch when it first opens the file. Architecture and
-platform constraints are listed under the current limitations below.
+A ``.wrp`` file captured on a CUDA device must be loaded on a CUDA device; a
+file captured on a CPU device must be loaded on a CPU device. The loader first
+tries each packaged PTX or CUBIN. If the CUDA driver rejects it, Warp checks for
+a compatible compiled entry in the companion ``_modules`` directory and then,
+when reproducible source was retained, compiles that source for the guest GPU
+with NVRTC. Successfully compiled output is cached in ``_modules`` under a
+content-addressed ``apic_guest_*`` name. A read-only directory still works, but
+the source is compiled again on the next load.
+
+Source fallback requires the exact Warp version that wrote the artifact.
+It is available only when the graph was saved with ``source_fallback=True``.
+Graphs saved with the default ``source_fallback=False`` require compatible
+compiled binaries. If no usable binary is available, ``capture_load()`` reports
+the binary-load failure. For opted-in saves, it also reports why source fallback
+is unavailable or failed.
+
+Loading from bytes
+^^^^^^^^^^^^^^^^^^
+
+:func:`wp.capture_load_from_bytes() <warp.capture_load_from_bytes>` loads a
+saved graph from memory instead of files. It suits applications that store a
+capture inside another artifact, such as a model file. Pass the contents of the
+``.wrp`` file and a mapping from each file in the companion ``_modules``
+directory to its contents:
+
+.. code:: python
+
+    import os
+
+    import warp as wp
+
+    with open("simulation.wrp", "rb") as f:
+        wrp_data = f.read()
+
+    modules = {}
+    for filename in os.listdir("simulation_modules"):
+        with open(os.path.join("simulation_modules", filename), "rb") as f:
+            modules[filename] = f.read()
+
+    graph = wp.capture_load_from_bytes(wrp_data, modules, device="cuda")
+
+The returned graph behaves the same as one returned by
+:func:`wp.capture_load() <warp.capture_load>`. Module names are the filenames
+:func:`wp.capture_save() <warp.capture_save>` wrote, without a directory
+prefix. Entries the graph doesn't use are ignored. Warp copies everything it
+needs while loading, so the buffers can be released once the call returns.
+
+Loading from bytes requires compatible packaged binaries. Generated-source
+recompilation and persistent guest-cache lookup use the file-based loader.
 
 Standalone C++ replay
 ^^^^^^^^^^^^^^^^^^^^^
@@ -2187,6 +2364,20 @@ declared in `warp/native/apic.h <https://github.com/NVIDIA/warp/blob/main/warp/n
     // Load a .wrp file. device_type: 0 = CUDA, 1 = CPU.
     // For CUDA, context is a CUcontext; for CPU it is ignored (pass NULL).
     APICGraph* wp_apic_load_graph(void* context, const char* path, int device_type);
+
+    // Load from memory: the .wrp contents plus the modules for a CUDA graph.
+    // Each APICModuleBytes entry holds a module's recorded filename
+    // (const char* filename) and its contents (const void* data, size_t size).
+    // Buffers must be host memory that is not modified during the call.
+    // For a CPU graph the module list is not used: load each object with
+    // wp_load_obj_from_bytes() instead (see below).
+    APICGraph* wp_apic_load_graph_from_bytes(void* context, const void* data, size_t size,
+                                             const APICModuleBytes* modules,
+                                             uint32_t num_modules, int device_type);
+
+    // Also permit CUDA source fallback using headers from the linked Warp.
+    APICGraph* wp_apic_load_graph_ex(void* context, const char* path,
+                                     int device_type, const char* warp_include_dir);
 
     // Update or read named parameter regions on the loaded graph.
     bool wp_apic_set_param(APICGraph* graph, const char* name,
@@ -2203,6 +2394,16 @@ declared in `warp/native/apic.h <https://github.com/NVIDIA/warp/blob/main/warp/n
 
     // Release the loaded graph and its associated allocations.
     void wp_apic_destroy_graph(APICGraph* graph);
+
+For native library headers, build-system setup, platform-specific linking,
+deployment, and version compatibility, see :ref:`native_library_linking`.
+
+``wp_apic_load_graph()`` preserves the original binary-only standalone behavior
+and is used by the CUDA example below. It can load a compatible packaged module
+or an existing guest-cache entry, but it cannot compile retained source. To opt
+in to source fallback for cross-system CUDA replay, call
+``wp_apic_load_graph_ex()`` and pass the path to the ``warp/native`` headers
+from the same Warp installation as the linked native library.
 
 Two reference C++ examples ship with Warp under ``warp/examples/cpp/``. Both
 implement the same interactive 2-D wave simulation visualized with GLFW/OpenGL,
@@ -2291,14 +2492,25 @@ CPU device. ``main.cpp`` does not link against CUDA at all. Replay goes through
     wp_apic_destroy_graph(graph);
 
 CPU graph replay needs function pointers for each recorded kernel. These are
-resolved from the ``.o`` files in the companion ``_modules/`` directory by
-loading the ``warp-clang`` library at runtime and calling its ``wp_load_obj`` /
-``wp_lookup`` entry points, then registering each pointer with the loaded graph
-via ``wp_apic_register_loaded_cpu_kernel``. The example walks every kernel
-returned by ``wp_apic_get_num_kernels`` and does this resolution once at
-startup. Kernel metadata includes both the kernel key and module hash so
-same-key kernels from distinct ``module="unique"`` modules resolve to the
-correct object file and function pointer. The C API surface for this lookup is:
+resolved from the ``.o`` files in the companion ``_modules/`` directory. The
+CPU example links against ``warp-clang`` at build time, loads each object with
+``wp_load_obj()``, resolves its functions with ``wp_lookup()``, and registers
+each pointer with the loaded graph via
+``wp_apic_register_loaded_cpu_kernel()``. When the object files are in memory,
+``wp_load_obj_from_bytes()`` loads one from a buffer instead of a path.
+
+Before the first call to ``wp_load_obj()`` or ``wp_load_obj_from_bytes()``, a
+standalone native consumer must pass the core runtime table returned by
+``wp_cpu_block_runtime_get_api()`` to ``wp_llvm_set_cpu_block_runtime()``. This
+lets JIT-loaded kernels resolve the cooperative CPU block entry points
+implemented by the core Warp library. Warp's Python runtime performs the same
+binding during initialization.
+
+The example walks every kernel returned by ``wp_apic_get_num_kernels()`` and
+does this resolution once at startup. Kernel metadata includes both the kernel
+key and module hash so same-key kernels from distinct ``module="unique"``
+modules resolve to the correct object file and function pointer. The C API
+surface for this lookup is:
 
 .. code:: c
 
@@ -2315,8 +2527,11 @@ correct object file and function pointer. The C API surface for this lookup is:
 Loading a CPU ``.wrp`` graph uses the pure-C++ APIC loader in the Warp native
 library and does not require a CUDA-enabled build. CPU replay
 (``wp_apic_cpu_replay_graph``) still requires the warp-clang backend and the
-companion ``_modules`` directory described above. Loading a CUDA ``.wrp`` graph
-requires a CUDA-enabled build.
+compiled kernel objects. These can come from the companion ``_modules``
+directory, from the module buffers passed to
+:func:`wp.capture_load_from_bytes() <warp.capture_load_from_bytes>`, or, in a
+native program, from buffers loaded with ``wp_load_obj_from_bytes()``. Loading
+a CUDA ``.wrp`` graph requires a CUDA-enabled build.
 
 Building and running
 """"""""""""""""""""
@@ -2336,7 +2551,11 @@ Both examples ship with a ``Makefile`` (Unix/Linux) and a ``CMakeLists.txt``
     cmake --build build --config Release
 
     # 3. Run
+    # Ninja / Unix Makefiles
     ./build/02_apic_visualization                  # or 03_apic_visualization_cpu
+
+    # Visual Studio (Windows)
+    .\build\Release\02_apic_visualization.exe      # or 03_apic_visualization_cpu.exe
 
 Each example directory contains a ``README.md`` with full prerequisites, build
 options, controls, and platform-specific notes.
@@ -2344,10 +2563,28 @@ options, controls, and platform-specific notes.
 Current limitations of API Capture:
 
 - Only :class:`wp.Mesh <warp.Mesh>` object handles are serialized.
-  :class:`wp.Volume <warp.Volume>`, :class:`wp.Bvh <warp.Bvh>`, and
-  :class:`wp.HashGrid <warp.HashGrid>` handles are not yet supported.
-- Kernel arguments of type ``wp.fixedarray``, ``wp.fabricarray``, and
-  ``wp.indexedfabricarray`` cannot yet be recorded by APIC.
+  Serialization of :class:`wp.Volume <warp.Volume>`, :class:`wp.Bvh <warp.Bvh>`, and
+  :class:`wp.HashGrid <warp.HashGrid>` resources is not yet supported.
+  Passing a nonzero ID for one of these resources as a scalar ``wp.handle`` argument
+  or a ``wp.handle`` struct field makes :func:`wp.capture_save() <warp.capture_save>`
+  attempt to register it as a mesh and raise :class:`RuntimeError`.
+  Non-mesh IDs in arrays with ``dtype=wp.handle``, including views created with
+  ``.view(wp.handle)``, are not rejected by :func:`wp.capture_save() <warp.capture_save>`.
+  The referenced resources are not serialized, and their IDs are not remapped.
+  A successful save does not imply that loading or replaying the graph will work.
+- A mesh ID is remapped to the reloaded mesh only when its type is
+  :class:`wp.handle <warp.handle>`:
+  a ``wp.handle`` kernel parameter or struct field,
+  or an element of an array whose dtype is ``wp.handle`` or a struct with ``wp.handle`` fields
+  (see :ref:`object_handle_arrays` for creating handle arrays and views).
+  Object IDs passed as ``wp.uint64`` are saved as plain integers, are not remapped,
+  and are not valid when the graph is loaded in another process.
+- Mesh IDs written into an array by :meth:`array.fill_() <warp.array.fill_>` during a capture
+  are not remapped when the graph is loaded.
+  Write them with a kernel that takes the mesh as a ``wp.handle`` argument instead.
+- Kernel arguments of type ``wp.fabricarray`` or ``wp.indexedfabricarray``
+  cannot yet be recorded by APIC. ``wp.fixedarray`` is a compiler-only stack
+  array type and cannot be passed as a host kernel argument.
 - ``HashGrid.build()`` is supported by live CPU graphs captured with
   ``apic=False``. It is not supported by saveable captures because ``HashGrid``
   resources and their process-local IDs cannot yet be serialized. Calling
@@ -2355,15 +2592,21 @@ Current limitations of API Capture:
   Pre-reserving is optional for CPU replay but avoids allocation on the first
   launch. If used, call ``HashGrid.reserve()`` before capture; reserve calls
   inside CPU capture are rejected.
-- A CUBIN companion is specific to its compiled CUDA architecture. PTX may be
-  JIT-compiled on architectures supported by its target and the installed
-  driver, but PTX is not an unconditional cross-architecture guarantee. One
-  APIC graph cannot span multiple GPUs.
-- Loading CPU ``.wrp`` graphs requires the warp-clang backend and the companion
-  ``_modules`` directory with compatible CPU kernel object files. Those
-  ``.o`` files are tied to their platform, architecture, compiler ABI, and Warp
-  runtime. CPU loading does not require a CUDA-enabled Warp native library;
-  loading CUDA ``.wrp`` graphs does.
+- A CUBIN companion is specific to its compiled CUDA architecture, and PTX is
+  not an unconditional cross-architecture guarantee. CUDA APIC loading can
+  recover by compiling generated source packaged with
+  ``capture_save(source_fallback=True)`` for the guest GPU. This save option
+  rejects modules using caller-provided CUDA include directories, LLVM-CUDA
+  builds, ``strip_hash=True``, or LTO-IR and fatbin link inputs (detected from
+  the generated source), and modules whose generated source is missing or
+  changed after the module loaded. Default binary-only saving remains
+  available for these modules. One APIC graph cannot span multiple GPUs.
+- Loading CPU ``.wrp`` graphs requires the warp-clang backend and compatible
+  CPU kernel object files, either in the companion ``_modules`` directory or
+  passed to :func:`wp.capture_load_from_bytes() <warp.capture_load_from_bytes>`.
+  Those ``.o`` files are tied to their platform, architecture, compiler ABI,
+  and Warp runtime. CPU loading does not require a CUDA-enabled Warp native
+  library; loading CUDA ``.wrp`` graphs does.
 - Both CPU and CUDA ``.wrp`` graph replay support APIC-recorded
   :func:`wp.capture_if() <warp.capture_if>` and
   :func:`wp.capture_while() <warp.capture_while>` conditionals and loops. Stream
@@ -2388,6 +2631,59 @@ scratch, while providing high-performance on the GPU.
 
     See the :ref:`Object Lifetime Pitfall<object lifetime pitfall>` section below for more information.
 
+.. _object_handle_arrays:
+
+Object Handles
+##############
+
+Pass a spatial computing object's ``id`` to kernels as :class:`wp.handle <warp.handle>`.
+Use this type for scalar parameters, struct fields, and array elements.
+The example below passes an array of Mesh IDs:
+
+.. testcode:: object_handle_arrays
+
+    import warp as wp
+
+    @wp.kernel
+    def mesh_points(mesh_ids: wp.array[wp.handle], points: wp.array[wp.vec3]):
+        i = wp.tid()
+        points[i] = wp.mesh_get_point(mesh_ids[i], 0)
+
+
+    # Keep the Mesh objects alive while their IDs are used.
+    meshes = [
+        wp.Mesh(
+            points=wp.array([[1, 2, 3], [2, 2, 3], [1, 3, 3]], dtype=wp.vec3, device="cpu"),
+            indices=wp.array([0, 1, 2], dtype=int, device="cpu"),
+        )
+    ]
+    mesh_ids = wp.array([mesh.id for mesh in meshes], dtype=wp.handle, device="cpu")
+    points = wp.empty(len(meshes), dtype=wp.vec3, device="cpu")
+    wp.launch(mesh_points, dim=len(meshes), inputs=[mesh_ids], outputs=[points], device="cpu")
+    print(points.numpy().tolist())
+
+.. testoutput:: object_handle_arrays
+
+    [[1.0, 2.0, 3.0]]
+
+Both the array's ``dtype=wp.handle`` and the kernel's ``wp.array[wp.handle]`` annotation matter.
+Changing a kernel annotation does not change an existing array's dtype.
+For an existing array of 64-bit integer IDs, ``mesh_ids = integer_ids.view(wp.handle)``
+creates a zero-copy view with the handle dtype.
+See :ref:`object_handle_interop` for external arrays.
+
+Existing ``wp.uint64`` object IDs continue to work without warnings outside APIC,
+including ordinary CUDA graph capture and replay.
+
+A ``wp.handle`` does not keep the referenced object alive (see :ref:`object lifetime pitfall`).
+See :ref:`apic_save_load` for resource serialization requirements and limitations.
+
+.. note::
+
+    :func:`wp.tile_load() <warp.tile_load>` and :func:`wp.tile_store() <warp.tile_store>`
+    do not yet support arrays with ``dtype=wp.handle``.
+    Handle arrays work with ordinary kernel array indexing, as shown above.
+
 Meshes
 ######
 
@@ -2398,8 +2694,8 @@ Warp provides a :class:`wp.Mesh <warp.Mesh>` class to manage triangle mesh data.
 .. note::
     Mesh objects maintain references to their input geometry buffers. All buffers should live on the same device.
 
-Meshes can be passed to kernels using their ``id`` attribute, which is a ``uint64`` value that uniquely identifies
-the mesh.
+Meshes can be passed to kernels using their ``id`` attribute, which uniquely identifies the mesh.
+Annotate the kernel parameter as :class:`wp.handle <warp.handle>`.
 Once inside a kernel, you can perform geometric queries against the mesh such as ray-casts or closest-point lookups.
 For example, the result object returned by :func:`wp.mesh_query_point() <warp._src.lang.mesh_query_point>` stores the
 hit face and barycentric coordinates, which can be passed to
@@ -2419,7 +2715,7 @@ hit face and barycentric coordinates, which can be passed to
     closest = wp.empty_like(query_points)
 
     @wp.kernel
-    def closest_point_example(mesh: wp.uint64, query_points: wp.array[wp.vec3], closest: wp.array[wp.vec3]):
+    def closest_point_example(mesh: wp.handle, query_points: wp.array[wp.vec3], closest: wp.array[wp.vec3]):
         tid = wp.tid()
         query = wp.mesh_query_point(mesh, query_points[tid], max_dist=10.0)
         if query.result:
@@ -2451,7 +2747,7 @@ face normal, face index, and barycentric coordinates:
 
     @wp.kernel
     def raycast_example(
-        mesh: wp.uint64,
+        mesh: wp.handle,
         ray_origins: wp.array[wp.vec3],
         ray_dirs: wp.array[wp.vec3],
         hit_normals: wp.array[wp.vec3],
@@ -2514,7 +2810,7 @@ Neighbors can then be iterated over inside the kernel code using
 
     @wp.kernel
     def count_neighbors_example(
-        grid: wp.uint64,
+        grid: wp.handle,
         points: wp.array[wp.vec3],
         radius: float,
         neighbor_count: wp.array[int],
@@ -2588,7 +2884,7 @@ Inside kernels, pass the desired group id directly to :func:`wp.hash_grid_query(
 
     @wp.kernel
     def count_group_neighbors(
-        grid: wp.uint64,
+        grid: wp.handle,
         points: wp.array[wp.vec3],
         groups: wp.array[wp.int32],
         radius: float,
@@ -2640,7 +2936,8 @@ The values for a Volume object can be modified in a Warp kernel using :func:`wp.
 .. note::
     Volumes created with ``rebuildable=True`` or explicit capacity arguments reserve persistent storage and can update
     their sparse topology in place with :meth:`Volume.rebuild() <warp.Volume.rebuild>`. Allocation and rebuild of these
-    volumes can be captured in CUDA graphs when CUDA memory-pool allocation is supported and enabled. Exact,
+    volumes can be captured in CPU graphs, and in CUDA graphs when CUDA memory-pool allocation is supported and
+    enabled. Exact,
     non-rebuildable volume allocation and active-topology queries such as
     :meth:`Volume.get_active_stats() <warp.Volume.get_active_stats>` require device synchronization and must occur
     outside CUDA graph capture.
@@ -2664,7 +2961,7 @@ Below we give an example of creating a Volume object from an existing NanoVDB fi
 To sample the volume inside a kernel we pass a reference to it by ID, and use the built-in sampling modes::
 
     @wp.kernel
-    def sample_grid(volume: wp.uint64,
+    def sample_grid(volume: wp.handle,
                     points: wp.array[wp.vec3],
                     samples: wp.array[float]):
 
@@ -2686,7 +2983,7 @@ Warp also supports NanoVDB index grids, which provide a memory-efficient lineari
 to values in arbitrarily shaped arrays::
 
     @wp.kernel
-    def sample_index_grid(volume: wp.uint64,
+    def sample_index_grid(volume: wp.handle,
                          points: wp.array[wp.vec3],
                          voxel_values: wp.array[Any]):
 
@@ -2707,7 +3004,7 @@ NanoVDB grids may also contain embedded *blind* data arrays; those can be access
 :func:`feature_array() <warp.Volume.feature_array>` function.
 
 
-.. seealso:: `Built-Ins <../language_reference/builtins.html#volumes>`__ for the volume functions available in kernels.
+.. seealso:: :ref:`Built-Ins <builtins-volumes>` for the volume functions available in kernels.
 
 
 Textures
@@ -2755,11 +3052,30 @@ Textures can be sampled inside kernels using the :func:`wp.texture_sample() <war
         output[tid] = wp.texture_sample(tex, uv, dtype=float)
 
 Supported data types include ``wp.uint8``, ``wp.uint16``, ``wp.uint32``, ``wp.int8``, ``wp.int16``,
-``wp.int32``, ``wp.float16``, and ``wp.float32``. Unsigned integer textures are automatically
-normalized to the [0, 1] range when sampled; signed integer textures are normalized to [-1, 1];
-float types are returned as-is.
+``wp.int32``, ``wp.float16``, and ``wp.float32``. Unsigned 8- and 16-bit integer textures are
+automatically normalized to the [0, 1] range when sampled; signed 8- and 16-bit integer textures are
+normalized to [-1, 1]; float types are returned as-is. ``wp.uint32`` and ``wp.int32`` textures
+support only closest filtering and are converted numerically to ``float32`` without normalization.
+Integers outside ``[-2**24, 2**24]`` may round during this conversion.
 
-.. seealso:: `Reference <../language_reference/builtins.html#textures>`__ for the texture sampling functions available in kernels.
+Texture sampling is differentiable with respect to sampling coordinates wherever the sample is
+locally linear, and with respect to ``lod`` for linear mip-level blending, so sampling positions
+can be optimized with :class:`wp.Tape <warp.Tape>`. At boundaries where the derivative is not
+unique, Warp differentiates the branch selected by the forward sample. At an unclamped integer
+LOD, linear mip filtering uses the right-hand derivative. The LOD gradient is zero in the clamped
+ranges. With closest spatial or mip filtering the corresponding coordinate or ``lod`` gradients
+are zero. Texture data gradients are not propagated. On CUDA, ``WRAP`` and ``MIRROR`` require
+normalized coordinates; with unnormalized coordinates, CUDA treats both modes as ``CLAMP`` for
+the forward sample and its coordinate gradient.
+
+Gradients use float32 arithmetic and are subject to rounding, overflow, underflow, and
+cancellation. Intermediate calculations can lose small contributions or overflow even when
+the mathematical final gradient is representable. CUDA filtering has limited fractional
+precision and can flush subnormal samples to zero; CUDA float32 gradient-array accumulation
+can also flush subnormal contributions and results to zero. With ``fast_math`` enabled,
+subnormal inputs can also be flushed before the gradient calculation.
+
+.. seealso:: :ref:`Reference <builtins-textures>` for the texture sampling functions available in kernels.
 
 
 Bounding Volume Hierarchies (BVH)
@@ -2794,7 +3110,7 @@ An example of performing a ray traversal on the data structure is as follows:
 
     @wp.kernel
     def bvh_query_ray(
-        bvh_id: wp.uint64,
+        bvh_id: wp.handle,
         start: wp.vec3,
         dir: wp.vec3,
         bounds_intersected: wp.array[bool],
@@ -2818,7 +3134,7 @@ An example of performing a ray traversal on the data structure is as follows:
         device="cuda:0",
     )
 
-The Warp kernel ``bvh_query_ray`` is launched with a single thread, provided the unique :class:`wp.uint64 <warp.uint64>`
+The Warp kernel ``bvh_query_ray`` is launched with a single thread, provided the unique :class:`wp.handle <warp.handle>`
 identifier of the :class:`wp.Bvh <warp.Bvh>` object, parameters describing the ray, and an array to store the results.
 In ``bvh_query_ray``, :func:`wp.bvh_query_ray() <warp._src.lang.bvh_query_ray>` is called once to obtain an object that is stored in the
 variable ``query``. An integer is also allocated as ``bounds_nr`` to store the volume index of the traversal.
@@ -2835,7 +3151,7 @@ a specified bounding box.
 
     @wp.kernel
     def bvh_query_aabb(
-        bvh_id: wp.uint64,
+        bvh_id: wp.handle,
         lower: wp.vec3,
         upper: wp.vec3,
         bounds_intersected: wp.array[bool],
@@ -2870,7 +3186,7 @@ Object Lifetime Pitfall
 
 When working with spatial computing primitives like :class:`wp.HashGrid <warp.HashGrid>` and :class:`wp.Bvh <warp.Bvh>`,
 it's crucial to understand how Python's garbage collection interacts with these objects.
-The following example demonstrate a common mistake and how to avoid it.
+The following example shows a common mistake and how to avoid it.
 
 **Common Pitfall**: Creating objects in loops and only storing their IDs
 
@@ -2891,11 +3207,11 @@ The following example demonstrate a common mistake and how to avoid it.
         hash_grid_objects.append(grid)  # Keep the object alive
     
     # Create Warp array for kernel execution when needed
-    grid_ids_array = wp.array([x.id for x in hash_grid_objects], dtype=wp.uint64, device="cuda")
+    grid_ids_array = wp.array([x.id for x in hash_grid_objects], dtype=wp.handle, device="cuda")
     
     wp.launch(my_kernel, dim=10, inputs=[grid_ids_array])
 
-**Why This Happens**: When you only store the ``id`` attribute (which is a :class:`wp.uint64 <warp.uint64>` pointer),
+**Why This Happens**: When you only store the ``id`` attribute (an object reference represented by :class:`wp.handle <warp.handle>`),
 Python's garbage collector may free the original object if no other references exist. This leads to 
 undefined behavior when the kernel tries to access the freed memory.
 
@@ -2905,25 +3221,109 @@ undefined behavior when the kernel tries to access the freed memory.
 2. **Creating objects in functions** and returning only the ID  
 3. **Creating objects as temporary variables** that get overwritten
 
-Always maintain references to spatial computing primitive objects
-(like :class:`wp.HashGrid <warp.HashGrid>`, :class:`wp.Bvh <warp.Bvh>`, etc.) rather than just their ID values.
-This is especially important in loops, functions, and temporary variables where object scope might be unclear.
+**Graph capture**: When a graph captures a :class:`wp.HashGrid <warp.HashGrid>`, :class:`wp.Mesh <warp.Mesh>`,
+or :class:`wp.Volume <warp.Volume>` ID, the caller must keep that object alive until every graph
+that captures its ID is destroyed.
+This caller-ownership contract is the same for live CPU and CUDA graphs.
 
-When a graph captures a :class:`wp.HashGrid <warp.HashGrid>` ID, the caller must
-keep the ``HashGrid`` alive until every graph that captures its ID is destroyed.
-This caller-ownership contract is the same for live CPU and CUDA graphs. The
-graph retains the array inputs captured by ``HashGrid.build()``, including
-normalized views and their backing allocations.
+The graph itself keeps alive the arrays that these operations record:
+
+- The inputs of ``HashGrid.build()``, including normalized views and their backing allocations.
+- The arrays assigned to :attr:`Mesh.points <warp.Mesh.points>` or
+  :attr:`Mesh.velocities <warp.Mesh.velocities>`, and the arrays they replace.
+- The arrays passed to :meth:`Volume.rebuild() <warp.Volume.rebuild>`,
+  :meth:`Volume.get_tiles() <warp.Volume.get_tiles>`, or :meth:`Volume.get_voxels() <warp.Volume.get_voxels>`.
+
+Isosurface Extraction
+---------------------
+
+An isosurface is the surface where a 3-D scalar field equals a given threshold,
+such as the zero level of a signed distance field. Warp provides several methods
+to extract a mesh approximating it.
+
+For dense fields, Warp provides :class:`wp.geometry.IsoSurfaceMarchingCubes
+<warp.geometry.IsoSurfaceMarchingCubes>` and :class:`wp.geometry.IsoSurfaceNets
+<warp.geometry.IsoSurfaceNets>`, which implement the common
+:class:`wp.geometry.IsoSurfaceBase <warp.geometry.IsoSurfaceBase>` interface.
+They share the same domain-bounds semantics, face winding, and flat
+:class:`wp.int32 <warp.int32>` index arrays. Switching between them only
+requires changing the class being instantiated.
+
+Choosing an Extractor
+#####################
+
+.. list-table::
+    :header-rows: 1
+    :widths: 16 20 12 26 26
+
+    * - Method
+      - Input
+      - Faces
+      - Strengths
+      - Trade-offs
+    * - `Marching Cubes`_
+      - Dense 3-D array
+      - Triangles
+      - Places vertices at interpolated surface crossings on grid edges.
+        Meshes up to the edge of the grid.
+      - Can produce thin, sliver triangles where the surface passes close to
+        grid nodes.
+    * - `Sparse Marching Cubes`_
+      - Function sampled only near the surface, or near-surface cells and
+        their sampled corner values
+      - Triangles
+      - Avoids sampling the whole grid, which makes high resolutions affordable.
+        Produces the same mesh as Marching Cubes.
+      - Needs a function with a known Lipschitz bound, or precomputed
+        near-surface cells and their sampled corner values.
+    * - `Surface Nets`_
+      - Dense 3-D array
+      - Triangles or quads
+      - Typically produces more regular faces and fewer sliver triangles.
+      - Averages edge crossings within each cell, which can move vertices away
+        from the isosurface and smooth features. The mesh may stop slightly
+        before the edge of the grid.
+
+All of these methods support reverse-mode automatic differentiation from the
+field values to the vertex positions. None of them closes off the mesh where the
+surface leaves the grid.
+
+To compare the dense extractors on the same scene, run
+:github:`warp/examples/geometry/example_isosurface.py` with ``<method>`` set to
+``marching_cubes`` or ``surface_nets``:
+
+.. code-block:: shell
+
+    python -m warp.examples.geometry.example_isosurface --method <method>
+
+Methods that produce quads, as listed in the table above, also accept
+``--topology quad``.
 
 Marching Cubes
---------------
+##############
 
-The :class:`wp.MarchingCubes <warp.MarchingCubes>` class can be used to extract a 2-D mesh approximating an
-isosurface of a 3-D scalar field. The resulting triangle mesh can be saved to a USD
-file using the :class:`warp.render.UsdRenderer`.
+The :class:`wp.geometry.IsoSurfaceMarchingCubes
+<warp.geometry.IsoSurfaceMarchingCubes>` class can be used to extract a 2-D mesh
+approximating an isosurface of a 3-D scalar field. Each vertex lies on a grid
+edge, at the point where the surface crosses it. The resulting triangle mesh
+can be saved to a USD file using the :class:`warp.render.UsdRenderer`.
+
+.. deprecated:: 1.18
+
+    ``wp.MarchingCubes`` is a deprecated alias of
+    :class:`wp.geometry.IsoSurfaceMarchingCubes
+    <warp.geometry.IsoSurfaceMarchingCubes>` and will be removed in a future
+    version of Warp. It is resolved lazily, so the two names refer to the same
+    class and accessing it emits a warning.
+
+    The legacy ``domain_bounds_lower_corner`` and
+    ``domain_bounds_upper_corner`` constructor arguments and attributes remain
+    available as deprecated aliases of ``lower`` and ``upper``, respectively.
 
 .. testcode::
     :skipif: wp.get_cuda_device_count() == 0
+
+    import warp.geometry
 
     @wp.kernel
     def make_sphere_sdf(field: wp.array3d[float], center: wp.vec3, radius: float):
@@ -2934,7 +3334,7 @@ file using the :class:`warp.render.UsdRenderer`.
     dim = 16
     field = wp.zeros((dim, dim, dim), dtype=float, device="cuda:0")
     wp.launch(make_sphere_sdf, dim=field.shape, inputs=[field, wp.vec3(8.0, 8.0, 8.0), 4.0], device="cuda:0")
-    mc = wp.MarchingCubes(nx=dim, ny=dim, nz=dim)
+    mc = wp.geometry.IsoSurfaceMarchingCubes(nx=dim, ny=dim, nz=dim)
     mc.surface(field, threshold=0.0)
     print(mc.verts.shape[0] > 0)
     print(mc.indices.shape[0] % 3 == 0)
@@ -2948,19 +3348,199 @@ file using the :class:`warp.render.UsdRenderer`.
 The resulting mesh is stored in ``mc.verts`` as a :class:`wp.array <warp.array>` of
 :class:`wp.vec3 <warp.vec3>` vertices and in ``mc.indices`` as a flat :class:`wp.int32 <warp.int32>` index array.
 
-See :github:`warp/examples/core/example_marching_cubes.py` for a complete usage example.
+See :github:`warp/examples/geometry/example_isosurface.py` for a complete usage example.
+
+Sparse Marching Cubes
+#####################
+
+If we have access to a scalar field as a samplable function, we can extract its
+isosurface without densely sampling an entire volumetric grid. Let us assume
+that the function has a known Lipschitz bound (e.g., a signed distance
+function has a Lipschitz constant of 1 because
+:math:`|f(x) - f(y)| \le |x - y|`).
+
+:func:`wp.geometry.sparse_marching_cubes
+<warp.geometry.sparse_marching_cubes>` extracts the
+isosurface by efficiently identifying cells near the requested level set using
+an octree and then running marching cubes only on those cells.
+
+.. figure:: ../img/examples/geometry_sparse_marching_cubes.gif
+    :align: center
+    :width: 60%
+
+    A signed distance field to the Stanford bunny, re-meshed as the octree
+    depth increases. Only the sparse cells near the surface (blue) are
+    instantiated.
+
+The *implied* grid is specified the same way as
+:meth:`warp.geometry.IsoSurfaceMarchingCubes.extract`: ``nx, ny, nz`` grid
+nodes over a (possibly anisotropic) domain box. Calling this function and
+``extract`` with the same grid and bounds produces the same triangulation and
+vertex positions, to floating-point tolerance -- only the near-surface cells
+are instantiated here.
+
+The provided function ``field`` must be batched callable, ``evaluate(points:
+wp.array[wp.vec3]) -> wp.array[wp.float32]``. A callable backed by a
+host library (NumPy, PyTorch, ...) also works, at the cost of a device/host sync
+per call.
+
+.. testcode::
+    :skipif: wp.get_cuda_device_count() == 0
+
+    import warp.geometry
+
+    @wp.func
+    def sphere_sdf(p: wp.vec3):
+        return wp.length(p) - 0.5
+
+    @wp.kernel
+    def eval_sphere_sdf(points: wp.array[wp.vec3], values: wp.array[wp.float32]):
+        i = wp.tid()
+        values[i] = sphere_sdf(points[i])
+
+    def sphere_evaluate(points):
+        values = wp.empty(points.shape[0], dtype=wp.float32, device=points.device)
+        wp.launch(eval_sphere_sdf, dim=points.shape[0], inputs=[points], outputs=[values], device=points.device)
+        return values
+
+    # A 257^3 grid (octree depth 8) touches only cells near the surface.
+    verts, indices = wp.geometry.sparse_marching_cubes(
+        sphere_evaluate,
+        257, 257, 257,
+        lower=wp.vec3(-1.0, -1.0, -1.0),
+        upper=wp.vec3(1.0, 1.0, 1.0),
+        threshold=0.0,
+        device="cuda:0",
+    )
+    print(f"extracted {verts.shape[0]} vertices and {indices.shape[0] // 3} triangles")
+
+.. testoutput::
+    :skipif: wp.get_cuda_device_count() == 0
+
+    extracted 77094 vertices and 154184 triangles
+
+The pruning and extraction stages are also exposed separately:
+:func:`wp.geometry.lipschitz_octree <warp.geometry.lipschitz_octree>`
+returns the leaf cells, and :func:`wp.geometry.sparse_marching_cubes_from_cells
+<warp.geometry.sparse_marching_cubes_from_cells>` runs marching cubes on an
+explicit list of occupied cells and their sampled corner values --
+``sparse_marching_cubes`` chains the two using shared
+internals. Calling the extraction stage directly is useful when the occupied
+cells are already known, such as a marked band of voxels from a vision or
+generative model, or a custom sparse data structure that already tracks which
+voxels are near the surface.
+
+Extracting from an explicit cell set
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+:func:`wp.geometry.sparse_marching_cubes_from_cells
+<warp.geometry.sparse_marching_cubes_from_cells>` takes the occupied cells as an
+``(N, 3)`` array of integer cell subscripts, plus an ``(N, 8)`` array holding the
+field value at each cell's 8 corners, ordered by
+:attr:`~warp.geometry.IsoSurfaceMarchingCubes.CUBE_CORNER_OFFSETS`. A cell at
+subscript ``(i, j, k)`` covers the box whose minimum corner is
+``origin + cell_width * (i, j, k)``. Subscripts may be negative and need not be
+contiguous, so cells can come straight from a sparse structure without
+renumbering. Corners shared between neighboring cells are de-duplicated
+internally, so the result is watertight even though each cell supplies its own
+eight values.
+
+.. note::
+
+    This subscript convention differs from the VDB-style one used by
+    :class:`wp.Volume <warp.Volume>`, where a subscript names a voxel whose
+    *center* holds the sample. Here a subscript names a cell by its *minimum
+    corner*, and the samples sit at the cell's corners. A :class:`wp.Volume
+    <warp.Volume>` voxel subscript therefore lines up with a *corner*
+    subscript here, not a cell subscript: the corners of cell ``(i, j, k)``
+    are the voxels ``(i, j, k)`` through ``(i+1, j+1, k+1)``.
+
+The cells a closed surface passes through form a face-connected shell, so they
+can be gathered with a breadth-first search from a single seed cell, without
+ever visiting the volume the surface encloses:
+
+.. testcode::
+
+    from collections import deque
+
+    import numpy as np
+    import warp.geometry
+
+    # A sphere of radius 0.5, on cells of width 1/16 with subscript (0, 0, 0) at the origin.
+    origin = np.array((0.0, 0.0, 0.0))
+    cell_width = 1.0 / 16
+    offsets = np.array(wp.geometry.IsoSurfaceMarchingCubes.CUBE_CORNER_OFFSETS)
+    neighbors = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
+
+    def corner_values(cell):
+        """Sample the sphere SDF at the 8 corners of one cell."""
+        p = origin + cell_width * (np.array(cell) + offsets)
+        return np.linalg.norm(p, axis=1) - 0.5
+
+    def straddles(values):
+        """Report whether the isosurface passes through the cell."""
+        return values.min() < 0.0 <= values.max()
+
+    # Seed the search by stepping out from the sphere's center until a cell crosses it.
+    seed = (0, 0, 0)
+    while not straddles(corner_values(seed)):
+        seed = (seed[0] + 1, seed[1], seed[2])
+
+    # Flood-fill the shell, expanding only from cells the surface passes through.
+    found, visited, queue = {}, {seed}, deque([seed])
+    while queue:
+        cell = queue.popleft()
+        values = corner_values(cell)
+        if not straddles(values):
+            continue
+        found[cell] = values
+        for dx, dy, dz in neighbors:
+            neighbor = (cell[0] + dx, cell[1] + dy, cell[2] + dz)
+            if neighbor not in visited:
+                visited.add(neighbor)
+                queue.append(neighbor)
+
+    cells = np.array(list(found), dtype=np.int32)
+    values = np.array(list(found.values()), dtype=np.float32)
+
+    verts, indices = wp.geometry.sparse_marching_cubes_from_cells(
+        cells, values, origin=origin, cell_width=cell_width, threshold=0.0
+    )
+
+    radial_error = np.abs(np.linalg.norm(verts.numpy(), axis=1) - 0.5).max()
+    print(f"evaluated {len(visited)} cells to find the {len(cells)} the surface crosses")
+    print(f"extracted {indices.shape[0] // 3} triangles")
+    print(f"vertices lie on the sphere: {radial_error < 0.01}")
+
+.. testoutput::
+
+    evaluated 2504 cells to find the 1160 the surface crosses
+    extracted 2312 triangles
+    vertices lie on the sphere: True
+
+A dense grid covering the same sphere (32 cells per axis) would hold 32,768
+cells -- more than ten times what the search evaluated -- and the gap grows
+with resolution. The subscripts here are also centered on the origin and
+therefore negative on one side, which the extractor handles directly.
+
+See :github:`warp/examples/geometry/example_sparse_marching_cubes.py` for a
+complete usage example, with an interactive rendering mode and a
+``--show-cells`` option that draws the octree leaf cells as a voxel cage
+around the surface, and
+:github:`warp/examples/benchmarks/benchmark_sparse_marching_cubes.py` for a
+sparse-versus-dense performance comparison.
 
 Custom Marching Cubes Implementations
 #####################################
 
 For advanced use cases requiring custom extraction logic (e.g., working with
 sparse volumes, computing additional per-triangle data), the
-:class:`warp.MarchingCubes` class exposes the fundamental lookup tables
-that define the marching cubes algorithm as class attributes:
-:attr:`~warp.MarchingCubes.CUBE_CORNER_OFFSETS`,
-:attr:`~warp.MarchingCubes.EDGE_TO_CORNERS`,
-:attr:`~warp.MarchingCubes.CASE_TO_TRI_RANGE`, and
-:attr:`~warp.MarchingCubes.TRI_LOCAL_INDICES`.
+:class:`warp.geometry.IsoSurfaceMarchingCubes` class exposes the fundamental
+lookup tables that define the marching cubes algorithm as class attributes:
+:attr:`~warp.geometry.IsoSurfaceMarchingCubes.CUBE_CORNER_OFFSETS`,
+:attr:`~warp.geometry.IsoSurfaceMarchingCubes.EDGE_TO_CORNERS`,
+:attr:`~warp.geometry.IsoSurfaceMarchingCubes.CASE_TO_TRI_RANGE`, and
+:attr:`~warp.geometry.IsoSurfaceMarchingCubes.TRI_LOCAL_INDICES`.
 
 The marching cubes algorithm partitions space into cubic cells and classifies
 each cell based on which of its 8 corners are inside/outside the isosurface.
@@ -2998,6 +3578,29 @@ bit *i* is set if corner *i* is inside the surface:
 - Edges 0-3: Bottom face (z=0), cycling 0→1→2→3→0
 - Edges 4-7: Top face (z=1), cycling 4→5→6→7→4
 - Edges 8-11: Vertical edges connecting corner *i* to corner *i+4*
+
+
+Surface Nets
+############
+
+The :class:`wp.geometry.IsoSurfaceNets <warp.geometry.IsoSurfaceNets>` class
+extracts a triangle or quad mesh approximating an isosurface of a 3-D scalar
+field. It places vertices inside the grid cells, at the average of the points
+where the surface crosses each cell's edges. A surface that lies entirely inside
+the grid produces a closed mesh with no holes. The implementation is based on
+OpenVDB's volume-to-mesh tool.
+
+The ``topology`` parameter selects the type of the faces in ``indices``:
+``"triangle"`` (the default) stores three consecutive vertex indices per face,
+and ``"quad"`` stores four. For example, to extract quads from the field of the
+`Marching Cubes`_ example:
+
+.. testcode::
+    :skipif: wp.get_cuda_device_count() == 0
+
+    iso = wp.geometry.IsoSurfaceNets(nx=dim, ny=dim, nz=dim, topology="quad")
+    iso.surface(field, threshold=0.0)
+    quads = iso.indices.numpy().reshape(-1, 4)
 
 
 Profiling

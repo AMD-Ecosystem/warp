@@ -12,6 +12,12 @@
 #if defined(__HIP_DEVICE_COMPILE__)
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+
+// Device code has no libm to link against: a math function written as __builtin_<name>
+// becomes a call to <name>, which the device link cannot resolve. Route the ones that
+// native snippets use on non-CUDA devices to the device math library.
+#define __builtin_nextafterf(x, y) __ocml_nextafter_f32((x), (y))
+#define __builtin_nextafter(x, y) __ocml_nextafter_f64((x), (y))
 #endif
 
 #ifdef _WIN32
@@ -25,22 +31,53 @@
 #define CUDA_CALLABLE __host__ __device__
 #define CUDA_CALLABLE_DEVICE __device__
 
-// Shared memory helpers — on CUDA these are plain __shared__ declarations.
-// On HIP, types with non-trivial constructors (e.g. vec_t<3,float>) cannot
-// use __shared__ directly; we use raw byte storage + reinterpret_cast.
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+// Shared memory helpers. A __shared__ array of a type with a constructor
+// (vec_t<3,float>) is rejected by HIP, and NVRTC diagnoses the dynamic
+// initialization CUDA then ignores; both declare raw byte storage aligned
+// for T and view it as T. The element type must be trivially copyable and
+// destructible, as for the storage upstream uses in the tile reductions.
 #define WP_SHARED_ARRAY(T, name, count) \
-    __shared__ char name##_buf_[sizeof(T) * (count)]; \
+    static_assert( \
+        __is_trivially_copyable(T) && __is_trivially_destructible(T), \
+        "tile element type must be trivially copyable and destructible" \
+    ); \
+    __shared__ alignas(T) char name##_buf_[sizeof(T) * (count)]; \
     T* name = reinterpret_cast<T*>(name##_buf_)
 #define WP_SHARED_VAR(T, name) \
-    __shared__ char name##_buf_[sizeof(T)]; \
+    static_assert( \
+        __is_trivially_copyable(T) && __is_trivially_destructible(T), \
+        "tile element type must be trivially copyable and destructible" \
+    ); \
+    __shared__ alignas(T) char name##_buf_[sizeof(T)]; \
     T& name = *reinterpret_cast<T*>(name##_buf_)
-#else
-#define WP_SHARED_ARRAY(T, name, count) __shared__ T name[count]
-#define WP_SHARED_VAR(T, name) __shared__ T name
-#endif
 
 #endif
+
+// Cross-compiler inline control for generated functions and native helpers.
+// CUDA compilation uses Clang-style attributes because Warp's JIT omits the
+// toolkit header that normally defines __noinline__ and __forceinline__.
+#if defined(__CUDA_ARCH__) || defined(__CUDACC_RTC__) || (defined(__clang__) && defined(__CUDA__))
+#define WP_NOINLINE __attribute__((noinline))
+#define WP_FORCEINLINE inline __attribute__((always_inline))
+#elif defined(_MSC_VER)
+#define WP_NOINLINE __declspec(noinline)
+#define WP_FORCEINLINE __forceinline
+#else
+#define WP_NOINLINE __attribute__((noinline))
+#define WP_FORCEINLINE inline __attribute__((always_inline))
+#endif
+
+// Compiles a non-template function only in modules that call it.
+//
+// Every module includes the native headers, so a plain inline function that
+// calls large templates makes every module instantiate them, used or not. An
+// unnamed, defaulted template parameter turns the function into a template,
+// which defers that work until a call needs it. Call sites don't change.
+//
+// Apply it up to the kernel-facing entry points: a non-template caller would
+// instantiate the function anyway. Removing it doesn't change behavior, but
+// slows down the compilation of every module.
+#define WP_COMPILE_IF_USED template <typename = void>
 
 // Tile block dimension used while building the warp core library
 #ifndef WP_TILE_BLOCK_DIM
@@ -415,6 +452,14 @@ CUDA_CALLABLE inline float bfloat16_to_float(wp_bfloat16 x) { return wp_bfloat16
 // __half2float() matches CUDA's cvt.f32.f16
 CUDA_CALLABLE inline half float_to_half(float x)
 {
+    // Keep the float32 value opaque to the optimizer before it is rounded to half. The CUDA path
+    // converts with inline asm, which the compiler cannot see through, so every half operation
+    // (float32 arithmetic, then one rounding) stays as written. Here __float2half_rn is a plain
+    // fptrunc that LLVM sees through: it turns the float32 arithmetic into native fp16 arithmetic
+    // and, under -ffp-contract=fast, fuses a half multiply into the following half add or
+    // subtract, dropping the intermediate rounding. The empty asm pins x to the rounded float32
+    // result, so the HIP build rounds where the CUDA build does. It emits no instruction.
+    asm("" : "+v"(x));
     half h;
     h.u = __half_as_ushort(__float2half_rn(x));
     return h;
@@ -652,7 +697,6 @@ inline CUDA_CALLABLE T mod(T a, T b) { return a%b; } \
 inline CUDA_CALLABLE T min(T a, T b) { return a<b?a:b; } \
 inline CUDA_CALLABLE T max(T a, T b) { return a>b?a:b; } \
 inline CUDA_CALLABLE T clamp(T x, T a, T b) { return min(max(a, x), b); } \
-inline CUDA_CALLABLE T floordiv(T a, T b) { return a/b; } \
 inline CUDA_CALLABLE T nonzero(T x) { return x == T(0) ? T(0) : T(1); } \
 inline CUDA_CALLABLE T bit_and(T a, T b) { return a&b; } \
 inline CUDA_CALLABLE T bit_or(T a, T b) { return a|b; } \
@@ -698,6 +742,77 @@ DECLARE_INT_OPS(uint8)
 DECLARE_INT_OPS(uint16)
 DECLARE_INT_OPS(uint32)
 DECLARE_INT_OPS(uint64)
+
+inline CUDA_CALLABLE int32 bit_count(uint32 x)
+{
+#if defined(__CUDA_ARCH__)
+    return __popc(static_cast<unsigned int>(x));
+#elif defined(__clang__) || defined(__GNUC__)
+    return __builtin_popcount(static_cast<unsigned int>(x));
+#else
+    int32 count = 0;
+    while (x) {
+        x &= x - uint32(1);
+        ++count;
+    }
+    return count;
+#endif
+}
+
+inline CUDA_CALLABLE int32 bit_count(uint64 x)
+{
+#if defined(__CUDA_ARCH__)
+    return __popcll(static_cast<unsigned long long>(x));
+#elif defined(__clang__) || defined(__GNUC__)
+    return __builtin_popcountll(static_cast<unsigned long long>(x));
+#else
+    int32 count = 0;
+    while (x) {
+        x &= x - uint64(1);
+        ++count;
+    }
+    return count;
+#endif
+}
+
+inline CUDA_CALLABLE int32 bit_count(uint8 x) { return bit_count(static_cast<uint32>(x)); }
+inline CUDA_CALLABLE int32 bit_count(uint16 x) { return bit_count(static_cast<uint32>(x)); }
+// Convert signed inputs to their unsigned width before widening to avoid sign extension.
+inline CUDA_CALLABLE int32 bit_count(int8 x) { return bit_count(static_cast<uint8>(x)); }
+inline CUDA_CALLABLE int32 bit_count(int16 x) { return bit_count(static_cast<uint16>(x)); }
+inline CUDA_CALLABLE int32 bit_count(int32 x) { return bit_count(static_cast<uint32>(x)); }
+inline CUDA_CALLABLE int32 bit_count(int64 x) { return bit_count(static_cast<uint64>(x)); }
+
+/* C++ integer division truncates toward zero; adjust signed, non-exact
+   results with opposite signs to round toward negative infinity. */
+template <typename T> inline CUDA_CALLABLE T floordiv_signed(T a, T b)
+{
+    T q = a / b;
+
+#if !defined(__CUDA_ARCH__) && (defined(__clang__) || defined(__GNUC__))
+    // Keep the quotient/remainder form below for constant divisors so the
+    // compiler can strength-reduce both operations. For runtime divisors,
+    // checking the operand signs first avoids unnecessary correction work.
+    if (!__builtin_constant_p(b)) {
+        if ((a < T(0)) != (b < T(0)) && a % b != T(0))
+            q -= T(1);
+        return q;
+    }
+#endif
+
+    T r = a % b;
+    if (r != T(0) && ((r < T(0)) != (b < T(0))))
+        q -= T(1);
+    return q;
+}
+inline CUDA_CALLABLE int8 floordiv(int8 a, int8 b) { return floordiv_signed(a, b); }
+inline CUDA_CALLABLE int16 floordiv(int16 a, int16 b) { return floordiv_signed(a, b); }
+inline CUDA_CALLABLE int32 floordiv(int32 a, int32 b) { return floordiv_signed(a, b); }
+inline CUDA_CALLABLE int64 floordiv(int64 a, int64 b) { return floordiv_signed(a, b); }
+inline CUDA_CALLABLE uint8 floordiv(uint8 a, uint8 b) { return a / b; }
+inline CUDA_CALLABLE uint16 floordiv(uint16 a, uint16 b) { return a / b; }
+inline CUDA_CALLABLE uint32 floordiv(uint32 a, uint32 b) { return a / b; }
+inline CUDA_CALLABLE uint64 floordiv(uint64 a, uint64 b) { return a / b; }
 
 
 inline CUDA_CALLABLE int8 step(int8 x) { return x < 0 ? 1 : 0; }
@@ -836,6 +951,8 @@ inline CUDA_CALLABLE T sign(T x) { return x < T(0) ? -1 : 1; } \
 inline CUDA_CALLABLE T step(T x) { return x < T(0) ? T(1) : T(0); }\
 inline CUDA_CALLABLE T nonzero(T x) { return x == T(0) ? T(0) : T(1); }\
 inline CUDA_CALLABLE T clamp(T x, T a, T b) { return _wp_native_fmin(_wp_native_fmax(a, x), b); }\
+inline CUDA_CALLABLE T value(T x) { return x; }\
+inline CUDA_CALLABLE void adj_value(T x, T& adj_x, T adj_ret) { adj_x += adj_ret; }\
 inline CUDA_CALLABLE void adj_abs(T x, T& adj_x, T adj_ret) \
 {\
     if (x < T(0))\
@@ -1711,6 +1828,18 @@ inline CUDA_CALLABLE bfloat16 erfcinv(bfloat16 a)
 }
 #endif  // WP_NO_BFLOAT16
 
+// Type for intermediates such as squares and sums of squares. Squaring float16 values overflows above
+// about 256 and underflows below about 2^-12 even when the final result is representable, so float16
+// computes these in float32 and rounds the result back. Other types, including bfloat16, whose range
+// matches float32, compute in their own type.
+template <typename T> struct range_safe_compute_type {
+    using type = T;
+};
+
+template <> struct range_safe_compute_type<float16> {
+    using type = float32;
+};
+
 #define DECLARE_ADJOINTS(T)\
 inline CUDA_CALLABLE void adj_log(T a, T& adj_a, T adj_ret)\
 {\
@@ -1808,22 +1937,27 @@ inline CUDA_CALLABLE void adj_tan(T x, T& adj_x, T adj_ret)\
 }\
 inline CUDA_CALLABLE void adj_atan(T x, T& adj_x, T adj_ret)\
 {\
-    adj_x += adj_ret /(x*x + T(1));\
+    using Compute = range_safe_compute_type<T>::type;\
+    Compute wx = Compute(x);\
+    adj_x += T(Compute(adj_ret) / (wx*wx + Compute(1)));\
 }\
 inline CUDA_CALLABLE void adj_atan2(T y, T x, T& adj_y, T& adj_x, T adj_ret)\
 {\
-    T d = x*x + y*y;\
-    DO_IF_FPCHECK(adj_x -= y/d*adj_ret;\
-    adj_y += x/d*adj_ret;\
-    if (!isfinite(adj_x) || !isfinite(adj_y) || d == T(0))\
+    /* Half squared magnitudes can overflow or underflow even when the partials are representable. */ \
+    using Compute = range_safe_compute_type<T>::type;\
+    Compute wx = Compute(x), wy = Compute(y);\
+    Compute d = wx*wx + wy*wy;\
+    DO_IF_FPCHECK(adj_x -= T(wy/d*Compute(adj_ret));\
+    adj_y += T(wx/d*Compute(adj_ret));\
+    if (!isfinite(adj_x) || !isfinite(adj_y) || d == Compute(0))\
     {\
         printf("%s:%d - adj_atan2(%f, %f, %f, %f, %f)\n", __FILE__, __LINE__, float(y), float(x), float(adj_y), float(adj_x), float(adj_ret));\
         assert(0);\
     })\
-    DO_IF_NO_FPCHECK(if (d > T(0))\
+    DO_IF_NO_FPCHECK(if (d > Compute(0))\
     {\
-        adj_x -= (y/d)*adj_ret;\
-        adj_y += (x/d)*adj_ret;\
+        adj_x -= T((wy/d)*Compute(adj_ret));\
+        adj_y += T((wx/d)*Compute(adj_ret));\
     })\
 }\
 inline CUDA_CALLABLE void adj_sin(T x, T& adj_x, T adj_ret)\
@@ -2001,7 +2135,7 @@ static constexpr int LAUNCH_MAX_DIMS = 4;  // should match types.py
 template <int N> struct launch_bounds_t {
     static_assert(N > 0 && N <= LAUNCH_MAX_DIMS, "launch_bounds_t<N> only supports 1-4 dimensions");
 
-    int shape[N];
+    uint32_t shape[N];
     size_t size;
     size_t coord_mult;  // threads sharing each coord tuple; launch_coord divides linear by this before unraveling
 };
@@ -2049,7 +2183,7 @@ inline CUDA_CALLABLE int block_dim()
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     return blockDim.x;
 #else
-    return 1;
+    return WP_TILE_BLOCK_DIM;
 #endif
 }
 
@@ -2065,6 +2199,18 @@ template <int N> inline CUDA_CALLABLE int tid(size_t index, const launch_bounds_
 
     launch_coord_t coord = launch_coord(index, bounds);
     return static_cast<int>(coord.i);
+}
+
+// CPU code generation selects the common linear-coordinate specialization once
+// outside the task loop. CUDA and generic CPU paths continue to use tid().
+template <bool Linear, int N> inline int linear_tid(size_t index, const launch_bounds_t<N>& bounds)
+{
+    if constexpr (Linear) {
+        static_assert(N == 1, "The linear wp.tid() specialization requires one-dimensional kernel coordinates");
+        return static_cast<int>(index);
+    } else {
+        return tid(index, bounds);
+    }
 }
 
 template <int N> inline CUDA_CALLABLE_DEVICE void tid(int& i, int& j, size_t index, const launch_bounds_t<N>& bounds)
@@ -2192,10 +2338,11 @@ template <typename T> inline CUDA_CALLABLE T atomic_add(T* buf, T value)
 // prove the target is coarse-grained memory. Under contention on a single
 // address that costs two orders of magnitude.
 //
-// The hardware form is opt-in, not the default: it silently drops every update
-// on fine-grained (managed) memory, which Warp hands out through
-// CudaManagedAllocator and the UMA hybrid allocator. Enabling it promises that
-// no float32 atomic target lives in managed memory.
+// The hardware form is the default (warp.config.hip_fast_fp_atomics). It
+// silently drops every update on fine-grained (host-coherent) memory. Warp's own
+// managed allocations, the UMA hybrid allocator and ReadbackBuffer, are marked
+// coarse-grained; CudaManagedAllocator arrays are not, and code that accumulates
+// into them must turn the setting off.
 //
 // This is the single lowering point for float32 accumulation, so atomic_sub
 // (an add of the negated value) and the vector and matrix overloads switch with
@@ -2220,7 +2367,7 @@ template <> inline CUDA_CALLABLE int64 atomic_add(int64* buf, int64 value)
     buf[0] += value;
     return old;
 #else  // CUDA/HIP compiled by NVRTC
-    unsigned long long int* buf_as_ull = (unsigned long long int*)buf;
+    unsigned long long int* buf_as_ull = reinterpret_cast<unsigned long long int*>(buf);
     unsigned long long int unsigned_value = static_cast<unsigned long long int>(value);
     unsigned long long int result = atomicAdd(buf_as_ull, unsigned_value);
     return static_cast<int64>(result);
@@ -2633,8 +2780,14 @@ template <> inline CUDA_CALLABLE float atomic_cas(float* address, float compare,
     auto result = atomicCAS(reinterpret_cast<unsigned int*>(address), compare_bits, val_bits);
     return __uint_as_float(result);
 #else
+    // Compare bit patterns like CUDA does, so that -0.0 doesn't match 0.0
+    // and a NaN matches a NaN with the same bits.
     float old = *address;
-    if (old == compare) {
+    unsigned int old_bits;
+    unsigned int compare_bits;
+    memcpy(&old_bits, &old, sizeof(old_bits));
+    memcpy(&compare_bits, &compare, sizeof(compare_bits));
+    if (old_bits == compare_bits) {
         *address = val;
     }
     return old;
@@ -2649,8 +2802,14 @@ template <> inline CUDA_CALLABLE double atomic_cas(double* address, double compa
     auto result = atomicCAS(reinterpret_cast<unsigned long long int*>(address), compare_bits, val_bits);
     return __longlong_as_double(static_cast<long long int>(result));
 #else
+    // Compare bit patterns like CUDA does, so that -0.0 doesn't match 0.0
+    // and a NaN matches a NaN with the same bits.
     double old = *address;
-    if (old == compare) {
+    unsigned long long int old_bits;
+    unsigned long long int compare_bits;
+    memcpy(&old_bits, &old, sizeof(old_bits));
+    memcpy(&compare_bits, &compare, sizeof(compare_bits));
+    if (old_bits == compare_bits) {
         *address = val;
     }
     return old;
@@ -3020,6 +3179,8 @@ inline CUDA_CALLABLE void expect_near(const vec3& actual, const vec3& expected, 
 #include "tile_matmul.h"
 #include "tile_solve.h"
 #include "tile_cholesky.h"
+#include "tile_lu.h"
+#include "tile_ldlt.h"
 #include "tile_reduce.h"
 #include "tile_scan.h"
 #include "tile_radix_sort.h"

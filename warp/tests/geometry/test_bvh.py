@@ -1,12 +1,40 @@
 # SPDX-FileCopyrightText: Copyright (c) 2022 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import ctypes
 import unittest
 
 import numpy as np
 
 import warp as wp
 from warp.tests.unittest_utils import *
+
+
+class _HostBvhHeader(ctypes.Structure):
+    _fields_ = [
+        ("node_lowers", ctypes.c_void_p),
+        ("node_uppers", ctypes.c_void_p),
+        ("node_parents", ctypes.POINTER(ctypes.c_int)),
+        ("node_counts", ctypes.c_void_p),
+        ("primitive_indices", ctypes.c_void_p),
+        ("max_depth", ctypes.c_int),
+        ("max_nodes", ctypes.c_int),
+        ("num_nodes", ctypes.c_int),
+    ]
+
+
+def _host_bvh_depth(bvh, root=None):
+    header = ctypes.cast(bvh.id, ctypes.POINTER(_HostBvhHeader)).contents
+    deepest = 0
+    for node in range(header.num_nodes):
+        depth = 0
+        ancestor = node
+        while ancestor != root and header.node_parents[ancestor] != -1:
+            depth += 1
+            ancestor = header.node_parents[ancestor]
+        if root is None or ancestor == root:
+            deepest = max(deepest, depth)
+    return deepest, header.max_depth
 
 
 @wp.kernel
@@ -16,6 +44,28 @@ def bvh_query_aabb(bvh_id: wp.uint64, lower: wp.vec3, upper: wp.vec3, bounds_int
 
     while wp.bvh_query_next(query, bounds_nr):
         bounds_intersected[bounds_nr] = 1
+
+
+@wp.kernel
+def bvh_get_group_roots(bvh_id: wp.uint64, group_roots: wp.array[int]):
+    group = wp.tid()
+    group_roots[group] = wp.bvh_get_group_root(bvh_id, group)
+
+
+@wp.kernel
+def bvh_query_aabb_groups(
+    bvh_id: wp.uint64,
+    lower: wp.vec3,
+    upper: wp.vec3,
+    group_roots: wp.array[int],
+    bounds_intersected: wp.array2d[int],
+):
+    group = wp.tid()
+    query = wp.bvh_query_aabb(bvh_id, lower, upper, group_roots[group])
+    bounds_nr = int(0)
+
+    while wp.bvh_query_next(query, bounds_nr):
+        bounds_intersected[group, bounds_nr] += 1
 
 
 @wp.kernel
@@ -287,9 +337,11 @@ def test_bvh_query_sphere(test, device):
 
 
 def test_bvh_query_capsule(test, device):
-    # The broad-phase inflates node AABBs by radius as an axis-aligned box, not a true sphere,
-    # so it is conservative: it never misses a primitive within radius of the segment but may
-    # return extra candidates near box corners. Tests validate this conservative semantics.
+    """Validate conservative broad-phase BVH capsule queries.
+
+    Inflating node AABBs by radius as an axis-aligned box never misses a primitive
+    within radius of the segment but may return extra candidates near box corners.
+    """
     for leaf_size in [1, 2, 4]:
         test_bvh(test, "capsule", device, leaf_size)
 
@@ -316,8 +368,7 @@ def _runtime_kind_test_bvh(device):
 
 
 def test_bvh_query_runtime_kind(test, device):
-    # A query whose kind is chosen by a runtime branch decays to the erased parent
-    # BvhQuery type and must match the statically-typed kernels for every kind.
+    """Match static BVH queries when selecting the query kind at runtime."""
     bvh, num_bounds = _runtime_kind_test_bvh(device)
 
     query_lower = wp.vec3(2.0, 2.0, 2.0)
@@ -374,8 +425,7 @@ def test_bvh_query_runtime_kind(test, device):
 
 
 def test_bvh_query_erased_func_param(test, device):
-    # A wp.func parameter annotated with the parent BvhQuery type accepts any
-    # concrete query kind and must keep that kind's traversal semantics.
+    """Preserve BVH traversal semantics through an erased function parameter."""
     bvh, num_bounds = _runtime_kind_test_bvh(device)
 
     query_start = wp.vec3(0.0, 0.0, 0.0)
@@ -392,8 +442,7 @@ def test_bvh_query_erased_func_param(test, device):
 
 
 def test_bvh_ray_query_inside_and_outside_bounds(test, device):
-    """Regression test for issue #288: BVH ray queries should detect intersections
-    regardless of whether the ray origin is inside or outside the bounding volumes.
+    """Verify BVH ray intersections for origins inside and outside the bounds.
 
     Previously, rays starting outside the bounds would fail to detect intersections.
     """
@@ -840,7 +889,7 @@ def test_tile_bvh_query_ray(test, device):
         )
 
 
-# Tests for new bvh_query_*_tiled() API (primary naming convention)
+# Compatibility tests for the deprecated bvh_query_*_tiled() aliases.
 @wp.kernel
 def bvh_query_aabb_tiled_kernel(
     bvh_id: wp.uint64,
@@ -878,7 +927,7 @@ def bvh_query_ray_tiled_kernel(
 
 
 def test_bvh_query_aabb_tiled(test, device):
-    """Test bvh_query_aabb_tiled() API (new primary naming convention)."""
+    """Test the deprecated bvh_query_aabb_tiled() alias."""
     rng = np.random.default_rng(456)
 
     num_bounds = 100
@@ -951,7 +1000,7 @@ def test_bvh_query_aabb_tiled(test, device):
 
 
 def test_bvh_query_ray_tiled(test, device):
-    """Test bvh_query_ray_tiled() API (new primary naming convention)."""
+    """Test the deprecated bvh_query_ray_tiled() alias."""
     rng = np.random.default_rng(789)
 
     num_bounds = 100
@@ -1048,12 +1097,226 @@ def tile_bvh_query_valid_ray_kernel(
             wp.atomic_add(bounds_intersected, result_idx, 1)
 
 
+@wp.kernel
+def tile_bvh_query_aabb_batch_kernel(
+    bvh_id: wp.uint64,
+    lowers: wp.array[wp.vec3],
+    uppers: wp.array[wp.vec3],
+    counts: wp.array[int],
+    checksums: wp.array[wp.int64],
+):
+    q = wp.tid()
+    query = wp.tile_bvh_query_aabb(bvh_id, lowers[q], uppers[q])
+
+    while wp.tile_query_valid(query):
+        result_idx = wp.untile(wp.tile_bvh_query_next(query))
+        if result_idx >= 0:
+            wp.atomic_add(counts, q, 1)
+            wp.atomic_add(checksums, q, wp.int64(result_idx))
+
+
+@wp.kernel
+def bvh_query_aabb_batch_kernel(
+    bvh_id: wp.uint64,
+    lowers: wp.array[wp.vec3],
+    uppers: wp.array[wp.vec3],
+    counts: wp.array[int],
+    checksums: wp.array[wp.int64],
+):
+    q = wp.tid()
+    query = wp.bvh_query_aabb(bvh_id, lowers[q], uppers[q])
+
+    index = int(0)
+    while wp.bvh_query_next(query, index):
+        counts[q] += 1
+        checksums[q] += wp.int64(index)
+
+
+def test_tile_bvh_query_aabb_dense(test, device):
+    """Query boxes overlapping many items must not overflow the tile traversal stack."""
+    # Triangle bounds of a UV sphere with 59,168 triangles
+    rings = 172
+    theta = np.linspace(0.0, np.pi, rings + 1)
+    phi = np.linspace(0.0, 2.0 * np.pi, rings, endpoint=False)
+    t, p = np.meshgrid(theta, phi, indexing="ij")
+    points = np.stack((np.sin(t) * np.cos(p), np.sin(t) * np.sin(p), np.cos(t)), axis=-1).reshape(-1, 3)
+    i, j = np.meshgrid(np.arange(rings), np.arange(rings), indexing="ij")
+    a = i * rings + j
+    b = i * rings + (j + 1) % rings
+    indices = np.concatenate((np.stack((a, a + rings, b), axis=-1), np.stack((b, a + rings, b + rings), axis=-1)))
+    triangles = points[indices.reshape(-1, 3)]
+    item_lowers = wp.array(triangles.min(axis=1), dtype=wp.vec3, device=device)
+    item_uppers = wp.array(triangles.max(axis=1), dtype=wp.vec3, device=device)
+
+    rng = np.random.default_rng(42)
+    num_queries = 4096
+    centers = rng.uniform(-2.5, 2.5, size=(num_queries, 3))
+    half_extents = rng.uniform(0.4, 2.5, size=(num_queries, 3))
+    lowers = wp.array(centers - half_extents, dtype=wp.vec3, device=device)
+    uppers = wp.array(centers + half_extents, dtype=wp.vec3, device=device)
+
+    constructors = ["sah", "median", "lbvh"]
+    if wp.is_cubql_available():
+        constructors.append("cubql")
+
+    for constructor in constructors:
+        bvh = wp.Bvh(item_lowers, item_uppers, constructor=constructor)
+
+        expected_counts = wp.zeros(num_queries, dtype=int, device=device)
+        expected_checksums = wp.zeros(num_queries, dtype=wp.int64, device=device)
+        wp.launch(
+            bvh_query_aabb_batch_kernel,
+            dim=num_queries,
+            inputs=[bvh.id, lowers, uppers, expected_counts, expected_checksums],
+            device=device,
+        )
+
+        # Also cover a block size that is not a power of two
+        for block_dim in (256, 96):
+            counts = wp.zeros(num_queries, dtype=int, device=device)
+            checksums = wp.zeros(num_queries, dtype=wp.int64, device=device)
+            wp.launch_tiled(
+                tile_bvh_query_aabb_batch_kernel,
+                dim=num_queries,
+                inputs=[bvh.id, lowers, uppers, counts, checksums],
+                device=device,
+                block_dim=block_dim,
+            )
+            msg = f"constructor={constructor}, block_dim={block_dim}"
+            np.testing.assert_array_equal(counts.numpy(), expected_counts.numpy(), err_msg=msg)
+            np.testing.assert_array_equal(checksums.numpy(), expected_checksums.numpy(), err_msg=msg)
+
+
+def test_tile_bvh_query_ray_dense(test, device):
+    """A ray hitting every item must not overflow the tile traversal stack."""
+    # 65,536 boxes along the x-axis, all crossed by one ray
+    num_items = 65536
+    rng = np.random.default_rng(42)
+    x = np.sort(rng.uniform(0.0, num_items, size=num_items))
+    lowers = np.stack((x, rng.uniform(-1.0, -0.1, num_items), rng.uniform(-1.0, -0.1, num_items)), axis=1)
+    uppers = np.stack((x + 0.5, rng.uniform(0.1, 1.0, num_items), rng.uniform(0.1, 1.0, num_items)), axis=1)
+    item_lowers = wp.array(lowers, dtype=wp.vec3, device=device)
+    item_uppers = wp.array(uppers, dtype=wp.vec3, device=device)
+    start = wp.vec3(-1.0, 0.0, 0.0)
+    direction = wp.vec3(1.0, 0.0, 0.0)
+
+    constructors = ["sah", "median", "lbvh"]
+    if wp.is_cubql_available():
+        constructors.append("cubql")
+
+    for constructor in constructors:
+        bvh = wp.Bvh(item_lowers, item_uppers, constructor=constructor)
+
+        expected = wp.zeros(num_items, dtype=int, device=device)
+        wp.launch(bvh_query_ray, dim=1, inputs=[bvh.id, start, direction, expected], device=device)
+        expected = expected.numpy()
+        test.assertEqual(expected.sum(), num_items)
+
+        # Also cover a block size that is not a power of two
+        for block_dim in (256, 96):
+            bounds_intersected = wp.zeros(num_items, dtype=int, device=device)
+            wp.launch_tiled(
+                tile_bvh_query_ray_kernel,
+                dim=1,
+                inputs=[bvh.id, start, direction, bounds_intersected],
+                device=device,
+                block_dim=block_dim,
+            )
+            np.testing.assert_array_equal(
+                bounds_intersected.numpy(), expected, err_msg=f"constructor={constructor}, block_dim={block_dim}"
+            )
+
+
+def test_bvh_construction_cpu_capture_raises(test, device):
+    """Reject building a BVH during CPU graph capture, where the build would never re-run on replay."""
+    lowers = wp.array([(0.0, 0.0, 0.0)], dtype=wp.vec3, device=device)
+    uppers = wp.array([(1.0, 1.0, 1.0)], dtype=wp.vec3, device=device)
+
+    with test.assertRaisesRegex(NotImplementedError, r"wp\.Bvh\(\) cannot be recorded during CPU graph capture"):
+        with wp.ScopedCapture(device=device, force_module_load=False):
+            wp.Bvh(lowers, uppers)
+
+    # The capture ended cleanly, so eager construction works again.
+    bvh = wp.Bvh(lowers, uppers)
+    test.assertNotEqual(bvh.id, 0)
+
+
 devices = get_test_devices()
 cuda_devices = get_cuda_test_devices()
 cuda_devices_with_mempool = get_cuda_test_devices_with_mempool()
 
 
 class TestBvh(unittest.TestCase):
+    def test_sah_depth_fits_query_stack(self):
+        """Verify SAH traversal depth from global and group roots fits the query stack."""
+        # Skewed bounds make SAH repeatedly split off a small outer group.
+        count = 300
+        x = np.exp(np.linspace(-70.0, 0.0, count)).astype(np.float32)
+        lowers = np.zeros((count, 3), dtype=np.float32)
+        uppers = np.ones((count, 3), dtype=np.float32)
+        lowers[:, 0] = x
+        uppers[:, 0] = x * np.float32(1.001)
+
+        ungrouped_depth = None
+        for num_groups in (0, 1, 4, 16):
+            with self.subTest(num_groups=num_groups):
+                if num_groups:
+                    extra_count = num_groups - 1
+                    mesh_lowers = np.vstack((lowers, np.tile([-1.0, 0.0, 0.0], (extra_count, 1)))).astype(np.float32)
+                    mesh_uppers = np.vstack((uppers, np.tile([-0.5, 1.0, 1.0], (extra_count, 1)))).astype(np.float32)
+                    group_ids = np.concatenate(
+                        (np.zeros(count, dtype=np.int32), np.arange(1, num_groups, dtype=np.int32))
+                    )
+                    groups = wp.array(group_ids, dtype=int, device="cpu")
+                else:
+                    mesh_lowers = lowers
+                    mesh_uppers = uppers
+                    groups = None
+
+                bvh = wp.Bvh(
+                    wp.array(mesh_lowers, dtype=wp.vec3, device="cpu"),
+                    wp.array(mesh_uppers, dtype=wp.vec3, device="cpu"),
+                    groups=groups,
+                    constructor="sah",
+                    leaf_size=1,
+                )
+                depth, recorded_depth = _host_bvh_depth(bvh)
+
+                if num_groups:
+                    roots = wp.full(num_groups, -1, dtype=int, device="cpu")
+                    wp.launch(bvh_get_group_roots, dim=num_groups, inputs=[bvh.id, roots], device="cpu")
+                    for group, root in enumerate(roots.numpy()):
+                        self.assertGreaterEqual(root, 0)
+                        group_depth, _ = _host_bvh_depth(bvh, root)
+                        self.assertLessEqual(group_depth, 31)
+                        if group == 0:
+                            # Additional groups must not reduce this subtree's depth budget.
+                            self.assertEqual(group_depth, ungrouped_depth)
+                    self.assertEqual(recorded_depth, ungrouped_depth)
+                    if num_groups > 1:
+                        self.assertGreater(depth, ungrouped_depth)
+                    hits = wp.zeros((num_groups, len(mesh_lowers)), dtype=int, device="cpu")
+                    wp.launch(
+                        bvh_query_aabb_groups,
+                        dim=num_groups,
+                        inputs=[bvh.id, wp.vec3(-2.0, -1.0, -1.0), wp.vec3(2.0, 2.0, 2.0), roots, hits],
+                        device="cpu",
+                    )
+                    expected_hits = (np.arange(num_groups)[:, None] == group_ids[None, :]).astype(np.int32)
+                    np.testing.assert_array_equal(hits.numpy(), expected_hits)
+                else:
+                    ungrouped_depth = depth
+                    self.assertEqual(depth, 31)
+                    self.assertEqual(recorded_depth, depth)
+                    hits = wp.zeros(len(mesh_lowers), dtype=int, device="cpu")
+                    wp.launch(
+                        bvh_query_aabb,
+                        dim=1,
+                        inputs=[bvh.id, wp.vec3(-2.0, -1.0, -1.0), wp.vec3(2.0, 2.0, 2.0), hits],
+                        device="cpu",
+                    )
+                    np.testing.assert_array_equal(hits.numpy(), np.ones(len(mesh_lowers), dtype=np.int32))
+
     def test_bvh_codegen_adjoints_with_select(self):
         def kernel_fn(bvh: wp.uint64):
             v = wp.vec3(0.0, 0.0, 0.0)
@@ -1075,7 +1338,7 @@ class TestBvh(unittest.TestCase):
         wp.Kernel(func=kernel_fn)
 
     def test_bvh_new_del(self):
-        # test the scenario in which a bvh is created but not initialized before gc
+        """Delete a BVH that was allocated without initialization."""
         instance = wp.Bvh.__new__(wp.Bvh)
         instance.__del__()
 
@@ -1089,6 +1352,12 @@ class TestBvh(unittest.TestCase):
 
 
 add_function_test(TestBvh, "test_bvh_aabb", test_bvh_query_aabb, devices=devices)
+add_function_test(
+    TestBvh,
+    "test_bvh_construction_cpu_capture_raises",
+    test_bvh_construction_cpu_capture_raises,
+    devices=[d for d in devices if d.is_cpu],
+)
 add_function_test(TestBvh, "test_bvh_ray", test_bvh_query_ray, devices=devices)
 add_function_test(TestBvh, "test_bvh_sphere", test_bvh_query_sphere, devices=devices)
 add_function_test(TestBvh, "test_bvh_capsule", test_bvh_query_capsule, devices=devices)
@@ -1104,10 +1373,26 @@ add_function_test(
 add_function_test(TestBvh, "test_bvh_refit_root_leaves", test_bvh_refit_root_leaves, devices=cuda_devices)
 add_function_test(TestBvh, "test_tile_bvh_query_aabb", test_tile_bvh_query, devices=devices)
 add_function_test(TestBvh, "test_tile_bvh_query_ray", test_tile_bvh_query_ray, devices=devices)
+add_function_test(TestBvh, "test_tile_bvh_query_aabb_dense", test_tile_bvh_query_aabb_dense, devices=cuda_devices)
+add_function_test(TestBvh, "test_tile_bvh_query_ray_dense", test_tile_bvh_query_ray_dense, devices=cuda_devices)
 
-# Tests for new bvh_query_*_tiled() API
+# Compatibility tests for the deprecated bvh_query_*_tiled() aliases.
 add_function_test(TestBvh, "test_bvh_query_aabb_tiled", test_bvh_query_aabb_tiled, devices=devices)
 add_function_test(TestBvh, "test_bvh_query_ray_tiled", test_bvh_query_ray_tiled, devices=devices)
+
+for name, func in (
+    ("test_tile_bvh_query_aabb", test_tile_bvh_query),
+    ("test_tile_bvh_query_ray", test_tile_bvh_query_ray),
+    ("test_bvh_query_aabb_tiled", test_bvh_query_aabb_tiled),
+    ("test_bvh_query_ray_tiled", test_bvh_query_ray_tiled),
+):
+    add_function_test(
+        TestBvh,
+        f"{name}_cpu_blocks",
+        func,
+        devices=["cpu"] if wp.is_cpu_available() else [],
+        enable_cpu_blocks=True,
+    )
 
 add_function_test(TestBvh, "test_capture_bvh_rebuild", test_capture_bvh_rebuild, devices=cuda_devices_with_mempool)
 

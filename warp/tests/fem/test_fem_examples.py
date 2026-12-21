@@ -15,6 +15,8 @@ import tempfile
 import unittest
 from typing import Any
 
+import numpy as np
+
 import warp as wp
 import warp.tests.unittest_utils
 from warp._src.utils import check_p2p
@@ -59,6 +61,14 @@ def add_fem_example_test(
             options = test_options | test_options_cuda
         else:
             options = test_options | test_options_cpu
+
+        # Mark the test as skipped if NLopt is not installed but required
+        nlopt_required = options.pop("nlopt_required", False)
+        if nlopt_required:
+            try:
+                import nlopt  # noqa: PLC0415,F401
+            except ImportError:
+                test.skipTest("Requires NLopt")
 
         # Default any USD output into the gitignored warp/tests/outputs/ directory
         # (mirroring the core example harness) and remove it after a passing run,
@@ -272,6 +282,77 @@ add_fem_example_test(
     name="fem.example_darcy_ls_optimization",
     devices=cuda_devices,
     test_options={"num_iters": 5, "resolution": 25, "headless": True},
+)
+add_fem_example_test(
+    TestFemExamples,
+    name="fem.example_cantilever_topology_optimization",
+    devices=cuda_devices,
+    test_options={
+        "nx": 16,
+        "ny": 6,
+        "nz": 1,
+        "max_evals": 3,
+        "headless": True,
+        "nlopt_required": True,
+    },
+)
+add_fem_example_test(
+    TestFemExamples,
+    name="fem.example_periodic_homogenization",
+    devices=cuda_devices,
+    test_options={"mesh": "adaptive", "resolution": 16, "headless": True},
+)
+
+
+def test_periodic_homogenization_laminate(test, device):
+    """The effective conductivity of a laminate is exact for layers aligned with the mesh."""
+    from warp.examples.fem.example_periodic_homogenization import (  # noqa: PLC0415
+        Example,
+        laminate_effective_conductivity,
+    )
+
+    with wp.ScopedDevice(device):
+        for mesh, degree, resolution in (("grid", 2, 8), ("tri", 1, 8), ("adaptive", 1, 16)):
+            example = Example(
+                quiet=True, mesh=mesh, material="laminate", degree=degree, resolution=resolution, contrast=10.0
+            )
+            example.step()
+            dimension = example.effective_conductivity.shape[0]
+            np.testing.assert_allclose(
+                example.effective_conductivity,
+                laminate_effective_conductivity(dimension, layer_fraction=0.5, contrast=10.0),
+                rtol=1.0e-4,
+                atol=1.0e-4,
+                err_msg=f"Laminate on {mesh}",
+            )
+
+
+def test_periodic_homogenization_fitted(test, device):
+    """On a mesh fitted to the inclusion, quadratic elements match Rayleigh's multipole formula."""
+    from warp.examples.fem.example_periodic_homogenization import (  # noqa: PLC0415
+        Example,
+        rayleigh_effective_conductivity,
+    )
+
+    with wp.ScopedDevice(device):
+        example = Example(quiet=True, mesh="fitted", degree=2, resolution=16, contrast=10.0, radius=0.25)
+        example.step()
+        reference = rayleigh_effective_conductivity(radius=0.25, contrast=10.0)
+        np.testing.assert_allclose(np.diag(example.effective_conductivity), reference, rtol=1.0e-4)
+        test.assertLess(abs(example.effective_conductivity[0, 1]), 1.0e-5)
+
+
+add_function_test(
+    TestFemExamples,
+    "test_fem.example_periodic_homogenization_laminate",
+    test_periodic_homogenization_laminate,
+    devices=cuda_devices,
+)
+add_function_test(
+    TestFemExamples,
+    "test_fem.example_periodic_homogenization_fitted",
+    test_periodic_homogenization_fitted,
+    devices=cuda_devices,
 )
 add_fem_example_test(
     TestFemExamples,

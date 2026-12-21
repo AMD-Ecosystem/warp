@@ -414,9 +414,12 @@ struct CaptureInfo {
     CUstream stream = NULL;  // the main stream where capture begins and ends
     CUcontext context = NULL;  // context where capture was started
     uint64_t id = 0;  // unique capture id from CUDA
+    uint64_t begin_id = 0;  // id when the capture began; ROCm re-keys id on resume, this one stays
     bool external = false;  // whether this is an external capture
     cudaStreamCaptureMode mode = cudaStreamCaptureModeThreadLocal;  // mode used to open the capture (for pause/resume)
     std::vector<FreeInfo> tmp_allocs;  // temporary allocations owned by the graph (e.g., staged array fill values)
+    std::vector<CUstream> forked_streams;  // streams an event wait pulled into this capture (joined back on HIP)
+    std::vector<CUevent> pause_events;  // events of stable-allocation pauses on HIP; released when the capture ends
 };
 
 struct StreamInfo {
@@ -432,6 +435,27 @@ StreamInfo* get_stream_info(CUstream stream);
 // recorded. Works for any stream participating in the capture, including forked
 // streams. Returns NULL for unregistered captures.
 CaptureInfo* find_capture_info(uint64_t capture_id);
+
+// Resources whose release would invalidate a graph capture in progress.
+enum class ReleaseKind {
+    DeviceFree,
+    DeviceFreeAsync,
+    DeviceFreeAsyncUnmapped,  // tolerates memory left unmapped by a graph that never ran
+    PinnedFree,  // not tied to a context
+    Module,
+    Graph,  // not tied to a context, so it outlives a destroyed one
+    GraphExec,
+    TextureObject,
+    SurfaceObject,
+    Array,
+    MipmappedArray,
+};
+
+// Returns false if an immediate release failed.
+bool release_or_defer(ReleaseKind kind, void* context, uint64_t handle);
+
+// Release scratch from wp_alloc_device() used exclusively on stream.
+void free_device_on_stream(void* context, void* ptr, void* stream);
 
 #else
 

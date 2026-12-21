@@ -442,9 +442,9 @@ def test_tile_load_scoped_kernel(A: wp.array2d[float], B: wp.array2d[float]):
 
 
 def test_tile_load_scoped(test, device):
-    """Regression test for 2D shared tiles that are allocated in a function then deallocated when they go out of scope
+    """Test scoped allocation and deallocation of two-dimensional shared tiles.
 
-    Passes if it runs without errors
+    Pass if the kernel runs without errors.
     """
     A = wp.ones((TILE_DIM, TILE_DIM), dtype=float, device=device)
     B = wp.ones((TILE_DIM, TILE_DIM), dtype=float, device=device)
@@ -520,9 +520,45 @@ devices = get_test_devices()
 
 
 class TestTileLoad(unittest.TestCase):
-    pass
+    def test_tile_load_padded_vector_cpu(self):
+        """Load padded vector elements and zero-pad a partial CPU tile."""
+
+        @wp.kernel(module="unique", enable_backward=False)
+        def load_padded(input: wp.array2d[wp.vec3], output: wp.array2d[wp.vec3]):
+            """Copy a shared tile from a byte-strided vector array."""
+            tile = wp.tile_load(input, shape=(8, 9), storage="shared")
+            wp.tile_store(output, tile)
+
+        padded = np.arange(5 * 7 * 4, dtype=np.float32).reshape(5, 7, 4)
+        source = wp.array(
+            ptr=padded.ctypes.data,
+            shape=(5, 7),
+            strides=padded.strides[:2],
+            dtype=wp.vec3,
+            device="cpu",
+            copy=False,
+        )
+        output = wp.empty((8, 9), dtype=wp.vec3, device="cpu")
+        wp.launch_tiled(load_padded, dim=1, inputs=[source, output], block_dim=1, device="cpu")
+        expected = np.zeros((8, 9, 3), dtype=np.float32)
+        expected[:5, :7] = padded[:, :, :3]
+        np.testing.assert_array_equal(output.numpy(), expected)
 
 
+add_function_test(
+    TestTileLoad,
+    "test_tile_load_2d_cpu_blocks",
+    test_tile_load(tile_load_2d_kernel, 2),
+    devices=get_cpu_test_devices(),
+    enable_cpu_blocks=True,
+)
+add_function_test(
+    TestTileLoad,
+    "test_tile_load_scoped_cpu_blocks",
+    test_tile_load_scoped,
+    devices=get_cpu_test_devices(),
+    enable_cpu_blocks=True,
+)
 add_function_test(
     TestTileLoad,
     "test_tile_load_1d_sliced_scalar",

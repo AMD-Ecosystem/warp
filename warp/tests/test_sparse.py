@@ -1,8 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2023 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
+import io
 import sys
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -11,6 +14,7 @@ from warp.sparse import (
     BSR_STATUS_ROW_CAPACITY_EXCEEDED,
     BSR_STATUS_SUCCESS,
     BsrMatrix,
+    BsrTripletMap,
     bsr_assign,
     bsr_axpy,
     bsr_axpy_work_arrays,
@@ -24,6 +28,7 @@ from warp.sparse import (
     bsr_mm_work_arrays,
     bsr_mv,
     bsr_scale,
+    bsr_set_from_mapped_values,
     bsr_set_from_triplets,
     bsr_set_transpose,
     bsr_set_zero,
@@ -196,6 +201,188 @@ def test_bsr_from_triplets(test, device):
         bsr_set_from_triplets(bsr, rows, cols, vals)
 
 
+def test_bsr_mapped_triplets(test, device):
+    rows = wp.array([0, 0, 0, 1, 1, 1], dtype=int, device=device)
+    columns = wp.array([0, 1, 1, 0, 0, 1], dtype=int, device=device)
+    initial = wp.array([0.0, 2.0, 3.0, 4.0, 5.0, 6.0], dtype=float, device=device)
+    updated = wp.array([2.0, 1.0, 4.0, 3.0, 6.0, 5.0], dtype=float, device=device)
+
+    matrix = bsr_zeros(2, 2, float, device=device)
+    mapping = bsr_set_from_triplets(matrix, rows, columns, initial, prune_numerical_zeros=False, build_mapping=True)
+    test.assertEqual(matrix.values.shape[0], rows.shape[0])
+    test.assertIsNotNone(mapping)
+    test.assertEqual(mapping.triplet_count, 6)
+    # Building the map does not synchronize; nnz remains the triplet count upper bound
+    test.assertEqual(matrix.nnz, 6)
+    assert_np_equal(mapping._triplet_blocks.numpy(), np.array([0, 1, 1, 2, 2, 3]))
+    assert_np_equal(mapping._triplet_indices.numpy(), np.array([0, 1, 2, 3, 4, 5]))
+    assert_np_equal(mapping._block_ends.numpy()[:4], np.array([1, 3, 5, 6]))
+
+    expected = np.array([[2.0, 5.0], [9.0, 5.0]])
+    for reduction in ("gather", "atomic"):
+        bsr_set_from_mapped_values(matrix, mapping, updated, reduction=reduction)
+        np.testing.assert_allclose(_bsr_to_dense(matrix), expected)
+
+    # Tighten the launch bound; the map stays valid
+    test.assertEqual(matrix.nnz_sync(), 4)
+    for reduction in ("gather", "atomic"):
+        bsr_set_from_mapped_values(matrix, mapping, updated, reduction=reduction)
+        np.testing.assert_allclose(_bsr_to_dense(matrix), expected)
+
+    # Atomic updates clear active blocks only, preserving unused allocation capacity.
+    matrix.values[matrix.nnz :].fill_(123.0)
+    bsr_set_from_mapped_values(matrix, mapping, updated, reduction="atomic")
+    np.testing.assert_allclose(_bsr_to_dense(matrix), expected)
+    assert_np_equal(matrix.values.numpy()[matrix.nnz :], np.full(matrix.values.shape[0] - matrix.nnz, 123.0))
+
+    # Discarded triplets are mapped to -1 and ignored by both reductions
+    dropped_rows = wp.array([0, -1, 1, 5], dtype=int, device=device)
+    dropped_columns = wp.array([0, 0, 1, 0], dtype=int, device=device)
+    dropped_matrix = bsr_zeros(2, 2, float, device=device)
+    dropped_mapping = bsr_set_from_triplets(
+        dropped_matrix, dropped_rows, dropped_columns, prune_numerical_zeros=False, build_mapping=True
+    )
+    assert_np_equal(dropped_mapping._triplet_blocks.numpy(), np.array([0, -1, 1, -1]))
+    dropped_values = wp.array([7.0, 11.0, 13.0, 17.0], dtype=float, device=device)
+    for reduction in ("gather", "atomic"):
+        bsr_set_from_mapped_values(dropped_matrix, dropped_mapping, dropped_values, reduction=reduction)
+        np.testing.assert_allclose(_bsr_to_dense(dropped_matrix), np.array([[7.0, 0.0], [0.0, 13.0]]))
+
+    empty = wp.empty(shape=(0,), dtype=int, device=device)
+    empty_matrix = bsr_zeros(2, 2, float, device=device)
+    empty_mapping = bsr_set_from_triplets(empty_matrix, empty, empty, prune_numerical_zeros=False, build_mapping=True)
+    test.assertEqual(empty_mapping.triplet_count, 0)
+    bsr_set_from_mapped_values(empty_matrix, empty_mapping, wp.empty(shape=(0,), dtype=float, device=device))
+    np.testing.assert_allclose(_bsr_to_dense(empty_matrix), np.zeros((2, 2)))
+
+    # Preallocated mapping, built in place and returned
+    preallocated = BsrTripletMap(capacity=8, device=device)
+    test.assertEqual((preallocated.triplet_count, preallocated.capacity), (0, 8))
+    with test.assertRaisesRegex(ValueError, "has not been built"):
+        bsr_set_from_mapped_values(matrix, preallocated, updated)
+    prealloc_matrix = bsr_zeros(2, 2, float, device=device)
+    built = bsr_set_from_triplets(
+        prealloc_matrix, rows, columns, initial, prune_numerical_zeros=False, build_mapping=preallocated
+    )
+    test.assertIs(built, preallocated)
+    test.assertEqual((preallocated.triplet_count, preallocated.capacity), (6, 8))
+    storage_ptrs = (
+        preallocated._triplet_blocks.ptr,
+        preallocated._block_ends.ptr,
+        preallocated._triplet_indices.ptr,
+    )
+    bsr_set_from_mapped_values(prealloc_matrix, preallocated, updated)
+    np.testing.assert_allclose(_bsr_to_dense(prealloc_matrix), expected)
+
+    # Rebuilding in place for other triplets reuses the storage
+    bsr_set_from_triplets(
+        prealloc_matrix, dropped_rows, dropped_columns, prune_numerical_zeros=False, build_mapping=preallocated
+    )
+    test.assertEqual((preallocated.triplet_count, preallocated.capacity), (4, 8))
+    test.assertEqual(
+        (preallocated._triplet_blocks.ptr, preallocated._block_ends.ptr, preallocated._triplet_indices.ptr),
+        storage_ptrs,
+    )
+    assert_np_equal(preallocated._triplet_blocks.numpy(), np.array([0, -1, 1, -1]))
+    bsr_set_from_mapped_values(prealloc_matrix, preallocated, dropped_values)
+    np.testing.assert_allclose(_bsr_to_dense(prealloc_matrix), np.array([[7.0, 0.0], [0.0, 13.0]]))
+
+    # Insufficient capacity grows the storage
+    small = BsrTripletMap(capacity=2, device=device)
+    bsr_set_from_triplets(prealloc_matrix, rows, columns, initial, prune_numerical_zeros=False, build_mapping=small)
+    test.assertEqual((small.triplet_count, small.capacity), (6, 6))
+    bsr_set_from_mapped_values(prealloc_matrix, small, updated)
+    np.testing.assert_allclose(_bsr_to_dense(prealloc_matrix), expected)
+
+    with test.assertRaises(TypeError):
+        bsr_set_from_triplets(matrix, rows, columns, initial, prune_numerical_zeros=False, build_mapping="yes")
+    if not device.is_cpu:
+        with test.assertRaisesRegex(ValueError, "same device"):
+            bsr_set_from_triplets(
+                matrix, rows, columns, initial, prune_numerical_zeros=False, build_mapping=BsrTripletMap(device="cpu")
+            )
+
+    if device.is_cuda:
+        # Building the map is capturable
+        captured_matrix = bsr_zeros(2, 2, float, device=device, nnz_capacity=rows.shape[0])
+        with wp.ScopedCapture(device=device, force_module_load=False) as capture:
+            captured_mapping = bsr_set_from_triplets(
+                captured_matrix, rows, columns, initial, prune_numerical_zeros=False, build_mapping=True
+            )
+            bsr_set_from_mapped_values(captured_matrix, captured_mapping, updated, reduction="gather")
+        wp.capture_launch(capture.graph)
+        np.testing.assert_allclose(_bsr_to_dense(captured_matrix), expected)
+        assert_np_equal(captured_mapping._triplet_blocks.numpy(), mapping._triplet_blocks.numpy())
+        # Release graph-owned map storage before destroying the graph. The matrix
+        # capacity was allocated outside capture and remains valid independently.
+        del captured_mapping
+        del capture
+
+        # With storage preallocated outside of the capture, the map is not owned by the graph
+        captured_matrix = bsr_zeros(2, 2, float, device=device, nnz_capacity=rows.shape[0])
+        persistent = BsrTripletMap(capacity=rows.shape[0], device=device)
+        bsr_set_from_triplets(
+            captured_matrix, dropped_rows, dropped_columns, prune_numerical_zeros=False, build_mapping=persistent
+        )
+        persistent_ptrs = (
+            persistent._triplet_blocks.ptr,
+            persistent._block_ends.ptr,
+            persistent._triplet_indices.ptr,
+        )
+        with wp.ScopedCapture(device=device, force_module_load=False) as capture:
+            bsr_set_from_triplets(
+                captured_matrix, rows, columns, initial, prune_numerical_zeros=False, build_mapping=persistent
+            )
+        wp.capture_launch(capture.graph)
+        del capture
+        test.assertEqual(
+            (persistent._triplet_blocks.ptr, persistent._block_ends.ptr, persistent._triplet_indices.ptr),
+            persistent_ptrs,
+        )
+        bsr_set_from_mapped_values(captured_matrix, persistent, updated)
+        np.testing.assert_allclose(_bsr_to_dense(captured_matrix), expected)
+
+    block_type = wp.types.matrix(shape=(2, 2), dtype=float)
+    block_values = wp.array(
+        np.arange(24, dtype=np.float32).reshape(6, 2, 2),
+        dtype=float,
+        device=device,
+    )
+    block_matrix = bsr_zeros(2, 2, block_type, device=device)
+    block_mapping = bsr_set_from_triplets(
+        block_matrix, rows, columns, block_values, prune_numerical_zeros=False, build_mapping=True
+    )
+    expected_blocks = _triplets_to_dense((4, 4), rows, columns, block_values)
+    for reduction in ("gather", "atomic"):
+        bsr_set_from_mapped_values(block_matrix, block_mapping, block_values, reduction=reduction)
+        np.testing.assert_allclose(_bsr_to_dense(block_matrix), expected_blocks)
+
+    strided_values = wp.array(np.arange(12, dtype=np.float32), dtype=float, device=device)[::2]
+    with test.assertRaisesRegex(ValueError, "must be contiguous"):
+        bsr_set_from_mapped_values(matrix, mapping, strided_values)
+    with test.assertRaisesRegex(ValueError, "must be contiguous"):
+        bsr_set_from_triplets(
+            matrix,
+            rows,
+            columns,
+            strided_values,
+            prune_numerical_zeros=False,
+        )
+
+    topology_only = bsr_zeros(2, 2, float, device=device)
+    topology_mapping = bsr_set_from_triplets(
+        topology_only, rows, columns, prune_numerical_zeros=False, build_mapping=True
+    )
+    bsr_set_from_mapped_values(topology_only, topology_mapping, updated)
+    np.testing.assert_allclose(_bsr_to_dense(topology_only), expected)
+
+    with test.assertRaisesRegex(ValueError, "requires topology"):
+        bsr_set_from_triplets(matrix, rows, columns, initial, topology="masked", build_mapping=True)
+
+    with test.assertRaisesRegex(ValueError, "requires prune_numerical_zeros=False"):
+        bsr_set_from_triplets(matrix, rows, columns, initial, build_mapping=True)
+
+
 def test_bsr_from_triplets_prune_numerical_zeros(test, device):
     rows = wp.array([1, 0, 2, 3], dtype=int)
     cols = wp.array([0, 1, 2, 3], dtype=int)
@@ -220,6 +407,122 @@ def test_bsr_from_triplets_prune_numerical_zeros(test, device):
         prune_numerical_zeros=True,
     )
     assert A.nnz_sync() == 0
+
+
+def test_bsr_from_triplets_packed_key_boundaries(test, device):
+    """Keep maximum valid coordinates ahead of every pruned triplet key."""
+    for nrow, ncol in ((1, 1), (4, 4), (3, 5)):
+        max_row = nrow - 1
+        max_col = ncol - 1
+        rows = wp.array(
+            [max_row, -1, max_row, nrow, max_row, 0, max_row, max_row, -7, max_row, max_row],
+            dtype=int,
+            device=device,
+        )
+        columns = wp.array(
+            [max_col, max_col, -1, max_col, ncol, 0, max_col, max_col, max_col, -3, max_col],
+            dtype=int,
+            device=device,
+        )
+        values = wp.array([1.0, 7.0, 8.0, 9.0, 10.0, 11.0, 2.0, 0.0, 13.0, 14.0, 32.0], dtype=float, device=device)
+        count = wp.array([10], dtype=int, device=device)
+
+        # The final duplicate is outside ``count``. Negative, out-of-range,
+        # and numerical-zero triplets must not split the max-coordinate run.
+        expected = np.zeros((nrow, ncol))
+        expected[0, 0] += 11.0
+        expected[max_row, max_col] += 3.0
+        expected_nnz = 1 if (nrow, ncol) == (1, 1) else 2
+        compact = bsr_zeros(nrow, ncol, float, device=device)
+        bsr_set_from_triplets(compact, rows, columns, values, count=count, prune_numerical_zeros=True)
+        test.assertEqual(compact.nnz_sync(), expected_nnz)
+        np.testing.assert_allclose(_bsr_to_dense(compact), expected)
+
+        padded = bsr_zeros(nrow, ncol, float, device=device, row_capacity=2)
+        bsr_set_from_triplets(padded, rows, columns, values, count=count, prune_numerical_zeros=True, topology="padded")
+        test.assertEqual(padded.status_sync(), BSR_STATUS_SUCCESS)
+        np.testing.assert_allclose(_bsr_to_dense(padded), expected)
+
+        # A topology mask admits only the maximum coordinate; the otherwise
+        # valid (0, 0) triplet is rejected before its key is encoded.
+        masked = bsr_zeros(nrow, ncol, float, device=device)
+        bsr_set_from_triplets(
+            masked,
+            wp.array([max_row], dtype=int, device=device),
+            wp.array([max_col], dtype=int, device=device),
+            values=None,
+        )
+        bsr_set_from_triplets(masked, rows, columns, values, count=count, prune_numerical_zeros=True, topology="masked")
+        test.assertEqual(masked.nnz_sync(), 1)
+        np.testing.assert_array_equal(masked.columns.numpy()[:1], np.array([max_col]))
+        np.testing.assert_allclose(masked.values.numpy()[:1], np.array([14.0 if (nrow, ncol) == (1, 1) else 3.0]))
+
+    # Empty dimensions retain no keys even with non-empty, otherwise positive
+    # triplet input.
+    for nrow, ncol in ((0, 3), (3, 0), (0, 0)):
+        matrix = bsr_zeros(nrow, ncol, float, device=device)
+        bsr_set_from_triplets(
+            matrix,
+            wp.array([0], dtype=int, device=device),
+            wp.array([0], dtype=int, device=device),
+            wp.array([1.0], dtype=float, device=device),
+        )
+        test.assertEqual(matrix.nnz_sync(), 0)
+        np.testing.assert_array_equal(matrix.offsets.numpy(), np.zeros(nrow + 1, dtype=np.int32))
+
+
+def test_bsr_stale_compact_tail(test, device):
+    """Verify stale compact tails and their exclusion from BSR copies."""
+    rows = wp.array([0, 0, 1, 1], dtype=int, device=device)
+    columns = wp.array([0, 0, 1, 1], dtype=int, device=device)
+    values = wp.array([1.0, 2.0, 3.0, 4.0], dtype=float, device=device)
+
+    # Duplicate coordinates reduce four input blocks to two active blocks.
+    matrix = bsr_from_triplets(2, 2, rows, columns, values)
+
+    # nnz stays at the input count until synchronization, so tail row indices are -1.
+    test.assertEqual(matrix.nnz, rows.shape[0])
+    np.testing.assert_array_equal(matrix.offsets.numpy(), np.array([0, 1, 2]))
+    np.testing.assert_array_equal(matrix.uncompress_rows().numpy(), np.array([0, 1, -1, -1]))
+
+    # Copy before synchronizing to exercise the stale host-side upper bound.
+    copied = bsr_copy(matrix, scalar_type=wp.float64)
+
+    # Synchronization updates nnz but leaves the overallocated backing arrays intact.
+    test.assertEqual(matrix.nnz_sync(), 2)
+    test.assertEqual(matrix.columns.size, rows.shape[0])
+    test.assertEqual(matrix.values.size, rows.shape[0])
+    np.testing.assert_array_equal(matrix.columns[: matrix.nnz].numpy(), np.array([0, 1]))
+    np.testing.assert_allclose(matrix.values[: matrix.nnz].numpy(), np.array([3.0, 7.0]))
+
+    # The copy excludes stale tail slots and keeps the accumulated values.
+    test.assertEqual(copied.nnz_sync(), 2)
+    np.testing.assert_array_equal(copied.columns[: copied.nnz].numpy(), np.array([0, 1]))
+    np.testing.assert_allclose(copied.values[: copied.nnz].numpy(), np.array([3.0, 7.0]))
+
+
+def test_bsr_nnz_sync_transfer(test, device):
+    """Verify nnz transfers are synchronous, lazy, and reuse their staging resources."""
+    rows = wp.array([0, 0, 1], dtype=int, device=device)
+    columns = wp.array([0, 0, 1], dtype=int, device=device)
+    values = wp.array([1.0, 2.0, 3.0], dtype=float, device=device)
+    matrix = bsr_from_triplets(2, 2, rows, columns, values)
+
+    test.assertFalse(hasattr(matrix, "_nnz_sync_transfer"))
+
+    test.assertEqual(matrix.nnz_sync(), 2)
+    transfer = matrix._nnz_sync_transfer
+
+    bsr_set_from_triplets(
+        matrix,
+        rows=wp.array([0], dtype=int, device=device),
+        columns=wp.array([1], dtype=int, device=device),
+        values=wp.array([4.0], dtype=float, device=device),
+    )
+
+    test.assertIs(matrix._nnz_sync_transfer, transfer)
+    test.assertEqual(matrix.nnz_sync(), 1)
+    test.assertIs(matrix._nnz_sync_transfer, transfer)
 
 
 def test_bsr_gapped_layout(test, device):
@@ -453,6 +756,26 @@ def test_bsr_compress_gradient(test, device):
     assert_np_equal(padded_vals.grad.numpy(), np.array([1.0, 0.0, 1.0, 0.0]))
 
 
+def test_bsr_compress_structure_only(test, device):
+    values_np = np.arange(36, dtype=np.float32).reshape(4, 3, 3)
+    matrix = bsr_zeros(1, 3, wp.mat33, device=device)
+    matrix.nnz = 4
+    matrix.offsets = wp.array([0, 4], dtype=int, device=device)
+    matrix.row_counts = wp.array([4], dtype=int, device=device)
+    matrix.columns = wp.array([1, 0, 1, 2], dtype=int, device=device)
+    matrix.values = wp.array(values_np, dtype=wp.mat33, device=device)
+    values_ptr = matrix.values.ptr
+
+    bsr_compress(matrix, structure_only=True)
+
+    test.assertEqual(matrix.nnz_sync(), 3)
+    test.assertIsNone(matrix.row_counts)
+    test.assertEqual(matrix.values.ptr, values_ptr)
+    np.testing.assert_array_equal(matrix.offsets.numpy(), np.array([0, 3]))
+    np.testing.assert_array_equal(matrix.columns.numpy()[:3], np.array([0, 1, 2]))
+    np.testing.assert_array_equal(matrix.values.numpy(), values_np)
+
+
 def test_bsr_get_set_diag(test, device):
     rng = np.random.default_rng(123)
 
@@ -601,8 +924,9 @@ def make_test_bsr_transpose(block_shape, scalar_type):
     def test_bsr_transpose(test, device):
         rng = np.random.default_rng(123)
 
-        nrow = 4
-        ncol = 5
+        # Keep the matrix rectangular, with both dimensions crossing a power-of-two boundary.
+        nrow = 65
+        ncol = 67
         nnz = 6
 
         rows = wp.array([0, 1, 2, 3, 2, 1], dtype=int, device=device)
@@ -615,10 +939,16 @@ def make_test_bsr_transpose(block_shape, scalar_type):
         bsr_set_from_triplets(bsr, rows, cols, vals)
         ref = 2.0 * np.transpose(_bsr_to_dense(bsr))
 
-        bsr_transposed = (2.0 * bsr).transpose().eval()
+        bsr.values.requires_grad = True
+        with wp.Tape() as tape:
+            bsr_transposed = (2.0 * bsr).transpose().eval()
 
         res = _bsr_to_dense(bsr_transposed)
         assert_np_equal(res, ref, 0.0001)
+
+        seed = wp.array(np.ones_like(bsr_transposed.values.numpy()), dtype=bsr_transposed.values.dtype, device=device)
+        tape.backward(grads={bsr_transposed.values: seed})
+        assert_np_equal(bsr.values.grad.numpy(), np.full_like(bsr.values.numpy(), 2.0))
 
         if block_shape[0] != block_shape[-1]:
             # test incompatible block shape
@@ -641,7 +971,121 @@ def make_test_bsr_transpose(block_shape, scalar_type):
         bsr_set_transpose(bsr_transposed, bsr, topology="masked")
         assert _bsr_pruned(bsr_transposed).nnz_sync() == 2
 
+        if block_shape == (1, 1):
+            diagonal = np.arange(1, nrow + 1, dtype=np.float32)
+            aliased = bsr_diag(wp.array(diagonal, dtype=scalar_type, device=device))
+            bsr_set_transpose(aliased, 2.0 * aliased)
+            test.assertEqual(aliased.nnz_sync(), nrow)
+            assert_np_equal(aliased.values.numpy(), 2.0 * diagonal)
+
     return test_bsr_transpose
+
+
+def make_test_bsr_transpose_rebuild(block_shape, scalar_type):
+    def test_bsr_transpose_rebuild(test, device):
+        rng = np.random.default_rng(17)  # Fixed seed makes topology changes reproducible.
+        # Exercise a long output row and rectangular index ranges just above powers of two.
+        nrow, ncol = 1025, 257
+        block_type = wp.types.matrix(shape=block_shape, dtype=scalar_type)
+        transpose_type = wp.types.matrix(shape=block_shape[::-1], dtype=scalar_type)
+        numpy_type = wp.dtype_to_numpy(scalar_type)
+        capacity = nrow * 16
+
+        for padded in (False, True):
+            with test.subTest(padded=padded), wp.ScopedDevice(device):
+                src = bsr_zeros(nrow, ncol, block_type, row_capacity=16 if padded else None)
+                src.notify_nnz_changed(nnz=capacity)
+                dest = bsr_zeros(ncol, nrow, transpose_type)
+                bsr_set_transpose(dest, src)
+                graph = None
+                if wp.get_device(device).is_cuda:
+                    with wp.ScopedCapture(force_module_load=False) as capture:
+                        bsr_set_transpose(dest, src)
+                    graph = capture.graph
+
+                # Vary concentrated row lengths around powers of two during graph replay.
+                boundary_counts = (31, 32, 33, 255, 256, 257, 511, 512, 513, 1023, 1024, nrow)
+                # The non-boundary counts are arbitrary occupancies: grow, empty, then
+                # shrink the captured topology to detect stale entries and padding reads.
+                for count in (1, 600, 0, *boundary_counts, 120):
+                    positions = (
+                        np.arange(count) * ncol
+                        if count in boundary_counts
+                        else np.sort(rng.choice(nrow * ncol, count, replace=False))
+                    )
+                    rows, columns = np.divmod(positions, ncol)
+                    counts = np.bincount(rows, minlength=nrow).astype(np.int32)
+                    offsets = np.concatenate(([0], np.cumsum(counts))).astype(np.int32)
+                    column_storage = np.full(capacity, -1, dtype=np.int32)
+                    values = rng.standard_normal((count, *block_shape)).astype(numpy_type)
+                    if count:
+                        values[0] = -0.0
+                    value_storage = np.full((capacity, *block_shape), np.nan, dtype=numpy_type)
+                    for row in range(nrow):
+                        begin, end = offsets[row : row + 2]
+                        start = row * 16 if padded else begin
+                        column_storage[start : start + end - begin] = columns[begin:end]
+                        value_storage[start : start + end - begin] = values[begin:end]
+                    if padded:
+                        wp.copy(src.row_counts, wp.array(counts, dtype=int))
+                    else:
+                        wp.copy(src.offsets, wp.array(offsets, dtype=int))
+                    wp.copy(src.columns, wp.array(column_storage, dtype=int))
+                    wp.copy(src.values, wp.array(value_storage, dtype=block_type))
+                    if graph is None:
+                        bsr_set_transpose(dest, src)
+                    else:
+                        wp.capture_launch(graph)
+
+                    order = np.lexsort((rows, columns))
+                    expected_offsets = np.concatenate(([0], np.cumsum(np.bincount(columns, minlength=ncol))))
+                    assert_np_equal(dest.offsets.numpy(), expected_offsets.astype(np.int32))
+                    assert_np_equal(dest.columns.numpy()[:count], rows[order].astype(np.int32))
+                    expected_values = values[order].transpose(0, 2, 1).copy()
+                    test.assertEqual(dest.values.numpy()[:count].tobytes(), expected_values.tobytes())
+                    test.assertEqual(dest.nnz_sync(), count)
+
+    return test_bsr_transpose_rebuild
+
+
+def test_bsr_transpose_padded_column_bounds(test, device):
+    # Padding between active rows must sort after the largest valid column,
+    # including when the destination row count is a power of two.
+    with wp.ScopedDevice(device):
+        for ncol in (1, 2, 3, 31, 32, 33, 63, 64, 65, 255, 256, 257):
+            with test.subTest(ncol=ncol):
+                nrow, row_capacity = 5, 3
+                src = bsr_zeros(nrow, ncol, float, row_capacity=row_capacity)
+                src.notify_nnz_changed(nnz=nrow * row_capacity)
+                src.row_counts.fill_(1)
+                columns = np.full(nrow * row_capacity, -1, dtype=np.int32)
+                columns[::row_capacity] = ncol - 1
+                values = np.full(nrow * row_capacity, np.nan, dtype=np.float32)
+                values[::row_capacity] = [-0.0, 1.0, -2.0, 3.0, -4.0]
+                wp.copy(src.columns, wp.array(columns, dtype=int))
+                wp.copy(src.values, wp.array(values, dtype=float))
+                dest = bsr_zeros(ncol, nrow, float)
+                bsr_set_transpose(dest, src)
+                graph = None
+                if wp.get_device(device).is_cuda:
+                    with wp.ScopedCapture(force_module_load=False) as capture:
+                        bsr_set_transpose(dest, src)
+                    graph = capture.graph
+                for alternating in (False, True):
+                    if alternating:
+                        columns[:: 2 * row_capacity] = 0
+                    wp.copy(src.columns, wp.array(columns, dtype=int))
+                    if graph is None:
+                        bsr_set_transpose(dest, src)
+                    else:
+                        wp.capture_launch(graph)
+                    active_columns = columns[::row_capacity]
+                    order = np.argsort(active_columns, kind="stable")
+                    offsets = np.concatenate(([0], np.cumsum(np.bincount(active_columns, minlength=ncol))))
+                    assert_np_equal(dest.offsets.numpy(), offsets.astype(np.int32))
+                    assert_np_equal(dest.columns.numpy()[:nrow], order.astype(np.int32))
+                    test.assertEqual(dest.values.numpy()[:nrow].tobytes(), values[::row_capacity][order].tobytes())
+                    test.assertEqual(dest.nnz_sync(), nrow)
 
 
 def make_test_bsr_axpy(block_shape, scalar_type):
@@ -875,7 +1319,7 @@ def make_test_bsr_mv(block_shape, scalar_type):
 
 def make_test_bsr_multiply_deep(block_shape, scalar_type):
     def test_bsr_multiply_deep(test, device):
-        """Test BSR matrix multiplication with deep matrices (many columns > 256)"""
+        """Test BSR matrix multiplication with deep matrices (many columns > 256)."""
         rng = np.random.default_rng(123)
 
         # Generate a dense matrix with few rows and many columns (> 256)
@@ -932,8 +1376,92 @@ def make_test_bsr_multiply_deep(block_shape, scalar_type):
     return test_bsr_multiply_deep
 
 
+def _make_dense_bsr(nrow, ncol, block_shape, rng, device):
+    rows, cols = np.meshgrid(np.arange(nrow), np.arange(ncol), indexing="ij")
+    values = rng.random(size=(nrow * ncol, block_shape[0], block_shape[1]))
+    return bsr_from_triplets(
+        nrow,
+        ncol,
+        wp.array(rows.flatten(), dtype=int, device=device),
+        wp.array(cols.flatten(), dtype=int, device=device),
+        wp.array(values, dtype=wp.float64, device=device),
+    )
+
+
+def make_test_bsr_mv_tile_size(block_shape):
+    def test_bsr_mv_tile_size(test, device):
+        """Test that bsr_mv honors positive tile sizes on a device that runs full tiles.
+
+        Every row holds 80 blocks, so all lanes of a 64-wide tile have work.
+        """
+        rng = np.random.default_rng(123)
+
+        A = _make_dense_bsr(6, 80, block_shape, rng, device)
+        A_dense = _bsr_to_dense(A)
+
+        x_np = rng.random(size=80 * block_shape[1])
+        y0_np = rng.random(size=6 * block_shape[0])
+        x = wp.array(x_np, dtype=wp.float64, device=device)
+
+        y = wp.array(y0_np, dtype=wp.float64, device=device)
+        bsr_mv(A, x, y, alpha=2.0, beta=0.5, tile_size=32)
+        assert_np_equal(y.numpy(), 2.0 * A_dense @ x_np + 0.5 * y0_np, tol=1.0e-10)
+
+        y = wp.array(y0_np, dtype=wp.float64, device=device)
+        bsr_mv(A, x, y, alpha=2.0, beta=0.0, tile_size=64)
+        assert_np_equal(y.numpy(), 2.0 * A_dense @ x_np, tol=1.0e-10)
+
+        y = bsr_mv(A, x, tile_size=64)
+        assert_np_equal(y.numpy(), A_dense @ x_np, tol=1.0e-10)
+
+        y = wp.array(y0_np, dtype=wp.float64, device=device)
+        bsr_mv(A, x, y, alpha=2.0, beta=0.5, tile_size=1)
+        assert_np_equal(y.numpy(), 2.0 * A_dense @ x_np + 0.5 * y0_np, tol=1.0e-10)
+
+    return test_bsr_mv_tile_size
+
+
+def make_test_bsr_mm_tile_size(block_shape):
+    def test_bsr_mm_tile_size(test, device):
+        """Test that bsr_mm honors positive tile sizes on a device that runs full tiles, for every result topology.
+
+        Every row of ``x`` holds 80 blocks, so all lanes of a 64-wide tile have work.
+        """
+        rng = np.random.default_rng(123)
+
+        x = _make_dense_bsr(4, 80, block_shape, rng, device)
+        y = _make_dense_bsr(80, 3, block_shape[::-1], rng, device)
+        xy_dense = _bsr_to_dense(x) @ _bsr_to_dense(y)
+        z_block_type = wp.types.matrix(shape=(block_shape[0], block_shape[0]), dtype=wp.float64)
+
+        z = bsr_from_triplets(
+            4,
+            3,
+            wp.array([0, 1, 3], dtype=int, device=device),
+            wp.array([2, 0, 1], dtype=int, device=device),
+            wp.array(rng.random(size=(3, block_shape[0], block_shape[0])), dtype=wp.float64, device=device),
+        )
+        z0_dense = _bsr_to_dense(z)
+        bsr_mm(x, y, z, alpha=2.0, beta=0.5, tile_size=32)
+        assert_np_equal(_bsr_to_dense(z), 2.0 * xy_dense + 0.5 * z0_dense, tol=1.0e-10)
+
+        z = bsr_mm(x, y, tile_size=64)
+        assert_np_equal(_bsr_to_dense(z), xy_dense, tol=1.0e-10)
+
+        z = bsr_diag(rows_of_blocks=4, cols_of_blocks=3, block_type=z_block_type, device=device)
+        bsr_mm(x, y, z, topology="masked", tile_size=64)
+        diag_mask = np.kron(np.eye(4, 3), np.ones((block_shape[0], block_shape[0])))
+        assert_np_equal(_bsr_to_dense(z), diag_mask * xy_dense, tol=1.0e-10)
+
+        z = bsr_zeros(4, 3, z_block_type, device=device, row_capacity=3)
+        bsr_mm(x, y, z, topology="padded", tile_size=64)
+        assert_np_equal(_bsr_to_dense(z), xy_dense, tol=1.0e-10)
+
+    return test_bsr_mm_tile_size
+
+
 def test_bsr_mm_max_new_nnz(test, device):
-    """Test that BSR matrix multiplication with max_new_nnz works"""
+    """Test BSR matrix multiplication with ``max_new_nnz``."""
     A = bsr_from_triplets(
         2,
         2,
@@ -973,7 +1501,7 @@ def test_bsr_mm_max_new_nnz(test, device):
 
 
 def test_capturability(test, device):
-    """Test that BSR operations are graph-capturable"""
+    """Test graph capture of BSR operations."""
 
     N = 5
     M = 3
@@ -1073,6 +1601,72 @@ def test_bsr_compress_trailing_capacity_capturability(test, device):
             _assert_bsr_ignores_trailing_capacity(test, matrix)
 
 
+def test_bsr_compress_out_of_range_columns(test, device):
+    """Test that BSR compression drops negative and out-of-range columns."""
+
+    rng = np.random.default_rng(2162)
+    int32_max = np.iinfo(np.int32).max
+    invalid_columns = np.array([-1, -5, 0, 1, int32_max], dtype=np.int32)
+
+    # (row lengths, block shape): short rows exercise the CUDA serial kernel, longer rows and
+    # larger blocks the shared-memory kernel, and one very long distinct-column row its global fallback.
+    cases = (
+        ([3, 4, 2, 5], (1, 1)),
+        ([40, 25, 33], (1, 1)),
+        ([6, 7, 5, 8], (3, 3)),
+        ([600] + [1] * 63, (2, 2)),
+    )
+
+    for row_lengths, block_shape in cases:
+        nrow = len(row_lengths)
+        ncol = 700 if row_lengths[0] == 600 else 9
+        invalid_columns[2:4] = (ncol, ncol + 3)
+
+        offsets = np.concatenate(([0], np.cumsum(row_lengths))).astype(np.int32)
+        nnz = int(offsets[-1])
+        if row_lengths[0] == 600:
+            columns = np.concatenate([rng.permutation(ncol)[:600]] + [rng.integers(0, ncol, 1) for _ in range(63)])
+        else:
+            columns = rng.integers(0, ncol, nnz)
+        columns = columns.astype(np.int32)
+        invalid = rng.random(nnz) < 0.3
+        columns[invalid] = rng.choice(invalid_columns, int(invalid.sum()))
+        columns[0] = ncol
+        columns[-1] = int32_max
+
+        values = rng.uniform(1.0, 2.0, size=(nnz, *block_shape))
+
+        expected = np.zeros((nrow, ncol, *block_shape))
+        for row in range(nrow):
+            for block in range(offsets[row], offsets[row + 1]):
+                col = columns[block]
+                if 0 <= col < ncol:
+                    expected[row, col] += values[block]
+        expected = expected.transpose(0, 2, 1, 3).reshape(nrow * block_shape[0], ncol * block_shape[1])
+
+        for scalar_type in (wp.float32, wp.float64):
+            block_type = scalar_type if block_shape == (1, 1) else wp.types.matrix(shape=block_shape, dtype=scalar_type)
+            for inplace in (False, True):
+                with test.subTest(
+                    row_lengths=row_lengths[:4], block_shape=block_shape, dtype=scalar_type, inplace=inplace
+                ):
+                    A = bsr_zeros(nrow, ncol, block_type, device=device)
+                    A.nnz = nnz
+                    A.offsets = wp.array(offsets, dtype=int, device=device)
+                    A.columns = wp.array(columns, dtype=int, device=device)
+                    A.values = wp.array(
+                        values.squeeze() if block_shape == (1, 1) else values, dtype=block_type, device=device
+                    )
+
+                    bsr_compress(A, prune_numerical_zeros=False, inplace=inplace)
+
+                    active_columns = A.columns.numpy()[: A.nnz_sync()]
+                    test.assertTrue(np.all((active_columns >= 0) & (active_columns < ncol)))
+                    np.testing.assert_allclose(
+                        _bsr_to_dense(A), expected, rtol=1.0e-5 if scalar_type == wp.float32 else 1.0e-12
+                    )
+
+
 def test_bsr_compress_compact_capturability(test, device):
     """Test that native compact BSR compression is graph-capturable."""
 
@@ -1095,6 +1689,204 @@ def test_bsr_compress_compact_capturability(test, device):
     np.testing.assert_array_equal(A.offsets.numpy(), np.array([0, 3, 5]))
     np.testing.assert_array_equal(A.columns.numpy()[: A.nnz], np.array([0, 1, 2, 1, 2]))
     assert_np_equal(_bsr_to_dense(A), np.array([[2.0, 3.0, 4.0], [0.0, 0.0, 8.0]]))
+
+
+def _make_compress_capture_matrix(device, dtype):
+    """Create an uncompressed 2x4 matrix with unsorted, duplicate columns."""
+    matrix = bsr_zeros(2, 4, dtype, device=device)
+    matrix.nnz = 6
+    matrix.offsets = wp.array([0, 3, 6], dtype=int, device=device)
+    matrix.columns = wp.array([2, 0, 2, 1, 1, 3], dtype=int, device=device)
+    matrix.values = wp.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], dtype=dtype, device=device)
+    return matrix
+
+
+def _assign_bsr_arrays(matrix, offsets, columns, values, row_counts=None):
+    """Overwrite the matrix arrays in place, so a captured graph reads the new data."""
+    matrix.offsets.assign(np.array(offsets, dtype=np.int32))
+    matrix.columns.assign(np.array(columns, dtype=np.int32))
+    matrix.values.assign(np.array(values, dtype=wp.dtype_to_numpy(matrix.scalar_type)))
+    if row_counts is not None:
+        matrix.row_counts.assign(np.array(row_counts, dtype=np.int32))
+
+
+def _assert_compress_capture_inputs_unchanged(matrix):
+    """Assert that recording a compression did not run it."""
+    np.testing.assert_array_equal(matrix.offsets.numpy(), np.array([0, 3, 6]))
+    np.testing.assert_array_equal(matrix.columns.numpy(), np.array([2, 0, 2, 1, 1, 3]))
+    np.testing.assert_array_equal(matrix.values.numpy(), np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]))
+
+
+def test_bsr_compress_capture_inplace_compact(test, device):
+    """Test that a captured in-place compact compression runs on the current data at every replay."""
+
+    for dtype in (wp.float32, wp.float64):
+        with test.subTest(dtype=dtype):
+            matrix = _make_compress_capture_matrix(device, dtype)
+            with wp.ScopedDevice(device):
+                with wp.ScopedCapture(force_module_load=False) as capture:
+                    bsr_compress(matrix, prune_numerical_zeros=True, inplace=True)
+
+            _assert_compress_capture_inputs_unchanged(matrix)
+
+            # Row 0 has a duplicate and an out-of-range column; row 1 has a zero block to prune.
+            _assign_bsr_arrays(matrix, (0, 4, 6), (3, 1, 3, 7, 0, 2), (1.0, 2.0, 3.0, 9.0, 5.0, 0.0))
+            wp.capture_launch(capture.graph)
+
+            np.testing.assert_array_equal(matrix.offsets.numpy(), np.array([0, 2, 3]))
+            np.testing.assert_array_equal(matrix.columns.numpy()[:3], np.array([1, 3, 0]))
+            np.testing.assert_array_equal(matrix.values.numpy()[:3], np.array([2.0, 4.0, 5.0]))
+
+            _assign_bsr_arrays(matrix, (0, 1, 6), (2, 1, 1, 3, 0, 1), (4.0, 1.0, 2.0, 3.0, 6.0, 7.0))
+            wp.capture_launch(capture.graph)
+
+            np.testing.assert_array_equal(matrix.offsets.numpy(), np.array([0, 1, 4]))
+            np.testing.assert_array_equal(matrix.columns.numpy()[:4], np.array([2, 0, 1, 3]))
+            np.testing.assert_array_equal(matrix.values.numpy()[:4], np.array([4.0, 6.0, 10.0, 3.0]))
+
+
+def test_bsr_compress_capture_inplace_padded(test, device):
+    """Test that a captured in-place padded compression runs on the current data at every replay."""
+
+    matrix = _make_compress_capture_matrix(device, wp.float32)
+    matrix.row_counts = wp.array([3, 3], dtype=int, device=device)
+    with wp.ScopedDevice(device):
+        with wp.ScopedCapture(force_module_load=False) as capture:
+            bsr_compress(matrix, prune_numerical_zeros=False, inplace=True, topology="padded")
+
+    _assert_compress_capture_inputs_unchanged(matrix)
+    np.testing.assert_array_equal(matrix.row_counts.numpy(), np.array([3, 3]))
+
+    # The last slot of row 0 is outside its row count, so its block must be ignored.
+    _assign_bsr_arrays(matrix, (0, 4, 6), (3, 1, 3, 0, 0, 2), (1.0, 2.0, 3.0, 8.0, 5.0, 0.0), row_counts=(3, 2))
+    wp.capture_launch(capture.graph)
+
+    np.testing.assert_array_equal(matrix.offsets.numpy(), np.array([0, 4, 6]))
+    np.testing.assert_array_equal(matrix.row_counts.numpy(), np.array([2, 2]))
+    np.testing.assert_array_equal(matrix.columns.numpy()[0:2], np.array([1, 3]))
+    np.testing.assert_array_equal(matrix.columns.numpy()[4:6], np.array([0, 2]))
+    np.testing.assert_array_equal(matrix.values.numpy()[0:2], np.array([2.0, 4.0]))
+    np.testing.assert_array_equal(matrix.values.numpy()[4:6], np.array([5.0, 0.0]))
+
+    _assign_bsr_arrays(matrix, (0, 1, 6), (2, 1, 1, 3, 0, 1), (4.0, 1.0, 2.0, 3.0, 6.0, 7.0), row_counts=(1, 4))
+    wp.capture_launch(capture.graph)
+
+    np.testing.assert_array_equal(matrix.offsets.numpy(), np.array([0, 1, 6]))
+    np.testing.assert_array_equal(matrix.row_counts.numpy(), np.array([1, 3]))
+    np.testing.assert_array_equal(matrix.columns.numpy()[0:1], np.array([2]))
+    np.testing.assert_array_equal(matrix.columns.numpy()[1:4], np.array([0, 1, 3]))
+    np.testing.assert_array_equal(matrix.values.numpy()[0:1], np.array([4.0]))
+    np.testing.assert_array_equal(matrix.values.numpy()[1:4], np.array([6.0, 3.0, 3.0]))
+
+
+def test_bsr_compress_capture_out_of_place(test, device):
+    """Test that a captured out-of-place compression runs on the current data at every replay."""
+
+    for dtype in (wp.float32, wp.float64):
+        with test.subTest(dtype=dtype):
+            # Load the value-accumulation kernel before module loading is disabled for capture.
+            bsr_compress(_make_compress_capture_matrix(device, dtype), prune_numerical_zeros=False)
+
+            matrix = _make_compress_capture_matrix(device, dtype)
+            with wp.ScopedDevice(device):
+                with wp.ScopedCapture(force_module_load=False) as capture:
+                    bsr_compress(matrix, prune_numerical_zeros=False)
+
+            _assert_compress_capture_inputs_unchanged(matrix)
+
+            # Without pruning, the zero block of row 1 stays.
+            _assign_bsr_arrays(matrix, (0, 4, 6), (3, 1, 3, 7, 0, 2), (1.0, 2.0, 3.0, 9.0, 5.0, 0.0))
+            wp.capture_launch(capture.graph)
+
+            np.testing.assert_array_equal(matrix.offsets.numpy(), np.array([0, 2, 4]))
+            np.testing.assert_array_equal(matrix.columns.numpy()[:4], np.array([1, 3, 0, 2]))
+            np.testing.assert_array_equal(matrix.values.numpy()[:4], np.array([2.0, 4.0, 5.0, 0.0]))
+
+            _assign_bsr_arrays(matrix, (0, 1, 6), (2, 1, 1, 3, 0, 1), (4.0, 1.0, 2.0, 3.0, 6.0, 7.0))
+            wp.capture_launch(capture.graph)
+
+            np.testing.assert_array_equal(matrix.offsets.numpy(), np.array([0, 1, 4]))
+            np.testing.assert_array_equal(matrix.columns.numpy()[:4], np.array([2, 0, 1, 3]))
+            np.testing.assert_array_equal(matrix.values.numpy()[:4], np.array([4.0, 6.0, 10.0, 3.0]))
+
+
+def test_bsr_compress_capture_structure_only(test, device):
+    """Test that a captured structure-only compression runs on the current columns at every replay."""
+
+    matrix = _make_compress_capture_matrix(device, wp.float32)
+    with wp.ScopedDevice(device):
+        with wp.ScopedCapture(force_module_load=False) as capture:
+            bsr_compress(matrix, structure_only=True)
+
+    _assert_compress_capture_inputs_unchanged(matrix)
+
+    # Structure-only compression ignores values, so the zero block of row 1 stays.
+    _assign_bsr_arrays(matrix, (0, 4, 6), (3, 1, 3, 7, 0, 2), (1.0, 2.0, 3.0, 9.0, 5.0, 0.0))
+    wp.capture_launch(capture.graph)
+
+    np.testing.assert_array_equal(matrix.offsets.numpy(), np.array([0, 2, 4]))
+    np.testing.assert_array_equal(matrix.columns.numpy()[:4], np.array([1, 3, 0, 2]))
+
+    _assign_bsr_arrays(matrix, (0, 1, 6), (2, 1, 1, 3, 0, 1), (4.0, 1.0, 2.0, 3.0, 6.0, 7.0))
+    wp.capture_launch(capture.graph)
+
+    np.testing.assert_array_equal(matrix.offsets.numpy(), np.array([0, 1, 4]))
+    np.testing.assert_array_equal(matrix.columns.numpy()[:4], np.array([2, 0, 1, 3]))
+
+
+def test_bsr_compress_capture_empty(test, device):
+    """Test that captured compression of matrices without stored blocks runs on the offsets written before it."""
+
+    # Stale offsets of empty rows: compressing them now would rewrite them to zero.
+    compact = bsr_zeros(3, 4, wp.float32, device=device)
+    compact.offsets.fill_(2)
+    padded = bsr_zeros(3, 4, wp.float32, device=device)
+    padded.row_counts = wp.zeros(3, dtype=int, device=device)
+    with wp.ScopedDevice(device):
+        with wp.ScopedCapture(force_module_load=False) as capture:
+            compact.offsets.zero_()
+            bsr_compress(compact, inplace=True)
+            bsr_compress(padded, inplace=True, topology="padded")
+
+    np.testing.assert_array_equal(compact.offsets.numpy(), np.array([2, 2, 2, 2]))
+
+    wp.capture_launch(capture.graph)
+
+    np.testing.assert_array_equal(compact.offsets.numpy(), np.array([0, 0, 0, 0]))
+    np.testing.assert_array_equal(padded.offsets.numpy(), np.array([0, 0, 0, 0]))
+    np.testing.assert_array_equal(padded.row_counts.numpy(), np.array([0, 0, 0]))
+
+
+def test_bsr_compress_capture_blocks(test, device):
+    """Test that a captured in-place compression moves and sums whole 2x2 blocks at replay."""
+
+    block = np.array([[1.0, 2.0], [3.0, 4.0]])
+    matrix = bsr_zeros(2, 4, wp.mat22d, device=device)
+    matrix.nnz = 6
+    matrix.offsets = wp.array([0, 3, 6], dtype=int, device=device)
+    matrix.columns = wp.array([2, 0, 2, 1, 1, 3], dtype=int, device=device)
+    matrix.values = wp.array(
+        np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])[:, None, None] * block, dtype=wp.mat22d, device=device
+    )
+    with wp.ScopedDevice(device):
+        with wp.ScopedCapture(force_module_load=False) as capture:
+            bsr_compress(matrix, prune_numerical_zeros=True, inplace=True)
+
+    np.testing.assert_array_equal(matrix.offsets.numpy(), np.array([0, 3, 6]))
+    np.testing.assert_array_equal(matrix.columns.numpy(), np.array([2, 0, 2, 1, 1, 3]))
+
+    # Row 0 has a duplicate and an out-of-range column; row 1 has a zero block to prune.
+    _assign_bsr_arrays(
+        matrix,
+        (0, 4, 6),
+        (3, 1, 3, 7, 0, 2),
+        np.array([1.0, 2.0, 3.0, 9.0, 5.0, 0.0])[:, None, None] * block,
+    )
+    wp.capture_launch(capture.graph)
+
+    np.testing.assert_array_equal(matrix.offsets.numpy(), np.array([0, 2, 3]))
+    np.testing.assert_array_equal(matrix.columns.numpy()[:3], np.array([1, 3, 0]))
+    np.testing.assert_array_equal(matrix.values.numpy()[:3], np.array([2.0 * block, 4.0 * block, 5.0 * block]))
 
 
 def test_padded_bsr_capture_constructs_matrix(test, device):
@@ -1266,9 +2058,11 @@ def test_padded_bsr_status_sync_cuda_capture_rejected(test, device):
 
 
 def test_padded_bsr_capture_per_row_without_nnz_capacity_rejected(test, device):
-    """A per-row ``row_capacity`` array without an explicit ``nnz_capacity`` needs
-    a host nnz readback, which is rejected with a clear error during a live CUDA
-    graph capture rather than failing obscurely."""
+    """Reject padded BSR capture without an explicit nonzero capacity.
+
+    A per-row ``row_capacity`` array needs a host nonzero-count readback when
+    ``nnz_capacity`` is absent. Raise a clear error during live CUDA graph capture.
+    """
 
     row_capacity = wp.array([1, 0, 3], dtype=int, device=device)
 
@@ -1335,7 +2129,7 @@ def test_bsr_alloc(test, device):
         _bsr_to_dense(overallocated), np.array([[0.0, 2.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 5.0]])
     )
 
-    # Notify of new nnz upper bound. Allocs buffers, but nnz_sync still 0
+    # Notify of a new nnz upper bound. This allocates matrix storage, but nnz_sync still reads 0.
     bsr.notify_nnz_changed(10)
     assert bsr.columns.shape[0] >= 6
     assert bsr.values.shape[0] >= 6
@@ -1354,12 +2148,603 @@ def test_bsr_alloc(test, device):
     assert bsr.values.shape[0] >= 6
 
 
+def test_bsr_set_zero_row_capacity_after_shrink(test, device):
+    bsr = bsr_zeros(5, 4, block_type=float, device=device)
+
+    # Shrinking keeps the larger offsets allocation
+    bsr_set_zero(bsr, rows_of_blocks=3)
+    row_capacity = wp.array([2, 0, 1], dtype=int, device=device)
+    bsr_set_zero(bsr, topology="padded", row_capacity=row_capacity)
+
+    test.assertEqual(bsr.nnz_sync(), 3)
+    np.testing.assert_array_equal(bsr.offsets.numpy()[: bsr.nrow + 1], np.array([0, 2, 2, 3], dtype=np.int32))
+    np.testing.assert_array_equal(bsr.row_counts.numpy()[: bsr.nrow], np.zeros(3, dtype=np.int32))
+
+
+def test_bsr_scaled_expression_add_sub(test, device):
+    # Scaled expressions must give the same result on either side of + and -
+    rng = np.random.default_rng(123)
+
+    nrow = 3
+    ncol = 4
+    nnz = 6
+
+    x_rows = wp.array(rng.integers(0, high=nrow, size=nnz, dtype=int), dtype=int, device=device)
+    x_cols = wp.array(rng.integers(0, high=ncol, size=nnz, dtype=int), dtype=int, device=device)
+    x_vals = wp.array(rng.random(size=nnz), dtype=float, device=device)
+    x = bsr_from_triplets(nrow, ncol, x_rows, x_cols, x_vals)
+
+    y_rows = wp.array(rng.integers(0, high=nrow, size=nnz, dtype=int), dtype=int, device=device)
+    y_cols = wp.array(rng.integers(0, high=ncol, size=nnz, dtype=int), dtype=int, device=device)
+    y_vals = wp.array(rng.random(size=nnz), dtype=float, device=device)
+    y = bsr_from_triplets(nrow, ncol, y_rows, y_cols, y_vals)
+
+    x_dense = _bsr_to_dense(x)
+    y_dense = _bsr_to_dense(y)
+
+    assert_np_equal(_bsr_to_dense((2.0 * x) + y), 2.0 * x_dense + y_dense, 0.0001)
+    assert_np_equal(_bsr_to_dense(y + (2.0 * x)), 2.0 * x_dense + y_dense, 0.0001)
+    assert_np_equal(_bsr_to_dense((2.0 * x) - y), 2.0 * x_dense - y_dense, 0.0001)
+    assert_np_equal(_bsr_to_dense(y - (2.0 * x)), y_dense - 2.0 * x_dense, 0.0001)
+    assert_np_equal(_bsr_to_dense((2.0 * x) + (3.0 * y)), 2.0 * x_dense + 3.0 * y_dense, 0.0001)
+    assert_np_equal(_bsr_to_dense((2.0 * x) - (3.0 * y)), 2.0 * x_dense - 3.0 * y_dense, 0.0001)
+
+    # operands must be left untouched
+    assert_np_equal(_bsr_to_dense(x), x_dense, 0.0001)
+    assert_np_equal(_bsr_to_dense(y), y_dense, 0.0001)
+
+
+def _bsr_with_values(bsr, values):
+    """Return a matrix with the topology of ``bsr`` and the given values, for densifying gradients."""
+    view = bsr_zeros(bsr.nrow, bsr.ncol, values.dtype, device=bsr.device)
+    view.nnz = bsr.nnz
+    view.offsets = bsr.offsets
+    view.row_counts = bsr.row_counts
+    view.columns = bsr.columns
+    view.values = values
+    return view
+
+
+def _bsr_dense_mask(bsr):
+    return _bsr_to_dense(_bsr_with_values(bsr, wp.full_like(bsr.values, 1.0))) != 0.0
+
+
+def _bsr_dense_grad(bsr):
+    return _bsr_to_dense(_bsr_with_values(bsr, bsr.values.grad))
+
+
+def _make_gradient_test_bsr(nrow, ncol, block_shape, scalar_type, topology, rng, device, nnz=6):
+    """Build a random matrix whose values require gradients, with compact or padded storage."""
+    block_type = wp.types.matrix(shape=block_shape, dtype=scalar_type) if block_shape != (1, 1) else scalar_type
+    rows = wp.array(rng.integers(0, high=nrow, size=nnz), dtype=int, device=device)
+    cols = wp.array(rng.integers(0, high=ncol, size=nnz), dtype=int, device=device)
+    vals = wp.array(rng.random(size=(nnz, *block_shape)), dtype=scalar_type, device=device)
+
+    if topology == "padded":
+        bsr = bsr_zeros(nrow, ncol, block_type, device=device, row_capacity=ncol)
+    else:
+        bsr = bsr_zeros(nrow, ncol, block_type, device=device)
+    bsr_set_from_triplets(bsr, rows, cols, vals, topology=topology)
+    bsr.values.requires_grad = True
+    return bsr
+
+
+def make_test_bsr_mv_gradient(block_shape, scalar_type):
+    def test_bsr_mv_gradient(test, device):
+        """Check bsr_mv gradients for the matrix, x, and the input y against dense NumPy results."""
+        rng = np.random.default_rng(123)
+        tol = 1.0e-4 if scalar_type == wp.float32 else 1.0e-10
+        alpha, beta = -1.5, 0.5
+
+        for topology in ("compact", "padded"):
+            for transpose in (False, True):
+                A = _make_gradient_test_bsr(4, 3, block_shape, scalar_type, topology, rng, device)
+                A_dense = _bsr_to_dense(A)
+                op_dense = A_dense.T if transpose else A_dense
+
+                x = wp.array(rng.random(op_dense.shape[1]), dtype=scalar_type, device=device, requires_grad=True)
+                y = wp.array(rng.random(op_dense.shape[0]), dtype=scalar_type, device=device, requires_grad=True)
+                y_adj = rng.random(op_dense.shape[0])
+                x_np = x.numpy()
+
+                with wp.Tape() as tape:
+                    bsr_mv(A, x, y, alpha=alpha, beta=beta, transpose=transpose)
+                tape.backward(grads={y: wp.array(y_adj, dtype=scalar_type, device=device)})
+
+                A_adj_expected = alpha * (np.outer(x_np, y_adj) if transpose else np.outer(y_adj, x_np))
+                assert_np_equal(_bsr_dense_grad(A), A_adj_expected * _bsr_dense_mask(A), tol=tol)
+                assert_np_equal(x.grad.numpy(), alpha * op_dense.T @ y_adj, tol=tol)
+                assert_np_equal(y.grad.numpy(), beta * y_adj, tol=tol)
+
+    return test_bsr_mv_gradient
+
+
+def test_bsr_mv_gradient_aliasing(test, device):
+    """Check bsr_mv gradients when x and y are the same array and when y is allocated by bsr_mv."""
+    rng = np.random.default_rng(123)
+    alpha, beta = 2.0, -0.5
+
+    A = _make_gradient_test_bsr(5, 5, (1, 1), wp.float64, "compact", rng, device, nnz=12)
+    A_dense = _bsr_to_dense(A)
+    x_in = rng.random(5)
+    x_adj = rng.random(5)
+
+    # Reusing the caller's work buffer after the product must not affect the backward pass
+    x = wp.array(x_in, dtype=wp.float64, device=device, requires_grad=True)
+    work_buffer = wp.empty_like(x)
+    with wp.Tape() as tape:
+        bsr_mv(A, x, x, alpha=alpha, beta=beta, work_buffer=work_buffer)
+    assert_np_equal(x.numpy(), alpha * A_dense @ x_in + beta * x_in, tol=1.0e-10)
+    work_buffer.fill_(1.0e3)
+    tape.backward(grads={x: wp.array(x_adj, dtype=wp.float64, device=device)})
+
+    assert_np_equal(_bsr_dense_grad(A), alpha * np.outer(x_adj, x_in) * _bsr_dense_mask(A), tol=1.0e-10)
+    assert_np_equal(x.grad.numpy(), alpha * A_dense.T @ x_adj + beta * x_adj, tol=1.0e-10)
+
+    # The allocated result requires gradients when only the matrix does
+    tape.zero()
+    x_const = wp.array(x_in, dtype=wp.float64, device=device)
+    with wp.Tape() as tape:
+        y = bsr_mv(A, x_const)
+    test.assertTrue(y.requires_grad)
+    tape.backward(grads={y: wp.array(x_adj, dtype=wp.float64, device=device)})
+    assert_np_equal(_bsr_dense_grad(A), np.outer(x_adj, x_in) * _bsr_dense_mask(A), tol=1.0e-10)
+
+
+def test_bsr_product_gradient_operand_rebuilt(test, device):
+    """Check product gradients when a later recorded bsr_mm rebuilds an operand's topology and replaces its values."""
+    rng = np.random.default_rng(123)
+    A = _make_gradient_test_bsr(4, 4, (1, 1), wp.float64, "compact", rng, device, nnz=3)
+    B = _make_gradient_test_bsr(4, 4, (1, 1), wp.float64, "compact", rng, device, nnz=8)
+    E = _make_dense_bsr(4, 4, (1, 1), rng, device)
+    x = wp.array(rng.random(4), dtype=wp.float64, device=device, requires_grad=True)
+
+    A_in = _bsr_with_values(A, A.values)
+    A_in.offsets, A_in.columns = wp.clone(A.offsets), wp.clone(A.columns)
+    A_dense, B_dense, x_np = _bsr_to_dense(A), _bsr_to_dense(B), x.numpy()
+
+    with wp.Tape() as tape:
+        D = bsr_mm(A, B)
+        y = bsr_mv(A, x)
+        bsr_mm(E, E, A, beta=0.5)
+
+    # The scenario requires the rebuild to replace the values array of A
+    test.assertIsNot(A.values, A_in.values)
+    test.assertFalse(np.array_equal(_bsr_dense_mask(A), _bsr_dense_mask(A_in)))
+
+    D.values.grad.fill_(1.0)
+    y.grad.fill_(1.0)
+    tape.backward()
+
+    D_adj_dense = np.ones_like(A_dense) * _bsr_dense_mask(D)
+    expected = (D_adj_dense @ B_dense.T + np.outer(np.ones(4), x_np)) * _bsr_dense_mask(A_in)
+    assert_np_equal(_bsr_dense_grad(A_in), expected, tol=1.0e-10)
+
+
+@wp.kernel
+def _overwrite_values_kernel(values: wp.array[wp.float64]):
+    values[wp.tid()] = wp.float64(0.0)
+
+
+def test_bsr_product_gradient_retain_grad(test, device):
+    """Check that bsr_mv and bsr_mm keep the output gradient when it has retain_grad set, like kernel writes."""
+    rng = np.random.default_rng(123)
+    A = _make_gradient_test_bsr(4, 4, (1, 1), wp.float64, "compact", rng, device, nnz=8)
+    y_adj = rng.random(4)
+
+    x = wp.array(rng.random(4), dtype=wp.float64, device=device, requires_grad=True)
+    y = wp.array(rng.random(4), dtype=wp.float64, device=device, requires_grad=True, retain_grad=True)
+    with wp.Tape() as tape:
+        bsr_mv(A, x, y, beta=0.5)
+    tape.backward(grads={y: wp.array(y_adj, dtype=wp.float64, device=device)})
+    assert_np_equal(y.grad.numpy(), 1.5 * y_adj, tol=1.0e-10)
+
+    # The masked topology keeps the values array of C, and thus its retain_grad flag
+    C = _make_gradient_test_bsr(4, 4, (1, 1), wp.float64, "compact", rng, device, nnz=4)
+    C.values.retain_grad = True
+    with wp.Tape() as tape:
+        bsr_mm(A, A, C, topology="masked")
+    C.values.grad.fill_(1.0)
+    tape.backward()
+    assert_np_equal(C.values.grad.numpy()[: C.nnz_sync()], np.ones(C.nnz), tol=0.0)
+
+    # A masked product leaves the topology unchanged, so a nonzero beta works with retain_grad
+    C.values.grad.zero_()
+    with wp.Tape() as tape:
+        bsr_mm(A, A, C, beta=0.5, topology="masked")
+    C.values.grad.fill_(1.0)
+    tape.backward()
+    assert_np_equal(C.values.grad.numpy()[: C.nnz], np.full(C.nnz, 1.5), tol=1.0e-12)
+
+    # Other topologies rebuild z, so its input and output adjoints cannot share retained storage
+    with wp.Tape():
+        with test.assertRaises(NotImplementedError):
+            bsr_mm(A, A, C, beta=1.0)
+
+
+def test_bsr_mv_gradient_zero_alpha(test, device):
+    """Check that bsr_mv with zero alpha leaves gradients finite when x holds non-finite values."""
+    rng = np.random.default_rng(123)
+    A = _make_gradient_test_bsr(4, 4, (1, 1), wp.float64, "compact", rng, device, nnz=8)
+    x = wp.full(4, np.nan, dtype=wp.float64, device=device, requires_grad=True)
+    y = wp.array(rng.random(4), dtype=wp.float64, device=device, requires_grad=True)
+    with wp.Tape() as tape:
+        bsr_mv(A, x, y, alpha=0.0, beta=0.5)
+    tape.backward(grads={y: wp.ones(4, dtype=wp.float64, device=device)})
+    assert_np_equal(A.values.grad.numpy()[: A.nnz_sync()], np.zeros(A.nnz), tol=0.0)
+    assert_np_equal(x.grad.numpy(), np.zeros(4), tol=0.0)
+    assert_np_equal(y.grad.numpy(), np.full(4, 0.5), tol=0.0)
+
+
+def test_bsr_product_gradient_array_access(test, device):
+    """Check that verify_autograd_array_access reports overwriting an operand read by a recorded sparse product."""
+    rng = np.random.default_rng(123)
+    A = _make_gradient_test_bsr(4, 4, (1, 1), wp.float64, "compact", rng, device, nnz=8)
+    x = wp.array(rng.random(4), dtype=wp.float64, device=device, requires_grad=True)
+
+    saved_verify = wp.config.verify_autograd_array_access
+    try:
+        wp.config.verify_autograd_array_access = True
+        for product in (lambda: bsr_mv(A, x), lambda: bsr_mm(A, A)):
+            A.values.mark_init()
+            with contextlib.redirect_stderr(io.StringIO()) as f:
+                with wp.Tape():
+                    product()
+                    wp.launch(_overwrite_values_kernel, dim=A.nnz, inputs=[A.values], device=device)
+            test.assertIn("has already been read from", f.getvalue())
+        wp.synchronize_device(device)
+    finally:
+        wp.config.verify_autograd_array_access = saved_verify
+
+
+def make_test_bsr_mm_gradient(block_shape, scalar_type):
+    def test_bsr_mm_gradient(test, device):
+        """Check bsr_mm gradients for x, y and the input z against dense NumPy results for each topology policy."""
+        rng = np.random.default_rng(123)
+        tol = 1.0e-4 if scalar_type == wp.float32 else 1.0e-10
+        alpha, beta = -2.0, 0.5
+        z_block_shape = (block_shape[0], block_shape[0])
+
+        for topology in ("compact", "masked", "padded"):
+            storage = "padded" if topology == "padded" else "compact"
+            x = _make_gradient_test_bsr(3, 2, block_shape, scalar_type, storage, rng, device)
+            y = _make_gradient_test_bsr(2, 3, block_shape[::-1], scalar_type, storage, rng, device)
+            z = _make_gradient_test_bsr(3, 3, z_block_shape, scalar_type, storage, rng, device, nnz=3)
+
+            # Keep the input topology and values of z, which the product may replace
+            z_in = _bsr_with_values(z, z.values)
+            z_in.offsets, z_in.columns = wp.clone(z.offsets), wp.clone(z.columns)
+            z_in.row_counts = None if z.row_counts is None else wp.clone(z.row_counts)
+            x_dense, y_dense = _bsr_to_dense(x), _bsr_to_dense(y)
+
+            with wp.Tape() as tape:
+                bsr_mm(x, y, z, alpha=alpha, beta=beta, topology=topology)
+
+            z_adj_dense = rng.random(z.shape) * _bsr_dense_mask(z)
+            z_adj = np.zeros((z.values.shape[0], *z_block_shape))
+            z_rows, z_cols = z.uncompress_rows().numpy(), z.columns.numpy()
+            for block in range(z.nnz):
+                if z_rows[block] >= 0:
+                    z_adj[block] = _get_block(z_adj_dense, z_rows[block], z_cols[block], z_block_shape)
+            tape.backward(grads={z.values: wp.array(z_adj, dtype=z.values.dtype, device=device)})
+
+            assert_np_equal(_bsr_dense_grad(x), alpha * z_adj_dense @ y_dense.T * _bsr_dense_mask(x), tol=tol)
+            assert_np_equal(_bsr_dense_grad(y), alpha * x_dense.T @ z_adj_dense * _bsr_dense_mask(y), tol=tol)
+            assert_np_equal(_bsr_dense_grad(z_in), beta * z_adj_dense * _bsr_dense_mask(z_in), tol=tol)
+
+    return test_bsr_mm_gradient
+
+
+def test_bsr_mm_gradient_aliasing(test, device):
+    """Check bsr_mm gradients when x and y are the same matrix, and reject an output aliasing an operand."""
+    rng = np.random.default_rng(123)
+
+    A = _make_gradient_test_bsr(4, 4, (1, 1), wp.float64, "compact", rng, device, nnz=8)
+    A_dense = _bsr_to_dense(A)
+
+    with wp.Tape() as tape:
+        C = bsr_mm(A, A)
+    test.assertTrue(C.requires_grad)
+
+    C.values.grad.fill_(1.0)
+    tape.backward()
+    C_adj_dense = np.ones_like(A_dense) * _bsr_dense_mask(C)
+    assert_np_equal(
+        _bsr_dense_grad(A), (C_adj_dense @ A_dense.T + A_dense.T @ C_adj_dense) * _bsr_dense_mask(A), tol=1.0e-10
+    )
+
+    with wp.Tape():
+        with test.assertRaises(NotImplementedError):
+            bsr_mm(A, A, A)
+
+
+def test_bsr_gradient_capturability(test, device):
+    """Capture the backward pass of bsr_mv and bsr_mm in a graph and check it matches an eager backward pass."""
+    rng = np.random.default_rng(123)
+
+    A = _make_gradient_test_bsr(4, 4, (2, 2), wp.float32, "compact", rng, device, nnz=8)
+    B = _make_gradient_test_bsr(4, 4, (2, 2), wp.float32, "compact", rng, device, nnz=8)
+    C = _make_gradient_test_bsr(4, 4, (2, 2), wp.float32, "compact", rng, device, nnz=10)
+    x = wp.array(rng.random((4, 2)), dtype=wp.vec2, device=device, requires_grad=True)
+
+    with wp.Tape() as tape:
+        y = bsr_mv(A, x)
+        bsr_mm(A, B, C, beta=0.5, topology="masked")
+
+    def backward():
+        y.grad.fill_(1.0)
+        C.values.grad.fill_(1.0)
+        tape.backward()
+
+    backward()
+    expected = [a.grad.numpy() for a in (x, A.values, B.values)]
+    tape.zero()
+
+    with wp.ScopedDevice(device):
+        with wp.ScopedCapture(force_module_load=False) as capture:
+            backward()
+    wp.capture_launch(capture.graph)
+
+    for a, a_grad in zip((x, A.values, B.values), expected, strict=True):
+        assert_np_equal(a.grad.numpy(), a_grad, tol=1.0e-5)
+
+
 devices = get_test_devices()
 cuda_test_devices = get_selected_cuda_test_devices()
 cuda_test_devices_with_mempool = get_selected_cuda_test_devices_with_mempool()
+devices_with_graph_capture_allocation = get_test_devices_with_graph_capture_allocation()
+
+
+def _batch_matrix(device, dtype, block, padded, nrow=11, ncol=11, seed=0):
+    """Return a random sparse matrix in the requested storage and its dense equivalent."""
+    rng = np.random.default_rng(seed)
+    dense = (rng.random((nrow * block, ncol * block)) < 0.3) * rng.normal(size=(nrow * block, ncol * block))
+    dense[np.arange(min(nrow, ncol) * block), np.arange(min(nrow, ncol) * block)] += 4.0
+    rows, cols = np.nonzero(dense)
+    scalar = bsr_from_triplets(
+        nrow * block,
+        ncol * block,
+        wp.array(rows, dtype=int, device=device),
+        wp.array(cols, dtype=int, device=device),
+        wp.array(dense[rows, cols], dtype=dtype, device=device),
+    )
+    A = bsr_copy(scalar, block_shape=(block, block)) if block > 1 else scalar
+    if padded:
+        block_rows, block_cols = np.nonzero(_bsr_to_dense(A).reshape(nrow, block, ncol, block).any(axis=(1, 3)))
+        values = _bsr_to_dense(A).reshape(nrow, block, ncol, block).transpose(0, 2, 1, 3)[block_rows, block_cols]
+        block_type = dtype if block == 1 else wp.types.matrix(shape=(block, block), dtype=dtype)
+        A = bsr_zeros(nrow, ncol, block_type, device=device, row_capacity=ncol)
+        bsr_set_from_triplets(
+            A,
+            wp.array(block_rows, dtype=int, device=device),
+            wp.array(block_cols, dtype=int, device=device),
+            wp.array(values if block > 1 else values.reshape(-1), dtype=block_type, device=device),
+            topology="padded",
+        )
+    return A, dense
+
+
+def _batch_algorithms(device, A):
+    """Return every strategy that supports ``A`` on ``device``."""
+    from warp._src.sparse_multi_rhs import supports  # noqa: PLC0415
+
+    return ["auto", "loop"] + [algorithm for algorithm in ("rows", "columns") if supports(algorithm, A, device)]
+
+
+def test_bsr_mv_batch(test, device):
+    """Check batched products against NumPy for every strategy, storage, scaling and aliasing."""
+    device = wp.get_device(device)
+    rng = np.random.default_rng(7)
+    for dtype, tol in ((wp.float32, 1e-4), (wp.float64, 1e-12)):
+        for block in (1, 2, 3):
+            for padded in (False, True):
+                A, dense = _batch_matrix(device, dtype, block, padded)
+                n = dense.shape[0]
+                for count in (2, 9, 33):
+                    X = rng.normal(size=(count, n))
+                    Y = rng.normal(size=(count, n))
+                    for algorithm in _batch_algorithms(device, A):
+                        for alpha, beta in ((1.0, 0.0), (2.0, 0.5), (0.0, 1.5)):
+                            x = wp.array(X, dtype=dtype, device=device)
+                            y = wp.array(Y, dtype=dtype, device=device)
+                            bsr_mv(A, x, y, alpha, beta, algorithm=algorithm)
+                            np.testing.assert_allclose(
+                                y.numpy(), alpha * X @ dense.T + beta * Y, rtol=tol, atol=tol, err_msg=algorithm
+                            )
+                        # Exact in-place aliasing.
+                        x = wp.array(X, dtype=dtype, device=device)
+                        bsr_mv(A, x, x, 2.0, 1.0, algorithm=algorithm)
+                        np.testing.assert_allclose(x.numpy(), 2.0 * X @ dense.T + X, rtol=tol, atol=tol)
+    # A zero alpha leaves x unread, so NaN inputs cannot reach the result.
+    for block in (1, 3):
+        A, dense = _batch_matrix(device, wp.float64, block, False)
+        Y = rng.normal(size=(5, dense.shape[0]))
+        for algorithm in _batch_algorithms(device, A):
+            x = wp.full((5, dense.shape[1]), float("nan"), dtype=wp.float64, device=device)
+            y = wp.array(Y, dtype=wp.float64, device=device)
+            bsr_mv(A, x, y, 0.0, 0.5, algorithm=algorithm)
+            np.testing.assert_allclose(y.numpy(), 0.5 * Y, rtol=1e-15, err_msg=algorithm)
+    # A reusable batch-sized work buffer serves every aliased row of the loop.
+    A, dense = _batch_matrix(device, wp.float64, 1, False)
+    X = rng.normal(size=(5, dense.shape[0]))
+    x = wp.array(X, dtype=wp.float64, device=device)
+    work = wp.empty(x.size, dtype=wp.float64, device=device)
+    bsr_mv(A, x, x, algorithm="loop", work_buffer=work)
+    np.testing.assert_allclose(x.numpy(), X @ dense.T, rtol=1e-12)
+    # Vector-valued rows and an allocated output.
+    A, dense = _batch_matrix(device, wp.float64, 3, False)
+    X = rng.normal(size=(4, dense.shape[0]))
+    x = wp.array(X.reshape(4, -1, 3), dtype=wp.vec3d, device=device)
+    y = bsr_mv(A, x, algorithm="rows")
+    test.assertEqual(y.shape, (4, dense.shape[0]))
+    np.testing.assert_allclose(y.numpy(), X @ dense.T, rtol=1e-12)
+    # A vector-valued work buffer serves vector-valued aliased rows, as it does for one vector.
+    x = wp.array(X.reshape(4, -1, 3), dtype=wp.vec3d, device=device)
+    work = wp.empty(x.size, dtype=wp.vec3d, device=device)
+    bsr_mv(A, x, x, algorithm="loop", work_buffer=work)
+    np.testing.assert_allclose(x.numpy().reshape(4, -1), X @ dense.T, rtol=1e-12)
+
+
+def test_bsr_mv_batch_gradient(test, device):
+    """Check that a recorded batch propagates the same gradients as separate recorded products."""
+    rng = np.random.default_rng(31)
+    for block in (1, 3):
+        A, dense = _batch_matrix(device, wp.float64, block, False)
+        n = dense.shape[0]
+        X, Y, Y_adj = rng.normal(size=(3, 3, n))
+        grads = {}
+        for batched in (True, False):
+            A.values.grad = wp.zeros_like(A.values)
+            x = wp.array(X, dtype=wp.float64, device=device, requires_grad=True)
+            y = wp.array(Y, dtype=wp.float64, device=device, requires_grad=True)
+            with wp.Tape() as tape:
+                if batched:
+                    bsr_mv(A, x, y, alpha=2.0, beta=0.5)
+                else:
+                    for r in range(3):
+                        bsr_mv(A, x[r], y[r], alpha=2.0, beta=0.5)
+            tape.backward(grads={y: wp.array(Y_adj, dtype=wp.float64, device=device)})
+            grads[batched] = (x.grad.numpy(), y.grad.numpy(), A.values.grad.numpy())
+        for name, got, expected in zip(("x", "y", "A"), grads[True], grads[False], strict=True):
+            np.testing.assert_allclose(got, expected, rtol=1e-12, atol=1e-12, err_msg=f"{name}, block {block}")
+        # x.grad = alpha * A^T y_adj and the input y gradient is beta * y_adj.
+        np.testing.assert_allclose(grads[True][0], 2.0 * Y_adj @ dense, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(grads[True][1], 0.5 * Y_adj, rtol=1e-12, atol=1e-12)
+        test.assertGreater(np.abs(grads[True][2]).max(), 0.0)
+    # An allocated batch output must keep gradient storage when only the matrix requires gradients.
+    A, dense = _batch_matrix(device, wp.float64, 1, False)
+    A.values.requires_grad = True
+    x = wp.array(rng.normal(size=(3, dense.shape[0])), dtype=wp.float64, device=device)
+    with wp.Tape() as tape:
+        y = bsr_mv(A, x)
+    test.assertTrue(y.requires_grad)
+    tape.backward(grads={y: wp.ones_like(y)})
+    test.assertGreater(np.abs(A.values.grad.numpy()).max(), 0.0)
+
+
+def test_bsr_mv_batch_selection(test, device):
+    """Check which strategy AUTO selects and that explicit strategies reject what they cannot run."""
+    from unittest import mock  # noqa: PLC0415
+
+    from warp._src import sparse_multi_rhs  # noqa: PLC0415
+    from warp._src.sparse_multi_rhs import columns_kernel, resolve, rows_kernel, thread_rows_kernel  # noqa: PLC0415
+
+    device = wp.get_device(device)
+    A, dense = _batch_matrix(device, wp.float64, 1, False)
+    # The small test matrix uses ROWS on both CPU and CUDA.
+    test.assertEqual(resolve("auto", A, 8, device, False), "rows")
+    test.assertEqual(resolve("auto", A, 1, device, False), "loop")
+    test.assertEqual(resolve("auto", A, 8, device, True), "loop")
+    # The row and column kernels are forward-only, so AUTO keeps a batch that needs gradients on LOOP.
+    test.assertEqual(resolve("auto", A, 8, device, False, requires_grad=True), "loop")
+    for kernel in (rows_kernel(wp.mat33d), columns_kernel(wp.float64), thread_rows_kernel(wp.float64, 3)):
+        test.assertFalse(kernel.options["enable_backward"])
+    # ROWS runs one thread per scalar row and vector, except for blocks on CUDA beyond two vectors.
+    blocks3, _ = _batch_matrix(device, wp.float64, 3, False)
+    for block_matrix, count, grouped in ((A, 9, False), (blocks3, 2, False), (blocks3, 3, device.is_cuda)):
+        with (
+            mock.patch.object(sparse_multi_rhs, "rows_kernel", wraps=rows_kernel) as group_factory,
+            mock.patch.object(sparse_multi_rhs, "thread_rows_kernel", wraps=thread_rows_kernel) as thread_factory,
+        ):
+            ones = wp.ones((count, block_matrix.shape[1]), dtype=wp.float64, device=device)
+            bsr_mv(block_matrix, ones, algorithm="rows")
+        test.assertEqual((group_factory.call_count, thread_factory.call_count), (int(grouped), int(not grouped)))
+    diagonal = wp.array([0, 1], dtype=int, device=device)
+    scalar = bsr_from_triplets(4, 4, diagonal, diagonal, wp.array([1.0, 2.0], dtype=float, device=device))
+    blocks = bsr_copy(scalar, block_shape=(2, 2))
+    # Only 1x1 and 3x3 blocks were benchmarked on CUDA, so AUTO keeps other shapes on LOOP there.
+    blocks_choice = "loop" if device.is_cuda else "rows"
+    test.assertEqual(resolve("auto", blocks, 8, device, False), blocks_choice)
+    # A 1x1 matrix block type runs through the block kernels.
+    unit = bsr_zeros(4, 4, wp.types.matrix(shape=(1, 1), dtype=wp.float64), device=device)
+    bsr_set_from_triplets(unit, diagonal, diagonal, wp.ones(2, dtype=unit.values.dtype, device=device))
+    test.assertEqual(resolve("auto", unit, 8, device, False), "rows")
+    for algorithm in _batch_algorithms(device, unit):
+        y = bsr_mv(unit, wp.ones((3, 4), dtype=wp.float64, device=device), algorithm=algorithm)
+        np.testing.assert_allclose(y.numpy(), np.tile([1.0, 1.0, 0.0, 0.0], (3, 1)), err_msg=algorithm)
+    # Explicit strategies accept any square block on CUDA, while AUTO keeps untuned shapes on LOOP.
+    test.assertEqual(resolve("rows", blocks, 8, device, False), "rows")
+    if device.is_cuda:
+        test.assertEqual(resolve("columns", blocks, 8, device, False), "columns")
+    else:
+        for matrix in (A, blocks):
+            with test.assertRaises(ValueError):
+                resolve("columns", matrix, 8, device, False)
+    for algorithm in ("rows", "columns"):
+        with test.assertRaises(ValueError):
+            resolve(algorithm, A, 8, device, True)
+
+    n = dense.shape[0]
+    x = wp.ones((3, n), dtype=wp.float64, device=device)
+    y = wp.zeros((3, n), dtype=wp.float64, device=device)
+    for invalid in ("ROWS", "tiles", 2, None):
+        with test.assertRaises(ValueError):
+            bsr_mv(A, x, y, algorithm=invalid)
+    with test.assertRaises(ValueError):
+        bsr_mv(A, x[0], y[0], algorithm="rows")
+    with test.assertRaises(ValueError):
+        bsr_mv(A, x, wp.zeros((2, n), dtype=wp.float64, device=device), algorithm="rows")
+    with test.assertRaises(ValueError):
+        bsr_mv(A, x, y, algorithm="rows", work_buffer=wp.zeros(3 * n - 1, dtype=wp.float64, device=device))
+    with test.assertRaises(ValueError):
+        bsr_mv(A, x, y, algorithm="rows", tile_size=-1)
+    # Explicit row and column strategies are forward-only: they raise while a tape records gradients,
+    # and run normally outside a tape even when an operand requires gradients.
+    x_grad = wp.ones((3, n), dtype=wp.float64, device=device, requires_grad=True)
+    for algorithm in _batch_algorithms(device, A)[2:]:
+        bsr_mv(A, x_grad, y, algorithm=algorithm)
+        with wp.Tape():
+            with test.assertRaisesRegex(ValueError, "forward-only"):
+                bsr_mv(A, x_grad, y, algorithm=algorithm)
+    # A single row keeps its single-vector meaning under AUTO.
+    single = bsr_mv(A, wp.ones((1, n), dtype=wp.float64, device=device))
+    test.assertEqual(single.shape, (n,))
+    np.testing.assert_allclose(single.numpy(), dense.sum(axis=1), rtol=1e-12)
+    # Transposed batches loop over the single-vector product.
+    X = np.random.default_rng(9).normal(size=(3, n))
+    y = bsr_mv(A, wp.array(X, dtype=wp.float64, device=device), transpose=True)
+    np.testing.assert_allclose(y.numpy(), X @ dense, rtol=1e-12, atol=1e-12)
+
+
+def test_bsr_mean_row_count_sync(test, device):
+    """Check mean active blocks per row for compact, padded and empty matrices, and its capture guard."""
+    device = wp.get_device(device)
+    rows = wp.array([0, 0, 1, 2, 2, 2], dtype=int, device=device)
+    cols = wp.array([0, 1, 1, 0, 1, 2], dtype=int, device=device)
+    values = wp.ones(6, dtype=float, device=device)
+    compact = bsr_from_triplets(4, 4, rows, cols, values)
+    test.assertEqual(compact.mean_row_count_sync(), 1.5)
+    test.assertEqual(compact.nnz, 6)
+    # Padded rows reserve spare capacity that does not count.
+    padded = bsr_zeros(4, 4, float, device=device, row_capacity=4)
+    bsr_set_from_triplets(padded, rows, cols, values, topology="padded")
+    test.assertEqual(padded.mean_row_count_sync(), 1.5)
+    test.assertEqual(bsr_zeros(0, 4, float, device=device).mean_row_count_sync(), 0.0)
+    if device.is_cuda:
+        with wp.ScopedCapture(device=device, force_module_load=False):
+            for matrix in (compact, padded):
+                with test.assertRaises(RuntimeError):
+                    matrix.mean_row_count_sync()
 
 
 class TestSparse(unittest.TestCase):
+    def test_bsr_mv_batch_auto_rule(self):
+        """Check AUTO choices for scalar and 3x3 blocks across batch sizes."""
+        from warp._src.sparse_multi_rhs import auto_strategy  # noqa: PLC0415
+
+        rows, columns = "rows", "columns"
+        counts = (2, 4, 5, 8, 33, 64)
+        cases = {(1, 1): (rows,) * 6, (3, 3): (rows,) * 2 + (columns,) * 4}
+        for block, choices in cases.items():
+            for count, choice in zip(counts, choices, strict=True):
+                self.assertEqual(auto_strategy(block, count, True), choice, (block, count))
+                self.assertEqual(auto_strategy(block, count, False), rows, (block, count))
+        # A known row length moves CSR matrices with long rows to COLUMNS from four vectors.
+        for mean_row_count, choices in ((9.0, (rows,) * 6), (27.0, (rows,) + (columns,) * 5)):
+            for count, choice in zip(counts, choices, strict=True):
+                self.assertEqual(auto_strategy((1, 1), count, True, mean_row_count), choice, (mean_row_count, count))
+                self.assertEqual(auto_strategy((1, 1), count, False, mean_row_count), rows, (mean_row_count, count))
+
     def test_bsr_copy_scale(self):
         nrow = 6
         bsize = 2
@@ -1384,25 +2769,124 @@ class TestSparse(unittest.TestCase):
         diag_pruned = _bsr_pruned(diag_copy)
         self.assertEqual(diag_pruned.nnz_sync(), 0)
 
+    @unittest.skipUnless(wp.is_cpu_available(), "Requires CPU support")
+    def test_bsr_mv_tile_size_cpu_blocks(self):
+        with mock.patch.object(wp.config, "enable_cpu_blocks", True):
+            make_test_bsr_mv_tile_size((3, 2))(self, "cpu")
+
+    @unittest.skipUnless(wp.is_cpu_available(), "Requires CPU support")
+    def test_bsr_mm_tile_size_cpu_blocks(self):
+        with mock.patch.object(wp.config, "enable_cpu_blocks", True):
+            make_test_bsr_mm_tile_size((3, 2))(self, "cpu")
+
+    @unittest.skipUnless(wp.is_cpu_available(), "Requires CPU support")
+    def test_bsr_mv_tile_size_without_cpu_blocks(self):
+        rng = np.random.default_rng(123)
+
+        A = _make_dense_bsr(6, 80, (3, 2), rng, "cpu")
+        A_dense = _bsr_to_dense(A)
+
+        x_np = rng.random(size=80 * 2)
+        y0_np = rng.random(size=6 * 3)
+        x = wp.array(x_np, dtype=wp.float64, device="cpu")
+        y = wp.array(y0_np, dtype=wp.float64, device="cpu")
+
+        with mock.patch.object(wp.config, "enable_cpu_blocks", False):
+            with self.assertRaisesRegex(ValueError, r"tile_size=32 .* wp\.config\.enable_cpu_blocks is True"):
+                bsr_mv(A, x, y, alpha=2.0, beta=0.5, tile_size=32)
+            assert_np_equal(y.numpy(), y0_np)
+
+            bsr_mv(A, x, y, alpha=2.0, beta=0.5, tile_size=1)
+            assert_np_equal(y.numpy(), 2.0 * A_dense @ x_np + 0.5 * y0_np, tol=1.0e-10)
+
+            y = wp.array(y0_np, dtype=wp.float64, device="cpu")
+            x = bsr_mv(A, y, transpose=True, tile_size=32)
+            assert_np_equal(x.numpy(), A_dense.T @ y0_np, tol=1.0e-10)
+
+    @unittest.skipUnless(wp.is_cpu_available(), "Requires CPU support")
+    def test_bsr_mm_tile_size_without_cpu_blocks(self):
+        rng = np.random.default_rng(123)
+
+        x = _make_dense_bsr(4, 80, (3, 2), rng, "cpu")
+        y = _make_dense_bsr(80, 3, (2, 3), rng, "cpu")
+        xy_dense = _bsr_to_dense(x) @ _bsr_to_dense(y)
+
+        z = bsr_from_triplets(
+            4,
+            3,
+            wp.array([0, 1, 3], dtype=int, device="cpu"),
+            wp.array([2, 0, 1], dtype=int, device="cpu"),
+            wp.array(rng.random(size=(3, 3, 3)), dtype=wp.float64, device="cpu"),
+        )
+        z0_dense = _bsr_to_dense(z)
+
+        with mock.patch.object(wp.config, "enable_cpu_blocks", False):
+            with self.assertRaisesRegex(ValueError, r"tile_size=32 .* wp\.config\.enable_cpu_blocks is True"):
+                bsr_mm(x, y, z, alpha=2.0, beta=0.5, tile_size=32)
+            self.assertEqual(z.nnz, 3)
+            assert_np_equal(_bsr_to_dense(z), z0_dense)
+
+            bsr_mm(x, y, z, alpha=2.0, beta=0.5, tile_size=1)
+            assert_np_equal(_bsr_to_dense(z), 2.0 * xy_dense + 0.5 * z0_dense, tol=1.0e-10)
+
+    def test_bsr_compress_cpu_capture_defers_nnz(self):
+        """Test that a recorded compact compression makes nnz_sync() raise inside a CPU capture."""
+        device = wp.get_device("cpu")
+
+        compact = _make_compress_capture_matrix(device, wp.float32)
+        with self.assertRaisesRegex(NotImplementedError, r"nnz_sync\(\) cannot read a topology update recorded"):
+            with wp.ScopedCapture(device=device, force_module_load=False):
+                bsr_compress(compact, inplace=True)
+                compact.nnz_sync()
+
+        # Padded compression keeps the row-capacity offsets, so the block count stays readable.
+        padded = _make_compress_capture_matrix(device, wp.float32)
+        padded.row_counts = wp.array([3, 3], dtype=int, device=device)
+        with wp.ScopedCapture(device=device, force_module_load=False):
+            bsr_compress(padded, inplace=True, topology="padded")
+            self.assertEqual(padded.nnz_sync(), 6)
+
 
 add_function_test(TestSparse, "test_csr_from_triplets", test_csr_from_triplets, devices=devices)
 add_function_test(TestSparse, "test_bsr_from_triplets", test_bsr_from_triplets, devices=devices)
+add_function_test(TestSparse, "test_bsr_mapped_triplets", test_bsr_mapped_triplets, devices=devices)
 add_function_test(
     TestSparse,
     "test_bsr_from_triplets_prune_numerical_zeros",
     test_bsr_from_triplets_prune_numerical_zeros,
     devices=devices,
 )
+add_function_test(
+    TestSparse,
+    "test_bsr_from_triplets_packed_key_boundaries",
+    test_bsr_from_triplets_packed_key_boundaries,
+    devices=devices,
+)
+add_function_test(TestSparse, "test_bsr_stale_compact_tail", test_bsr_stale_compact_tail, devices=devices)
+add_function_test(TestSparse, "test_bsr_nnz_sync_transfer", test_bsr_nnz_sync_transfer, devices=devices)
 add_function_test(TestSparse, "test_bsr_gapped_layout", test_bsr_gapped_layout, devices=devices)
 add_function_test(TestSparse, "test_bsr_get_diag", test_bsr_get_set_diag, devices=devices)
 add_function_test(TestSparse, "test_bsr_split_merge", test_bsr_split_merge, devices=devices)
 add_function_test(TestSparse, "test_bsr_assign_masked", test_bsr_assign_masked, devices=devices)
 add_function_test(TestSparse, "test_bsr_from_triplets_gradient", test_bsr_from_triplets_gradient, devices=devices)
 add_function_test(TestSparse, "test_bsr_compress_gradient", test_bsr_compress_gradient, devices=devices)
+add_function_test(TestSparse, "test_bsr_compress_structure_only", test_bsr_compress_structure_only, devices=devices)
 
 add_function_test(TestSparse, "test_csr_transpose", make_test_bsr_transpose((1, 1), wp.float32), devices=devices)
+add_function_test(
+    TestSparse, "test_bsr_transpose_padded_column_bounds", test_bsr_transpose_padded_column_bounds, devices=devices
+)
 add_function_test(TestSparse, "test_bsr_transpose_1_3", make_test_bsr_transpose((1, 3), wp.float32), devices=devices)
 add_function_test(TestSparse, "test_bsr_transpose_3_3", make_test_bsr_transpose((3, 3), wp.float64), devices=devices)
+add_function_test(
+    TestSparse, "test_bsr_transpose_rebuild_1_1", make_test_bsr_transpose_rebuild((1, 1), wp.float32), devices=devices
+)
+add_function_test(
+    TestSparse, "test_bsr_transpose_rebuild_2_3", make_test_bsr_transpose_rebuild((2, 3), wp.float32), devices=devices
+)
+add_function_test(
+    TestSparse, "test_bsr_transpose_rebuild_3_3", make_test_bsr_transpose_rebuild((3, 3), wp.float64), devices=devices
+)
 
 add_function_test(TestSparse, "test_csr_axpy", make_test_bsr_axpy((1, 1), wp.float32), devices=devices)
 add_function_test(TestSparse, "test_bsr_axpy_1_3", make_test_bsr_axpy((1, 3), wp.float32), devices=devices)
@@ -1423,8 +2907,48 @@ add_function_test(
 )
 
 add_function_test(TestSparse, "test_csr_mv", make_test_bsr_mv((1, 1), wp.float32), devices=devices)
+add_function_test(TestSparse, "test_bsr_mv_batch", test_bsr_mv_batch, devices=devices)
+add_function_test(TestSparse, "test_bsr_mv_batch_selection", test_bsr_mv_batch_selection, devices=devices)
+add_function_test(TestSparse, "test_bsr_mv_batch_gradient", test_bsr_mv_batch_gradient, devices=devices)
+add_function_test(TestSparse, "test_bsr_mean_row_count_sync", test_bsr_mean_row_count_sync, devices=devices)
 add_function_test(TestSparse, "test_bsr_mv_1_3", make_test_bsr_mv((1, 3), wp.float32), devices=devices)
 add_function_test(TestSparse, "test_bsr_mv_3_3", make_test_bsr_mv((3, 3), wp.float64), devices=devices)
+
+add_function_test(TestSparse, "test_csr_mv_gradient", make_test_bsr_mv_gradient((1, 1), wp.float32), devices=devices)
+add_function_test(
+    TestSparse, "test_bsr_mv_gradient_2_3", make_test_bsr_mv_gradient((2, 3), wp.float64), devices=devices
+)
+add_function_test(TestSparse, "test_bsr_mv_gradient_aliasing", test_bsr_mv_gradient_aliasing, devices=devices)
+add_function_test(TestSparse, "test_csr_mm_gradient", make_test_bsr_mm_gradient((1, 1), wp.float32), devices=devices)
+add_function_test(
+    TestSparse, "test_bsr_mm_gradient_2_3", make_test_bsr_mm_gradient((2, 3), wp.float64), devices=devices
+)
+add_function_test(TestSparse, "test_bsr_mm_gradient_aliasing", test_bsr_mm_gradient_aliasing, devices=devices)
+add_function_test(
+    TestSparse, "test_bsr_product_gradient_operand_rebuilt", test_bsr_product_gradient_operand_rebuilt, devices=devices
+)
+add_function_test(
+    TestSparse, "test_bsr_product_gradient_retain_grad", test_bsr_product_gradient_retain_grad, devices=devices
+)
+add_function_test(TestSparse, "test_bsr_mv_gradient_zero_alpha", test_bsr_mv_gradient_zero_alpha, devices=devices)
+add_function_test(
+    TestSparse, "test_bsr_product_gradient_array_access", test_bsr_product_gradient_array_access, devices=devices
+)
+add_function_test(
+    TestSparse,
+    "test_bsr_gradient_capturability",
+    test_bsr_gradient_capturability,
+    devices=cuda_test_devices_with_mempool,
+)
+
+add_function_test(TestSparse, "test_csr_mv_tile_size", make_test_bsr_mv_tile_size((1, 1)), devices=cuda_test_devices)
+add_function_test(
+    TestSparse, "test_bsr_mv_tile_size_3_2", make_test_bsr_mv_tile_size((3, 2)), devices=cuda_test_devices
+)
+add_function_test(TestSparse, "test_csr_mm_tile_size", make_test_bsr_mm_tile_size((1, 1)), devices=cuda_test_devices)
+add_function_test(
+    TestSparse, "test_bsr_mm_tile_size_3_2", make_test_bsr_mm_tile_size((3, 2)), devices=cuda_test_devices
+)
 
 add_function_test(TestSparse, "test_capturability", test_capturability, devices=cuda_test_devices_with_mempool)
 add_function_test(
@@ -1437,13 +2961,55 @@ add_function_test(
     TestSparse,
     "test_bsr_compress_trailing_capacity_capturability",
     test_bsr_compress_trailing_capacity_capturability,
-    devices=cuda_test_devices_with_mempool,
+    devices=devices_with_graph_capture_allocation,
+)
+add_function_test(
+    TestSparse,
+    "test_bsr_compress_out_of_range_columns",
+    test_bsr_compress_out_of_range_columns,
+    devices=devices,
 )
 add_function_test(
     TestSparse,
     "test_bsr_compress_compact_capturability",
     test_bsr_compress_compact_capturability,
-    devices=cuda_test_devices_with_mempool,
+    devices=devices_with_graph_capture_allocation,
+)
+add_function_test(
+    TestSparse,
+    "test_bsr_compress_capture_inplace_compact",
+    test_bsr_compress_capture_inplace_compact,
+    devices=devices_with_graph_capture_allocation,
+)
+add_function_test(
+    TestSparse,
+    "test_bsr_compress_capture_inplace_padded",
+    test_bsr_compress_capture_inplace_padded,
+    devices=devices_with_graph_capture_allocation,
+)
+add_function_test(
+    TestSparse,
+    "test_bsr_compress_capture_out_of_place",
+    test_bsr_compress_capture_out_of_place,
+    devices=devices_with_graph_capture_allocation,
+)
+add_function_test(
+    TestSparse,
+    "test_bsr_compress_capture_structure_only",
+    test_bsr_compress_capture_structure_only,
+    devices=devices_with_graph_capture_allocation,
+)
+add_function_test(
+    TestSparse,
+    "test_bsr_compress_capture_empty",
+    test_bsr_compress_capture_empty,
+    devices=devices_with_graph_capture_allocation,
+)
+add_function_test(
+    TestSparse,
+    "test_bsr_compress_capture_blocks",
+    test_bsr_compress_capture_blocks,
+    devices=devices_with_graph_capture_allocation,
 )
 add_function_test(
     TestSparse,
@@ -1478,6 +3044,13 @@ add_function_test(
 add_function_test(TestSparse, "test_bsr_mm_max_new_nnz", test_bsr_mm_max_new_nnz, devices=devices, check_output=False)
 
 add_function_test(TestSparse, "test_bsr_alloc", test_bsr_alloc, devices=devices)
+add_function_test(
+    TestSparse,
+    "test_bsr_set_zero_row_capacity_after_shrink",
+    test_bsr_set_zero_row_capacity_after_shrink,
+    devices=devices,
+)
+add_function_test(TestSparse, "test_bsr_scaled_expression_add_sub", test_bsr_scaled_expression_add_sub, devices=devices)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

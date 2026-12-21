@@ -83,7 +83,7 @@ def cluster_nctarank() -> wp.uint32: ...
 
 
 def make_cluster_probe(cluster_dim: int, grid_stride: bool):
-    """A clustered kernel where each leading CTA records its rank and cluster size."""
+    """Create a clustered kernel that records each leading CTA's rank and cluster size."""
 
     @wp.kernel(cluster_dim=cluster_dim, grid_stride=grid_stride, enable_backward=False, module="unique")
     def probe(rank: wp.array[wp.uint32], size: wp.array[wp.uint32]):
@@ -134,8 +134,11 @@ def cluster_lean_fill(a: wp.array[int]):
 
 
 def run_cluster_probe(test, probe, cluster_total, n_clusters, device, block_dim=32):
-    """Launch *probe* and verify every CTA sees the requested cluster size and a
-    valid rank within its cluster."""
+    """Launch ``probe`` and verify each CTA's cluster size and rank.
+
+    Require every CTA to see the requested cluster size and a valid rank within
+    its cluster.
+    """
     n_blocks = n_clusters * cluster_total
     rank = wp.zeros(n_blocks, dtype=wp.uint32, device=device)
     size = wp.zeros(n_blocks, dtype=wp.uint32, device=device)
@@ -373,10 +376,9 @@ def test_max_cluster_dim_unsupported_returns_one(test, device):
 
 
 def test_get_cuda_max_cluster_dim_preserves_module_block_dim(test, device):
-    """Verify ``get_cuda_max_cluster_dim`` restores ``module.options["block_dim"]`` after probing.
+    """Verify ``get_cuda_max_cluster_dim`` leaves ``module.options["block_dim"]`` unchanged.
 
-    The query loads the module at a probe ``block_dim``, which mutates ``module.options["block_dim"]`` as a side
-    effect. It must restore the prior value so later launches that rely on the default are unaffected.
+    Probing at a non-default ``block_dim`` loads a separate module variant and must not retarget the module default.
     """
 
     @wp.kernel(module="unique")

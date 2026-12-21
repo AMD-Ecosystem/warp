@@ -15,72 +15,28 @@ For information on module-level and kernel-level settings, see :doc:`/user_guide
 """
 
 import os as _os
+import platform as _platform
 import sys as _sys
 import types as _types
 from enum import IntEnum as _IntEnum
 
 from warp._src.logger import LOG_INFO as _LOG_INFO
-from warp._src.logger import log_warning as _log_warning
-
-_deprecated_verbose_warning_seen = False
-_deprecated_quiet_warning_seen = False
-_suppress_verbose_log_level_mapping = False
-
-
-def _is_internal_warp_config_access() -> bool:
-    try:
-        # Temporary verbose/quiet migration hook. Frame depth 3 assumes:
-        # _is_internal_warp_config_access -> _warn_deprecated_config_access
-        # -> module __getattribute__/__setattr__ -> caller. Remove this when
-        # verbose/quiet are removed.
-        module_name = _sys._getframe(3).f_globals.get("__name__", "")
-    except ValueError:
-        return False
-    return module_name == "warp" or module_name.startswith("warp.")
-
-
-def _warn_deprecated_config_access(name: str) -> None:
-    global _deprecated_verbose_warning_seen, _deprecated_quiet_warning_seen
-
-    if _is_internal_warp_config_access():
-        return
-
-    if name == "verbose":
-        if _deprecated_verbose_warning_seen:
-            return
-        message = "warp.config.verbose is deprecated; use warp.config.log_level = warp.LOG_DEBUG instead."
-    elif name == "quiet":
-        if _deprecated_quiet_warning_seen:
-            return
-        message = (
-            "warp.config.quiet is deprecated; use warp.config.log_level = warp.LOG_WARNING to suppress the init banner."
-        )
-    else:
-        return
-
-    _log_warning(message, category=DeprecationWarning, stacklevel=3)
-    if name == "verbose":
-        _deprecated_verbose_warning_seen = True
-    else:
-        _deprecated_quiet_warning_seen = True
 
 
 class _ConfigModule(_types.ModuleType):
-    def __getattribute__(self, name):
-        if name in ("verbose", "quiet"):
-            _warn_deprecated_config_access(name)
-        return super().__getattribute__(name)
-
     def __setattr__(self, name, value):
-        if name in ("verbose", "quiet"):
-            _warn_deprecated_config_access(name)
         if name == "launch_array_access_mode" and not isinstance(value, LaunchArrayAccessMode):
             raise ValueError(
                 f"warp.config.launch_array_access_mode must be a warp.config.LaunchArrayAccessMode value, got {value!r}"
             )
         if name == "deterministic" and not isinstance(value, DeterministicMode):
             raise ValueError(f"warp.config.deterministic must be a warp.DeterministicMode value, got {value!r}")
+        previous = self.__dict__.get(name)
         super().__setattr__(name, value)
+        if name == "enable_array_function_overrides" and bool(previous) != bool(value):
+            from warp._src.function_dispatch import set_function_overrides_enabled  # noqa: PLC0415
+
+            set_function_overrides_enabled(bool(value))
 
 
 def _install_config_module_hooks() -> None:
@@ -133,7 +89,7 @@ Note: Strict and checked modes impact performance.
 """
 
 
-version: str = "1.17.0.dev4"
+version: str = "1.20.1"
 """Warp version string"""
 
 verify_fp: bool = False
@@ -164,6 +120,33 @@ Prints information about each kernel launch including:
 Note: Enabling this flag impacts performance.
 """
 
+enable_array_function_overrides: bool = False
+"""Enable ``__warp_function__`` overrides for supported Warp host APIs.
+
+This setting controls host Python APIs, such as :func:`warp.launch` and
+:func:`warp.copy`; it does not change ``@wp.func`` definitions or
+``wp.Function`` overload resolution. The hook name follows PyTorch's
+``__torch_function__`` and NumPy's ``__array_function__`` conventions.
+
+Enable this at startup, before saving or importing aliases of Warp APIs.
+This includes importing integrations that cache or wrap Warp functions.
+Applications that never enable it call the original functions directly, including
+array initialization, without forwarding wrappers or per-call flag checks.
+See :doc:`/user_guide/interoperability/array_function_overrides` for coverage and protocol details.
+
+Changing this process-wide setting switches registered bindings in loaded Warp
+modules and the native array initializer. Aliases saved before activation keep
+their native outer entry points, which may still call wrapped helpers internally.
+Aliases saved while enabled retain their wrapper and honor subsequent flag
+changes. Change the setting only between tracing sessions, without concurrent calls.
+
+Hooks can delegate directly: overrides are automatically suppressed in the current
+execution context while a hook or native implementation runs. Graph replay and
+saved launch-command execution bypass the protocol.
+
+Note: Enabling this flag impacts performance even when no operand defines a hook.
+"""
+
 mode: str = "release"
 """Compilation mode for Warp kernels.
 
@@ -187,24 +170,8 @@ Note: Higher optimization levels increase compilation time but may improve run-t
 This setting can be overridden at the module level by setting the ``"optimization_level"`` module option.
 """
 
-verbose: bool = False
-"""Enable detailed logging during code generation and compilation.
-
-.. deprecated::
-    Use ``warp.config.log_level = warp.LOG_DEBUG`` instead. Reading or setting
-    this flag emits a ``DeprecationWarning`` for external callers.
-"""
-
 verbose_warnings: bool = False
 """Enable extended warning messages with source location information."""
-
-quiet: bool = False
-"""Disable Warp module initialization messages.
-
-.. deprecated::
-    Use ``warp.config.log_level = warp.LOG_WARNING`` instead. Reading or setting
-    this flag emits a ``DeprecationWarning`` for external callers.
-"""
 
 log_level: int = _LOG_INFO
 """Log level threshold for Warp's logging infrastructure.
@@ -222,6 +189,14 @@ enable_vector_component_overwrites: bool = False
 """Allow multiple writes to vector/matrix/quaternion components.
 
 Note: Enabling this may significantly increase kernel compilation time.
+"""
+
+enable_wide_array_access: bool = True
+"""Load and store array elements as 8- or 16-byte words on CUDA devices when the array is aligned.
+
+Applies to stores of 16-byte and larger elements, such as ``wp.vec4`` and ``wp.mat44``, and loads of
+16-byte elements with 4-byte components, such as ``wp.vec4`` and ``wp.quat``. Set to ``False`` to use
+plain element accesses instead.
 """
 
 legacy_scalar_return_types: bool = False
@@ -312,7 +287,18 @@ This setting can be overridden at the module level by setting the ``"compile_tim
 enable_backward: bool = True
 """Enable compilation of kernel backward passes.
 
-This setting can be overridden at the module level by setting the ``"enable_backward"`` module option.
+This setting can be overridden at the module level by setting the ``"enable_backward"`` module option,
+and for a single kernel by the ``@wp.kernel(enable_backward=...)`` argument.
+"""
+
+enable_cpu_blocks: bool = False
+"""Enable experimental CPU kernel launches with more than one logical thread per block.
+
+When ``False``, CPU launches use one logical thread per block, preserving the
+historical CPU execution model. When ``True``, omitted or non-positive block
+dimensions default to 256, and block dimensions from 2 through 1024 run with
+cooperative fibers. Pass ``block_dim=1`` explicitly to use one logical thread
+per block with this setting enabled.
 """
 
 default_grid_stride: bool = True
@@ -336,7 +322,7 @@ This setting can be overridden at the module level by setting the
 enable_mathdx_solver: bool = True
 """Use libmathdx (cuSolverDx) for tile solver ops on GPU when available.
 
-Controls all cuSolverDx-backed ops: :func:`tile_cholesky <warp._src.lang.tile_cholesky>`
+Controls all cuSolverDx-backed ops: :func:`tile_lu <warp._src.lang.tile_lu>`, :func:`tile_cholesky <warp._src.lang.tile_cholesky>`
 (and its adjoint), :func:`tile_cholesky_solve <warp._src.lang.tile_cholesky_solve>`,
 :func:`tile_lower_solve <warp._src.lang.tile_lower_solve>`, and
 :func:`tile_upper_solve <warp._src.lang.tile_upper_solve>`.
@@ -359,23 +345,36 @@ This setting can be overridden at the module level by setting the
 ``"enable_mathdx_fft"`` module option.
 """
 
-cpu_compiler_flags: str | None = None
+cpu_compiler_flags: str | None = (
+    "-march=native -mllvm=-inline-threshold=9000 -mllvm=-inline-cold-callsite-threshold=3000"
+    " -mllvm=-slp-recursion-max-depth=4"
+    # Prefer zero idioms over arbitrary register contents for unused operands.
+    # Otherwise packed operations can process denormals in unused SIMD lanes.
+    # This option targets x86 SIMD merge operands; omit it on other architectures.
+    + (" -mllvm=-undef-reg-clearance=4294967295" if _platform.machine().lower() in ("x86_64", "amd64") else "")
+)
 """Flags controlling CPU kernel compilation.
 
-Warp acts as a compiler driver for the embedded Clang frontend. The flag
-``-march=native`` is intercepted and triggers host CPU feature detection
-(equivalent to ``llvm::sys::getHostCPUName()`` + ``getHostCPUFeatures()``).
-All other flags are passed through to the Clang frontend as-is.
+The default detects host CPU features, raises LLVM's inlining thresholds,
+and limits SLP recursion depth to four instead of LLVM's default 12. On x86-64,
+it also favors clearing unused scalar-conversion operands to avoid denormal
+penalties in unused SIMD lanes. This does not flush valid subnormal values.
+Set this to ``None`` to retain host feature detection with LLVM's default
+optimization settings.
+``""`` compiles for a generic CPU target. A flag string can include
+``-march=native``, Clang frontend flags, and LLVM arguments in either
+``-mllvm <option>`` or ``-mllvm=<option>`` form. Use ``-fno-vectorize`` to
+disable loop vectorization or ``-fno-slp-vectorize`` to disable SLP
+vectorization for a module.
 
-The value controls both CPU target detection and extra compiler flags:
+The ``"cpu_compiler_flags"`` module option replaces this global string for
+that module. Use ``"-march=native"`` to keep host feature detection while
+using LLVM's default optimization settings. ``None`` at
+the module level inherits the global setting.
 
-- ``None`` (default): detect host CPU features (equivalent to ``"-march=native"``).
-- ``""``: disable host CPU detection; compile for a generic target.
-- ``"-march=native"``: explicitly detect host CPU features.
-- ``"-march=native -fno-vectorize"``: detect host CPU + pass ``-fno-vectorize``.
-- ``"-fno-vectorize"``: generic target + pass ``-fno-vectorize``.
-
-Changing this setting invalidates the kernel cache.
+The resolved flag string is part of the module cache key.
+LLVM options are a power-user feature with process-wide caveats; see
+:ref:`cpu-llvm-compiler-options`.
 """
 
 llvm_cuda: bool = False
@@ -387,8 +386,57 @@ enable_graph_capture_module_load_by_default: bool = True
 Only affects systems with CUDA driver versions below 12.3.
 """
 
-enable_mempools_at_init: bool = True
-"""Enable CUDA memory pools during device initialization when supported."""
+enable_mempools_at_init: bool = _os.environ.get("WARP_ENABLE_MEMPOOLS_AT_INIT", "1").lower() not in ("0", "false", "no")
+"""Enable CUDA memory pools during device initialization when supported.
+
+Set ``WARP_ENABLE_MEMPOOLS_AT_INIT`` to ``0``, ``false``, or ``no`` before
+importing Warp to disable automatic memory pool initialization (e.g. when
+sharing the process with a framework that owns its own GPU allocator).
+"""
+
+
+def _mempool_release_threshold_from_env() -> int | float | None:
+    value = _os.environ.get("WARP_MEMPOOL_RELEASE_THRESHOLD", "").strip()
+    if not value:
+        return None
+    try:
+        threshold = int(value)  # integers stay exact up to 2**64 - 1, which a double cannot carry
+    except ValueError:
+        try:
+            threshold = float(value)
+        except ValueError:
+            threshold = -1.0
+    if not (0 <= threshold <= 2**64 - 1) or (threshold > 1 and threshold != int(threshold)):
+        raise ValueError(
+            "WARP_MEMPOOL_RELEASE_THRESHOLD must be a fraction from 0 to 1 or a whole number of bytes up to "
+            f"2**64 - 1, got {value!r}"
+        )
+    return threshold if 0.0 < threshold <= 1.0 else int(threshold)
+
+
+mempool_release_threshold: int | float | None = _mempool_release_threshold_from_env()
+"""Memory pool release threshold applied to every CUDA device at initialization.
+
+The threshold is how much freed memory a device's memory pool holds before it
+returns memory to the driver at the next stream, event or device
+synchronization. ``None`` keeps the driver default of zero on CUDA, which
+returns every freed block at the next synchronization; a workload that allocates
+and frees temporaries on every step and synchronizes in between then pays that
+release on every synchronization. Values between 0 and 1 are a fraction of the device's
+memory, larger values are bytes, as for
+:func:`warp.set_mempool_release_threshold`, which changes one device at any
+time.
+
+Read once from the ``WARP_MEMPOOL_RELEASE_THRESHOLD`` environment variable at
+import, for example ``0.5``; a value that is neither a fraction from 0 to 1 nor a
+whole number of bytes up to 2**64 - 1 is rejected at import. Applies to every device that supports memory pools.
+
+On HIP, ``None`` applies the maximum to a pool that still has the driver default,
+so the pool keeps freed blocks across synchronizations instead of returning each
+one, because kernels that communicate through freshly mapped pool memory have
+hung on it (see ``KNOWN_ISSUES-AMD.md``). A threshold another library set before
+Warp initialized is kept, and ``0`` restores the driver default.
+"""
 
 track_memory: bool = False
 """Enable tracking of memory allocations at initialization.
@@ -411,7 +459,12 @@ if each nested loop is below the ``max_unroll`` threshold.
 This setting can be overridden at the module level by setting the ``"max_unroll"`` module option.
 """
 
-hip_fast_fp_atomics: bool = _os.environ.get("WARP_HIP_FAST_FP_ATOMICS", "0") == "1"
+hip_fast_fp_atomics: bool = _os.environ.get("WARP_HIP_FAST_FP_ATOMICS", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
 """Lower float32 atomic accumulation to the hardware atomic on HIP devices.
 
 HIP compiles ``atomicAdd()`` on a float to a compare-and-swap retry loop, because
@@ -424,7 +477,7 @@ the vector, matrix, quaternion and transform overloads, which accumulate
 component by component. ``atomic_max``, ``atomic_min`` and the float64 forms are
 unaffected.
 
-Off by default. The hardware instruction silently discards every update whose
+On by default. The hardware instruction silently discards every update whose
 target is host-coherent memory, because it executes in the GPU's L2 cache and
 host-coherent pages are mapped to bypass it. Warp's own managed allocations —
 the UMA hybrid allocator and :class:`~warp.ReadbackBuffer` — are marked
@@ -434,9 +487,12 @@ is safe on them.
 It is **not** safe on managed memory Warp did not allocate that way, notably
 arrays from :class:`~warp.CudaManagedAllocator`, whose CUDA managed-memory
 coherence contract Warp does not silently change. A float32 atomic into such an
-array is discarded with no error. Has no effect on CUDA devices or on the CPU.
+array is discarded with no error; set this to ``False`` (or
+``WARP_HIP_FAST_FP_ATOMICS=0``) for code that accumulates into such memory. Has no
+effect on CUDA devices or on the CPU.
 
-Read once from the ``WARP_HIP_FAST_FP_ATOMICS`` environment variable at import.
+Read once from the ``WARP_HIP_FAST_FP_ATOMICS`` environment variable at import;
+``0``, ``false``, ``no`` or ``off`` turn it off.
 Set it before the modules it should apply to are created, since each module
 captures the value when it is defined. It can also be overridden per module by
 setting the ``"hip_fast_fp_atomics"`` module option.
@@ -519,7 +575,8 @@ option.
 deterministic_debug: bool = False
 """Enable debug diagnostics for deterministic execution mode.
 
-When enabled, deterministic scatter overflows may emit device-side diagnostics.
+When enabled, deterministic buffer overflows and slot-assignment mismatches may
+emit device-side diagnostics, including during CUDA graph replay.
 This setting is intended for debugging capacity issues and should remain disabled
 for normal execution, especially when CUDA graph capture is performance-critical.
 """

@@ -5,32 +5,8 @@
 // adjoint, plus the tile_cholesky / tile_cholesky_inplace entry templates and
 // the tile_cholesky adjoint dispatch.
 //
-// Performance: cooperative scalar vs cuSolverDx (L40, sm_89, fp64, block_dim=32)
-//
-//   tile_cholesky  (factorization)
-//     n   mathdx (us)   scalar (us)   scalar/mathdx
-//     4         15.0          15.9         1.06x
-//     8         16.1          19.0         1.18x
-//    16         18.1          27.5         1.52x
-//    32         25.3          53.9         2.13x
-//    64         54.3         159.4         2.94x
-//
-//   adj_tile_cholesky  (Murray 2016 derivative, gemm + 2 trsm composition)
-//     measured indirectly via tile_cholesky_solve (n=8, m_rhs=8, batch=64):
-//     mathdx 16.7us, scalar 21.1us, 1.27x; widens to 4.4x at n=64.
-//
-// cuSolverDx wins at every size we measured. The gap is within noise at n<=8,
-// modest at n=16 (~1.5x), and grows quickly past that. Cholesky has more
-// inherent serialization than matmul (sequential outer column loop in
-// factorization, two sequential triangular solves in the adjoint), so the
-// matmul-style "scalar wins at small tiles" pattern does not appear here.
-//
-// The cooperative scalar path is therefore primarily a correctness fallback
-// for builds without libmathdx and for users who want to skip the slow LTO
-// compilation cost during development. Users can route a kernel through the
-// scalar path on a libmathdx-enabled build by setting the module option
-// `enable_mathdx_solver=False` (or globally via
-// `wp.config.enable_mathdx_solver = False`).
+// The native path also supports builds without libmathdx, and can be selected
+// with the enable_mathdx_solver module option or wp.config.enable_mathdx_solver.
 
 #pragma once
 
@@ -54,32 +30,11 @@ namespace partitioned_gemm {
 // Upper=false: A = L L^T, L is lower triangular
 // Upper=true:  A = U^T U, U is upper triangular
 //
-// Cooperative structure:
-//   - Outer j loop (column index): SEQUENTIAL -- column j depends on
-//     columns 0..j-1. All threads execute it in lockstep.
-//   - Diagonal element L[j,j] = sqrt(A[j,j] - sum_{k<j} L[j,k]^2):
-//     ALL threads compute s and invS = 1/s redundantly into local registers.
-//     Reads of A[j,j] and previously-written L[j,k] (k<j) are race-free since
-//     this iteration is past the WP_TILE_SYNC at the end of iteration j-1.
-//     Only thread 0 writes Out[j,j] = s. No shared-mem cell, no extra sync.
-//
-//     Tradeoff: a thread-0-broadcast variant via __shared__ T s_cell would
-//     skip the redundant compute but plumb a shared-mem cell and add an extra
-//     sync per j. A parallel-reduction variant of the diagonal sum is also
-//     possible. Redundant compute is O(n^2/2) ops per factorization (~2000 ops
-//     at n=64) -- negligible vs the row-update work, so we pay it for code
-//     simplicity. Revisit if a benchmark shows the diagonal compute is hot.
-//   - Inner i = j+1..n loop (row updates): distributed over threads. Each
-//     thread owns a strided subset of i values.
-//   - "Zero opposite triangle" pass: distributed over threads.
-//   - WP_TILE_SYNC() at the end of each j so the next column sees finished
-//     writes from this j.
-//
-// On CPU, WP_TILE_BLOCK_DIM == 1 collapses the thread-strided inner loops to
-// plain sequential, the thread-0 diagonal write executes on the only thread,
-// and WP_TILE_SYNC() is a no-op -- behaviour matches the prior single-threaded
-// scalar fallback.
-template <bool Upper, typename TileA, typename TileOut>
+// FP64 CUDA blocks with idle warps share each diagonal computation. Smaller
+// blocks retain the register-local diagonal: sharing adds communication without
+// eliminating a whole warp's work. FP32 uses the same register-local path.
+// All threads participate in the barriers, including cooperative CPU fibers.
+template <bool Upper, bool ZeroOpposite = true, typename TileA, typename TileOut>
 inline CUDA_CALLABLE void scalar_cholesky_impl(TileA& A, TileOut& Out)
 {
     using T = typename TileA::Type;
@@ -90,20 +45,40 @@ inline CUDA_CALLABLE void scalar_cholesky_impl(TileA& A, TileOut& Out)
     auto idx = [](int row, int col) { return Upper ? tile_coord(col, row) : tile_coord(row, col); };
 
     for (int j = 0; j < n; ++j) {
-        // Diagonal: redundant compute on all threads.
-        T s = A.data(tile_coord(j, j));
+        T inv_s;
+#if defined(__CUDA_ARCH__)
+        if constexpr (is_same<T, double>::value && WP_TILE_BLOCK_DIM > 32 && WP_TILE_BLOCK_DIM > n) {
+            __shared__ T reciprocal;
+            if (WP_TILE_THREAD_IDX == 0) {
+                T diagonal = A.data(tile_coord(j, j));
+                for (int k = 0; k < j; ++k) {
+                    T value = Out.data(idx(j, k));
+                    diagonal -= value * value;
+                }
+                diagonal = wp::sqrt(diagonal);
+                Out.data(idx(j, j)) = diagonal;
+                reciprocal = 1.0 / diagonal;
+            }
+            // Publish the diagonal and reciprocal before updating the column.
+            WP_TILE_SYNC();
+            inv_s = reciprocal;
+        } else
+#endif
+        {
+            T diagonal = A.data(tile_coord(j, j));
 
-        for (int k = 0; k < j; ++k) {
-            T r = Out.data(idx(j, k));
-            s -= r * r;
-        }
+            // In-place callers alias A and Out. Every CPU fiber must read the
+            // original diagonal before thread 0 overwrites it.
+            WP_TILE_SYNC();
 
-        s = wp::sqrt(s);
-        T invS = 1.0 / s;
-
-        // Only thread 0 writes the diagonal.
-        if (WP_TILE_THREAD_IDX == 0) {
-            Out.data(idx(j, j)) = s;
+            for (int k = 0; k < j; ++k) {
+                T value = Out.data(idx(j, k));
+                diagonal -= value * value;
+            }
+            diagonal = wp::sqrt(diagonal);
+            inv_s = 1.0 / diagonal;
+            if (WP_TILE_THREAD_IDX == 0)
+                Out.data(idx(j, j)) = diagonal;
         }
 
         // Row updates below the diagonal -- distributed across threads.
@@ -114,18 +89,160 @@ inline CUDA_CALLABLE void scalar_cholesky_impl(TileA& A, TileOut& Out)
                 s_i -= Out.data(idx(i, k)) * Out.data(idx(j, k));
             }
 
-            Out.data(idx(i, j)) = s_i * invS;
+            Out.data(idx(i, j)) = s_i * inv_s;
         }
 
         // Zero out the opposite triangle in column j -- distributed.
-        for (int k = j + 1 + WP_TILE_THREAD_IDX; k < n; k += WP_TILE_BLOCK_DIM) {
-            Out.data(idx(j, k)) = T {};
+        if constexpr (ZeroOpposite) {
+            for (int k = j + 1 + WP_TILE_THREAD_IDX; k < n; k += WP_TILE_BLOCK_DIM) {
+                Out.data(idx(j, k)) = T {};
+            }
         }
 
         WP_TILE_SYNC();
     }
 }
 
+#if defined(__HIP_DEVICE_COMPILE__)
+// HIP has no device solver library for tiles. A matrix that fits in one
+// wavefront is factored by wavefront 0 with one row per lane in registers:
+// right-looking, the pivot column exchanged by shuffles, so no shared-memory
+// round trips or block barriers inside the factorization. The subtraction
+// order matches scalar_cholesky_impl.
+// Capped at 32 rows on every wavefront size: each lane holds a full row, and the
+// factorization is unrolled, so larger rows cost registers and code size.
+template <int n> constexpr bool hip_wave_cholesky_fits()
+{
+    return n <= 32 && n <= WP_TILE_WARP_SIZE && WP_TILE_BLOCK_DIM >= n;
+}
+
+template <bool Upper, bool ZeroOpposite = true, typename TileA, typename TileOut>
+inline CUDA_CALLABLE void hip_wave_cholesky_impl(TileA& A, TileOut& Out)
+{
+    using T = typename TileA::Type;
+    constexpr int n = TileA::Layout::Shape::dim(1);
+
+    // Lower: (row, col), Upper: (col, row), as in scalar_cholesky_impl.
+    auto idx = [](int row, int col) { return Upper ? tile_coord(col, row) : tile_coord(row, col); };
+
+    const int lane = WP_TILE_THREAD_IDX;
+    if (lane < WP_TILE_WARP_SIZE) {
+        // row `lane` of the lower triangle; every load precedes every store, so
+        // in-place callers (A aliasing Out) are safe within the wavefront
+        T r[n];
+        WP_PRAGMA_UNROLL
+        for (int k = 0; k < n; ++k)
+            r[k] = (lane < n && k <= lane) ? A.data(idx(lane, k)) : T(0);
+
+        WP_PRAGMA_UNROLL
+        for (int j = 0; j < n; ++j) {
+            const T s = wp::sqrt(__shfl(r[j], j));
+            // Divide; r[j] * (1 / s) spills registers at n >= 28 on gfx1151 and
+            // sends the ROCm 7.2 compiler's instruction combiner into a loop
+            // that never finishes.
+            const T l = (lane == j) ? s : r[j] / s;
+            if (lane >= j)
+                r[j] = l;
+
+            // trailing update of row `lane`: a(lane, k) -= L(lane, j) * L(k, j)
+            WP_PRAGMA_UNROLL
+            for (int k = j + 1; k < n; ++k) {
+                const T lk = __shfl(l, k);
+                if (lane > j && k <= lane)
+                    r[k] -= l * lk;
+            }
+        }
+
+        if (lane < n) {
+            WP_PRAGMA_UNROLL
+            for (int k = 0; k < n; ++k) {
+                if (k <= lane)
+                    Out.data(idx(lane, k)) = r[k];
+                else if constexpr (ZeroOpposite)
+                    Out.data(idx(lane, k)) = T(0);
+            }
+        }
+    }
+    WP_TILE_SYNC();
+}
+
+// W < n <= 2W: each lane holds two rows, lane and lane + W, so one wavefront
+// still factors the tile in registers. Row j's pivot sits in lane j % W, in
+// the first or the second array by j / W; j is a constant once the loops
+// unroll, so the choice costs nothing. 4-byte types only: two rows of
+// doubles spill most of the registers, gain little over the scalar path, and
+// the ROCm 7.2 compiler miscompiles the n = 64 factor-and-solve kernel.
+template <typename T, int n> constexpr bool hip_wave_cholesky2_fits()
+{
+    return sizeof(T) == 4 && n > WP_TILE_WARP_SIZE && n <= 2 * WP_TILE_WARP_SIZE && n <= 64
+        && WP_TILE_BLOCK_DIM >= WP_TILE_WARP_SIZE;
+}
+
+template <bool Upper, bool ZeroOpposite = true, typename TileA, typename TileOut>
+inline CUDA_CALLABLE void hip_wave_cholesky2_impl(TileA& A, TileOut& Out)
+{
+    using T = typename TileA::Type;
+    constexpr int n = TileA::Layout::Shape::dim(1);
+    constexpr int W = WP_TILE_WARP_SIZE;
+
+    auto idx = [](int row, int col) { return Upper ? tile_coord(col, row) : tile_coord(row, col); };
+
+    const int lane = WP_TILE_THREAD_IDX;
+    if (lane < W) {
+        // rows r0 and r1 of the lower triangle; r1 beyond the tile holds zeros
+        // and never stores. Every load precedes every store, so in-place
+        // callers (A aliasing Out) are safe within the wavefront.
+        const int r0 = lane;
+        const int r1 = lane + W;
+        T a[n];
+        T b[n];
+        WP_PRAGMA_UNROLL
+        for (int k = 0; k < n; ++k) {
+            a[k] = (k <= r0) ? A.data(idx(r0, k)) : T(0);
+            b[k] = (r1 < n && k <= r1) ? A.data(idx(r1, k)) : T(0);
+        }
+
+        WP_PRAGMA_UNROLL
+        for (int j = 0; j < n; ++j) {
+            const T pivot = (j < W) ? a[j] : b[j];
+            const T s = wp::sqrt(__shfl(pivot, j % W));
+            // divide, as in hip_wave_cholesky_impl
+            const T la = (r0 == j) ? s : a[j] / s;
+            const T lb = (r1 == j) ? s : b[j] / s;
+            if (r0 >= j)
+                a[j] = la;
+            if (r1 >= j)
+                b[j] = lb;
+
+            // trailing update: a(r, k) -= L(r, j) * L(k, j); L(k, j) lives in
+            // lane k % W, in la for k < W and in lb above
+            WP_PRAGMA_UNROLL
+            for (int k = j + 1; k < n; ++k) {
+                const T lk = (k < W) ? __shfl(la, k) : __shfl(lb, k - W);
+                if (r0 > j && k <= r0)
+                    a[k] -= la * lk;
+                if (r1 > j && k <= r1)
+                    b[k] -= lb * lk;
+            }
+        }
+
+        WP_PRAGMA_UNROLL
+        for (int k = 0; k < n; ++k) {
+            if (k <= r0)
+                Out.data(idx(r0, k)) = a[k];
+            else if constexpr (ZeroOpposite)
+                Out.data(idx(r0, k)) = T(0);
+            if (r1 < n) {
+                if (k <= r1)
+                    Out.data(idx(r1, k)) = b[k];
+                else if constexpr (ZeroOpposite)
+                    Out.data(idx(r1, k)) = T(0);
+            }
+        }
+    }
+    WP_TILE_SYNC();
+}
+#endif
 
 // Cooperative scalar Cholesky adjoint, mirrors the libmathdx adjoint
 // structure but uses scalar inner kernels. Replaces the previous
@@ -145,9 +262,8 @@ inline CUDA_CALLABLE void scalar_cholesky_impl(TileA& A, TileOut& Out)
 // Each phase ends with WP_TILE_SYNC(). Intra-phase, every thread writes to a
 // unique address.
 //
-// CPU compile: __shared__ is replaced with stack arrays. WP_TILE_BLOCK_DIM == 1
-// makes thread-strided loops collapse to sequential. Behaviour matches the
-// previous single-threaded adjoint on CPU.
+// CPU blocks share W1 and W2 through the tile arena. The one-lane
+// specialization retains the original local stack arrays.
 //
 // Upper=false: A = L L^T, Upper=true: A = U^T U
 template <bool Upper, typename TileA, typename TileOut>
@@ -164,8 +280,17 @@ inline CUDA_CALLABLE void cooperative_scalar_cholesky_adj(TileA& adj_A, TileOut&
     __shared__ T W1[n * n];
     __shared__ T W2[n * n];
 #else
-    T W1[n * n];
-    T W2[n * n];
+    T W1_local[WP_TILE_BLOCK_DIM == 1 ? n * n : 1];
+    T W2_local[WP_TILE_BLOCK_DIM == 1 ? n * n : 1];
+    T* W1;
+    T* W2;
+    if constexpr (WP_TILE_BLOCK_DIM == 1) {
+        W1 = W1_local;
+        W2 = W2_local;
+    } else {
+        W1 = (T*)tile_shared_storage_t::alloc(int(sizeof(T) * n * n));
+        W2 = (T*)tile_shared_storage_t::alloc(int(sizeof(T) * n * n));
+    }
 #endif
 
     // Phase 1: gemm into W1.
@@ -245,6 +370,15 @@ inline CUDA_CALLABLE void cooperative_scalar_cholesky_adj(TileA& adj_A, TileOut&
         }
     }
     WP_TILE_SYNC();
+
+// HIP device code allocates W1/W2 as static shared arrays above, like CUDA; only the CPU
+// path took them from the tile arena.
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+    if constexpr (WP_TILE_BLOCK_DIM > 1) {
+        tile_shared_storage_t::alloc(-int(sizeof(T) * n * n));
+        tile_shared_storage_t::alloc(-int(sizeof(T) * n * n));
+    }
+#endif
 }
 
 
@@ -273,7 +407,14 @@ CUDA_CALLABLE TileOut& tile_cholesky_impl(Fwd fun_forward, TileA& A, TileOut& Ou
 
     Out = A;
 
-#if !defined(__CUDA_ARCH__) || WP_ENABLE_MATHDX == 0
+#if defined(__HIP_DEVICE_COMPILE__)
+    if constexpr (partitioned_gemm::hip_wave_cholesky_fits<TileA::Layout::Shape::dim(1)>())
+        partitioned_gemm::hip_wave_cholesky_impl<Upper>(A, Out);
+    else if constexpr (partitioned_gemm::hip_wave_cholesky2_fits<typename TileA::Type, TileA::Layout::Shape::dim(1)>())
+        partitioned_gemm::hip_wave_cholesky2_impl<Upper>(A, Out);
+    else
+        partitioned_gemm::scalar_cholesky_impl<Upper>(A, Out);
+#elif !defined(__CUDA_ARCH__) || WP_ENABLE_MATHDX == 0
     partitioned_gemm::scalar_cholesky_impl<Upper>(A, Out);
 #else
     if constexpr (wp_is_null_func<Fwd>::value) {
@@ -404,17 +545,24 @@ adj_tile_cholesky_impl(BkwdGemm fun_bkwd_gemm, BkwdTrsm fun_bkwd_trsm, TileOut& 
 }
 
 // Cholesky factorization (inplace) implementation.
-template <bool Upper, typename Fwd, typename TileA>
+template <bool Upper, bool ZeroOpposite, typename Fwd, typename TileA>
 CUDA_CALLABLE void tile_cholesky_inplace_impl(Fwd fun_forward, TileA& A)
 {
     static_assert(TileA::Layout::Shape::N == 2, "Expected TileA::Layout::Shape::N == 2");
     static_assert(TileA::Layout::Shape::dim(0) == TileA::Layout::Shape::dim(1), "Expected TileA to be square");
 
-#if !defined(__CUDA_ARCH__) || WP_ENABLE_MATHDX == 0
-    partitioned_gemm::scalar_cholesky_impl<Upper>(A, A);
+#if defined(__HIP_DEVICE_COMPILE__)
+    if constexpr (partitioned_gemm::hip_wave_cholesky_fits<TileA::Layout::Shape::dim(1)>())
+        partitioned_gemm::hip_wave_cholesky_impl<Upper, ZeroOpposite>(A, A);
+    else if constexpr (partitioned_gemm::hip_wave_cholesky2_fits<typename TileA::Type, TileA::Layout::Shape::dim(1)>())
+        partitioned_gemm::hip_wave_cholesky2_impl<Upper, ZeroOpposite>(A, A);
+    else
+        partitioned_gemm::scalar_cholesky_impl<Upper, ZeroOpposite>(A, A);
+#elif !defined(__CUDA_ARCH__) || WP_ENABLE_MATHDX == 0
+    partitioned_gemm::scalar_cholesky_impl<Upper, ZeroOpposite>(A, A);
 #else
     if constexpr (wp_is_null_func<Fwd>::value) {
-        partitioned_gemm::scalar_cholesky_impl<Upper>(A, A);
+        partitioned_gemm::scalar_cholesky_impl<Upper, ZeroOpposite>(A, A);
     } else {
         // TODO: for batched Cholesky, need one info per batch
         __shared__ int info[1];
@@ -436,16 +584,18 @@ CUDA_CALLABLE void tile_cholesky_inplace_impl(Fwd fun_forward, TileA& A)
         }
 #endif
 
-        // Zero-out the opposite triangular part
-        WP_PRAGMA_UNROLL
-        for (int i = WP_TILE_THREAD_IDX; i < TileA::Layout::Size; i += WP_TILE_BLOCK_DIM) {
-            auto c = TileA::Layout::coord_from_linear(i);
+        // cuSolverDx leaves the opposite triangle as it was; the triangular solves don't read it
+        if constexpr (ZeroOpposite) {
+            WP_PRAGMA_UNROLL
+            for (int i = WP_TILE_THREAD_IDX; i < TileA::Layout::Size; i += WP_TILE_BLOCK_DIM) {
+                auto c = TileA::Layout::coord_from_linear(i);
 
-            if (Upper ? (c[0] > c[1]) : (c[0] < c[1]))
-                A.data(c) = 0.0;
+                if (Upper ? (c[0] > c[1]) : (c[0] < c[1]))
+                    A.data(c) = 0.0;
+            }
+
+            WP_TILE_SYNC();
         }
-
-        WP_TILE_SYNC();
     }
 #endif
 }
@@ -478,14 +628,15 @@ CUDA_CALLABLE void adj_tile_cholesky(
     adj_tile_cholesky_impl<Upper>(fun_bkwd_gemm, fun_bkwd_trsm, Out, adj_A, adj_Out);
 }
 
-// Cholesky (inplace): tile_cholesky_inplace<false>(...) for lower, tile_cholesky_inplace<true>(...) for upper
-template <bool Upper, typename Fwd, typename TileA> CUDA_CALLABLE void tile_cholesky_inplace(Fwd fun_forward, TileA& A)
+// Cholesky (inplace): tile_cholesky_inplace<Upper, ZeroOpposite>(...); Upper selects the factored triangle
+template <bool Upper, bool ZeroOpposite, typename Fwd, typename TileA>
+CUDA_CALLABLE void tile_cholesky_inplace(Fwd fun_forward, TileA& A)
 {
-    tile_cholesky_inplace_impl<Upper>(fun_forward, A);
+    tile_cholesky_inplace_impl<Upper, ZeroOpposite>(fun_forward, A);
 }
 
-template <bool Upper, typename Fwd, typename TileA, typename AdjFwd, typename AdjTileA>
-inline CUDA_CALLABLE void adj_tile_cholesky_inplace(Fwd fun_forward, TileA& A, AdjFwd adj_fun_forward, AdjTileA& adj_A)
+template <bool Upper, bool ZeroOpposite, typename Fwd, typename TileA, typename AdjFwd, typename AdjTileA>
+CUDA_CALLABLE void adj_tile_cholesky_inplace(Fwd fun_forward, TileA& A, AdjFwd adj_fun_forward, AdjTileA& adj_A)
 {
     // MISSINGADJOINT: apply Murray 2016 derivative in place; on entry A holds L
     // (lower) or U (upper), adj_A holds adj_L/adj_U; on exit adj_A holds adj of the original symmetric input

@@ -1,10 +1,15 @@
 Installation
 ============
 
-Python version 3.10 or newer is required. Warp can run on x86-64 and ARMv8 CPUs on Windows and Linux. macOS requires Apple Silicon (ARM64). GPU support requires a CUDA-capable NVIDIA GPU and driver (minimum GeForce GTX 9xx).
+Warp requires Python 3.11 or newer. We publish ``warp-lang`` wheels on PyPI for Windows (x86-64), Linux (x86-64 and AArch64), and macOS (Apple Silicon). The Windows x86-64 and Linux wheels support CPU execution and CUDA acceleration. The macOS wheels support CPU execution but not Metal acceleration.
 
-.. note::
-   Intel-based macOS (x86_64) is no longer supported. Users with Intel Macs should use Warp version 1.9.x or earlier.
+Starting with Warp 1.19.0, PyPI releases and release candidates also include an experimental Windows on Arm wheel.
+See :ref:`windows-on-arm`.
+
+PyPI and nightly wheels for Linux and Windows use CUDA Toolkit 13.4. They require an
+NVIDIA R580-series or newer driver and a Turing (``sm_75``) or newer GPU for CUDA acceleration.
+For CUDA 12 environments, download a ``+cu12`` wheel from :ref:`GitHub Releases <github-release-wheels>`
+or :ref:`build Warp from source with CUDA 12 <building-from-source>`.
 
 The easiest way to install Warp is from `PyPI <https://pypi.org/project/warp-lang>`_:
 
@@ -25,7 +30,8 @@ To install the latest nightly build, use the following command:
 
     $ pip install -U --pre warp-lang --extra-index-url=https://pypi.nvidia.com/
 
-Note that the nightly builds are built with the CUDA 12 runtime and are not published for macOS.
+Nightly builds use CUDA Toolkit 13.4 and have the same :ref:`cuda-requirements` as the default PyPI wheels.
+They also include the CPU-only macOS Apple Silicon wheel, but not the Windows on Arm wheel.
 
 If you plan to install nightly builds regularly, you can simplify future installations by adding NVIDIA's package
 repository as an extra index via the ``PIP_EXTRA_INDEX_URL`` environment variable. For example:
@@ -59,35 +65,63 @@ To install a specific variant, use a build string filter:
 For more information, see the community-maintained feedstock for Warp
 `here <https://github.com/conda-forge/warp-lang-feedstock>`__.
 
+.. _github-release-wheels:
+
 Installing from GitHub Releases
 -------------------------------
 
-The binaries hosted on PyPI are currently built with the CUDA 12.9 runtime.
-We also provide binaries built with the CUDA 13.0 runtime on the `GitHub Releases <https://github.com/NVIDIA/warp/releases>`_ page.
-Copy the URL of the appropriate wheel file (``warp-lang-{ver}+cu13-py3-none-{platform}.whl``) and pass it to
+`GitHub Releases <https://github.com/NVIDIA/warp/releases>`_ provides both the default release wheels
+and CUDA 12 compatibility wheels. The default Linux and Windows wheels use CUDA Toolkit 13.4
+and have no CUDA suffix. CUDA 12 wheels have a ``+cu12`` version suffix.
+
+To install a CUDA 12 compatibility wheel, use the URL for your operating system and CPU architecture in
 the ``pip install`` command, e.g.
 
-.. list-table:: 
+.. list-table::
    :header-rows: 1
 
    * - Platform
      - Install Command
    * - Linux aarch64
-     - ``pip install https://github.com/NVIDIA/warp/releases/download/v1.16.0/warp_lang-1.16.0+cu13-py3-none-manylinux_2_34_aarch64.whl``
+     - ``pip install https://github.com/NVIDIA/warp/releases/download/v1.20.1/warp_lang-1.20.1+cu12-py3-none-manylinux_2_34_aarch64.whl``
    * - Linux x86-64
-     - ``pip install https://github.com/NVIDIA/warp/releases/download/v1.16.0/warp_lang-1.16.0+cu13-py3-none-manylinux_2_28_x86_64.whl``
+     - ``pip install https://github.com/NVIDIA/warp/releases/download/v1.20.1/warp_lang-1.20.1+cu12-py3-none-manylinux_2_28_x86_64.whl``
    * - Windows x86-64
-     - ``pip install https://github.com/NVIDIA/warp/releases/download/v1.16.0/warp_lang-1.16.0+cu13-py3-none-win_amd64.whl``
+     - ``pip install https://github.com/NVIDIA/warp/releases/download/v1.20.1/warp_lang-1.20.1+cu12-py3-none-win_amd64.whl``
+
+See :ref:`cuda-requirements` for driver requirements and :doc:`compatibility` for GPU architecture support.
 
 The ``--force-reinstall`` option may need to be used to overwrite a previous installation.
+
+.. _windows-on-arm:
+
+Windows on Arm
+--------------
+
+Windows on Arm support is experimental. It receives less testing than the other platforms, and fixes for issues
+specific to Windows on Arm may take longer.
+
+Starting with Warp 1.19.0, PyPI releases and release candidates include a ``win_arm64`` wheel that supports
+CPU execution and CUDA acceleration. It uses CUDA Toolkit 13.4 and has the same :ref:`cuda-requirements`
+as the other default wheels. Install it with ``pip install warp-lang`` from an Arm64 Python environment;
+an x86-64 Python running under emulation installs the Windows x86-64 wheel instead.
+Nightly builds do not include a Windows on Arm wheel, and there is no ``+cu12`` variant.
+
+.. _cuda-requirements:
 
 CUDA Requirements
 -----------------
 
-* Warp packages built with CUDA Toolkit 12.x require NVIDIA driver 525 or newer.
-* Warp packages built with CUDA Toolkit 13.x require NVIDIA driver 580 or newer.
+* The default PyPI and nightly Linux and Windows wheels use CUDA Toolkit 13.4 and require
+  an NVIDIA R580-series or newer driver and a Turing (``sm_75``) or newer GPU for CUDA acceleration.
+* Warp packages built with CUDA Toolkit 12.x, including the ``+cu12`` wheels on
+  :ref:`GitHub Releases <github-release-wheels>`, require an NVIDIA R525-series or newer driver.
+* Warp packages built with CUDA Toolkit 13.x require an NVIDIA R580-series or newer driver
+  and a Turing (``sm_75``) or newer GPU.
 
-This applies to pre-built packages distributed on PyPI and GitHub and also when building Warp from source.
+The CUDA Toolkit used to build Warp determines these requirements. Pre-built wheels include the CUDA
+components that Warp needs, so they do not require a system CUDA Toolkit.
+See :doc:`compatibility` for the GPU architecture requirements of each CUDA major version.
 
 Note that building Warp with the ``--quick`` flag changes the driver requirements.
 The quick build skips CUDA backward compatibility, so the minimum required driver is determined by the CUDA Toolkit version.
@@ -101,7 +135,7 @@ Warp checks the installed driver during initialization and will report a warning
 
     Warp UserWarning:
        Insufficient CUDA driver version.
-       The minimum required CUDA driver version is 12.0, but the installed CUDA driver version is 11.8.
+       The minimum required CUDA driver version is 13.0, but the installed CUDA driver version is 12.9.
        Visit https://nvidia.github.io/warp/stable/user_guide/installation.html for guidance.
 
 This will make CUDA devices unavailable, but the CPU can still be used.
@@ -109,51 +143,79 @@ This will make CUDA devices unavailable, but the CPU can still be used.
 To remedy the situation there are a few options:
 
 * Update the driver.
-* Install a compatible pre-built Warp package.
-* Build Warp from source using a CUDA Toolkit that's compatible with the installed driver.
+* Install a ``+cu12`` compatibility wheel from :ref:`GitHub Releases <github-release-wheels>` if your system meets its requirements.
+* :ref:`Build Warp from source <building-from-source>` using a CUDA Toolkit that's compatible with the installed driver and GPU.
 
 Also note that full support for tile-based MathDx features requires CUDA version 12.6.3 or later. See :ref:`mathdx` for more information.
+
+.. _cuda-12-arm-limitation:
 
 CUDA 12.9 limitation on Linux ARM platforms
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-When building Warp from source with CUDA 12.9 on a Linux ARM platform (including NVIDIA Jetson platforms),
-the resulting binary will not support Maxwell, Pascal, or Volta GPU architectures due to a
+When building Warp with CUDA 12.9 on Linux AArch64, the default architecture set omits
+the ``sm_52``, ``sm_60``, ``sm_61``, and ``sm_70`` targets due to a
 `bug <https://github.com/NVIDIA/cccl/issues/4967>`__ in the CUDA 12.9 Toolkit which limits the number of architectures that
 can be compiled at once.
 
-If support for these architectures is required, build Warp using a CUDA Toolkit prior to 12.9.
-Note that CUDA 13.0 dropped support for the same architectures entirely.
+This also applies to Linux AArch64 ``+cu12`` wheels built with CUDA 12.9.
+The Jetson targets ``sm_53``, ``sm_62``, and ``sm_72`` remain in the default architecture set;
+running Warp on these devices still requires compatible platform and driver support.
+If support for the omitted targets is required, build Warp using CUDA Toolkit 12.0 through 12.8.
+CUDA 13.x requires Turing (``sm_75``) or newer for CUDA acceleration on all platforms.
 
 Dependencies
 ------------
 
-Warp supports Python versions 3.10 onwards. Note that :ref:`some optional dependencies may not support the latest version of Python<conda>`.
+Warp supports Python versions 3.11 onwards. Note that :ref:`some optional dependencies may not support the latest version of Python<conda>`.
 
 `NumPy <https://numpy.org>`_ must be installed.
 
-The following optional dependencies are required to support certain features:
+The ``warp-lang[examples]`` extra installs dependencies used by many Warp examples. Install it with:
 
-* `usd-core <https://pypi.org/project/usd-core>`_: Required for some Warp examples, tests, and the :class:`warp.render.UsdRenderer`.
-  On Linux aarch64 systems where ``usd-core`` wheels are not available,
-  `usd-exchange <https://pypi.org/project/usd-exchange>`_ can be installed as a drop-in replacement.
-  The ``[examples]`` extra handles this automatically.
-* `pyglet <https://pyglet.org/>`_: Required for some Warp examples and the :class:`warp.render.OpenGLRenderer`.
-* `JAX <https://jax.readthedocs.io/en/latest/installation.html>`_: Required for JAX interoperability (see :ref:`jax-interop`).
-* `PyTorch <https://pytorch.org/get-started/locally/>`_: Required for PyTorch interoperability (see :ref:`pytorch-interop`).
-* `Paddle <https://github.com/PaddlePaddle/Paddle>`_: Required for Paddle interoperability (see :ref:`paddle-interop`).
-* `NVTX for Python <https://github.com/NVIDIA/NVTX#python>`_: Required to use :class:`wp.ScopedTimer(use_nvtx=True) <warp.ScopedTimer>`.
-* `psutil <https://psutil.readthedocs.io/en/latest/>`_: Required to query CPU memory info (`get_device("cpu").total_memory`, `get_device("cpu").free_memory`).
+.. code-block:: sh
+
+    $ pip install "warp-lang[examples]"
+
+.. _openusd-dependencies:
+
+**OpenUSD dependencies**
+
+Some Warp examples and USD rendering features import the OpenUSD ``pxr`` modules. If those modules
+are missing, Python may report ``ModuleNotFoundError: No module named 'pxr'``. The error reports the
+import name; the PyPI distribution that provides these modules is ``usd-core``.
+
+The ``warp-lang[examples]`` extra installs ``usd-core`` on every platform
+that has a compatible ``usd-core`` wheel.
+Windows ARM64 has none.
+
+Earlier Warp releases installed ``usd-exchange`` instead of ``usd-core``
+on Linux aarch64 with Python 3.12 and earlier.
+Because pip does not remove it on upgrade,
+run ``pip uninstall usd-exchange`` before upgrading such an environment with pip.
+
+Some examples need extra packages. Check the example's source file to see what else you need to
+install. For JAX and PyTorch, follow the official
+`JAX installation guide <https://docs.jax.dev/en/latest/installation.html>`__ or
+`PyTorch installation guide <https://pytorch.org/get-started/locally/>`__ to choose a version and
+build for your system.
+
+.. _building-from-source:
 
 Building from Source
 --------------------
 
-For developers who want to build the library themselves the following tools are required:
+For developers who want to build the library themselves, the following tools are required:
 
 * (Windows) Microsoft Visual Studio, minimum version 2019
 * (Linux) GCC, minimum version 9.4
-* `CUDA Toolkit <https://developer.nvidia.com/cuda-toolkit>`_, minimum version 12.0
+* (macOS) Xcode Command Line Tools
 * `Git Large File Storage <https://git-lfs.com>`_
+
+A CUDA Toolkit is not required for a CPU-only build. CUDA-enabled builds on Windows and Linux require
+`CUDA Toolkit <https://developer.nvidia.com/cuda/toolkit>`_ 12.0 or newer (13.4 or newer on Windows on Arm).
+Building from source with CUDA 12 remains supported on Windows x86-64 and Linux. Choose a toolkit
+compatible with your driver and GPU; see :ref:`cuda-requirements` and the :ref:`cuda-12-arm-limitation`.
 
 After cloning the repository, users should run:
 
@@ -162,10 +224,14 @@ After cloning the repository, users should run:
     $ python build_lib.py
 
 Upon success, the script will output platform-specific binary files in ``warp/bin/``.
-The build script will look for the CUDA Toolkit in its default installation path.
-This path can be overridden by setting the ``CUDA_PATH`` environment variable. Alternatively,
-the path to the CUDA Toolkit can be passed to the build command as
-``--cuda-path="..."``.
+
+Unless a CUDA Toolkit path is provided explicitly, ``build_lib.py`` searches for one in this order:
+
+#. ``WARP_CUDA_PATH``, ``CUDA_HOME``, then ``CUDA_PATH``
+#. The CUDA Toolkit containing ``nvcc`` found on ``PATH``
+#. The standard CUDA installation locations for the operating system
+
+If no CUDA Toolkit is found, ``build_lib.py`` builds Warp without CUDA support.
 
 By default, CUDA libraries (cudart, NVRTC, nvJitLink, MathDx) are linked statically
 to produce self-contained binaries. To link against shared CUDA libraries instead,
@@ -186,6 +252,14 @@ After building, the Warp package should be installed using:
 The ``-e`` option is optional but ensures that subsequent modifications to the
 library will be reflected in the Python package.
 
+.. _windows-arm64-builds:
+
+Windows on Arm builds
+~~~~~~~~~~~~~~~~~~~~~
+
+Building on Windows on Arm requires an Arm64 Python environment and Visual Studio's ARM64 C++ build tools.
+CUDA-enabled builds require CUDA Toolkit 13.4 or newer; with the CMake build, they also require CMake 4.4 or newer.
+
 CMake build
 ~~~~~~~~~~~
 
@@ -193,8 +267,9 @@ Developers who have CMake installed can use the alternate CMake build path.
 This builds the native Warp libraries in place, like ``build_lib.py``, while
 letting CMake and the selected generator handle parallel and incremental
 rebuilds.
-The commands shown below require CMake 3.24 or newer and Ninja. CMake also uses
-a Python 3.10+ environment with NumPy installed to regenerate derived native
+The commands shown below require CMake 3.24 or newer (4.4 or newer for CUDA builds on
+Windows on Arm) and Ninja. CMake also uses
+a Python 3.11+ environment with NumPy installed to regenerate derived native
 headers. By default, CMake may fetch LLVM and ``libmathdx`` through Packman
 unless explicit paths are provided or the corresponding features are disabled
 (``-DWARP_BUILD_CLANG=OFF`` for LLVM, ``-DWARP_USE_LIBMATHDX=OFF`` for
@@ -282,7 +357,7 @@ Conda Environments
 Some modules, such as ``usd-core``, don't support the latest Python version.
 To manage running Warp and other projects on different Python versions one can
 make use of an environment management system such as
-`Conda <https://docs.conda.io/>`__.
+`Conda <https://docs.conda.io/en/latest/>`__.
 
 .. warning::
 
@@ -323,6 +398,8 @@ when building Warp.
 We recommend using one of the NVIDIA CUDA images from `nvidia/cuda <https://hub.docker.com/r/nvidia/cuda>`__ as a base
 image.
 Choose a ``devel`` flavor that matches your desired CUDA Toolkit version.
+The source-build examples below use CUDA 13.0; the default published wheels use CUDA Toolkit 13.4.
+The host driver and GPU must meet the :ref:`cuda-requirements` of the Warp build inside the container.
 
 The following Dockerfile clones the Warp repository, builds Warp, and installs it into the system Python
 environment:

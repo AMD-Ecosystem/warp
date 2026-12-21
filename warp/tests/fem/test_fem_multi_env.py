@@ -920,6 +920,36 @@ def test_nanogrid_multi_env(test, device):
     test.assertEqual(masked_geo.cell_grid.get_active_stats().voxel_count, 2)
 
 
+def test_nanogrid_multi_env_cell_boundary_lookup(test, device):
+    """Keep particles near cell boundaries in their allocated environment cells."""
+    with wp.ScopedDevice(device):
+        for rebuildable in (False, True):
+            for axis in range(3):
+                for coordinate in (-2.5, 2.5):
+                    for offset in (-1024, 1024):
+                        with test.subTest(rebuildable=rebuildable, axis=axis, coordinate=coordinate, offset=offset):
+                            positions = np.zeros((2, 3), dtype=np.float32)
+                            positions[1, axis] = np.nextafter(np.float32(coordinate), np.float32(-np.inf))
+                            offsets = np.zeros((2, 3), dtype=np.int32)
+                            offsets[1, axis] = offset
+                            points = wp.array(positions, dtype=wp.vec3, device=device)
+                            environments = wp.array([0, 1], dtype=wp.int32, device=device)
+                            grid = fem.Nanogrid.from_environment_voxels(
+                                points,
+                                environments,
+                                2,
+                                env_offsets=offsets,
+                                voxel_size=1.0,
+                                rebuildable=rebuildable,
+                                max_active_voxels=8 if rebuildable else None,
+                                device=device,
+                            )
+                            quadrature = fem.PicQuadrature(fem.Cells(grid), positions=points, env_indices=environments)
+                            cells = quadrature.cell_indices.numpy()
+                            test.assertTrue(np.all(cells >= 0), f"Particles missing from grid: {cells}")
+                            np.testing.assert_array_equal(grid.cell_env.numpy()[cells], [0, 1])
+
+
 def test_nanogrid_multi_env_rebuildable(test, device):
     env_cells = (
         wp.array([[0, 0, 0]], dtype=wp.vec3i, device=device),
@@ -963,6 +993,110 @@ def test_nanogrid_multi_env_rebuildable(test, device):
     np.testing.assert_array_equal(rebuilt_voxels_np, np.array([[0, 0, 0], [4, 0, 0]], dtype=np.int32))
 
 
+def test_sparse_grid_multi_env_invalid_point_envs(test, device):
+    """Reject out-of-range point environment indices when constructing non-rebuildable sparse grids.
+
+    The indices address per-environment device arrays, so invalid values would otherwise read and
+    write out of bounds. Masked-out points are not used and may hold any value.
+    """
+    points = wp.array([[0, 0, 0], [1, 0, 0]], dtype=wp.vec3i, device=device)
+    levels = wp.array([0, 0], dtype=wp.uint8, device=device)
+
+    for invalid_env in (2, -1):
+        point_envs = wp.array([0, invalid_env], dtype=wp.int32, device=device)
+        with test.assertRaisesRegex(ValueError, f"Environment index {invalid_env} .* out of bounds"):
+            fem.Nanogrid.from_environment_voxels(points, point_envs, 2, device=device)
+        with test.assertRaisesRegex(ValueError, f"Environment index {invalid_env} .* out of bounds"):
+            fem.AdaptiveNanogrid.from_environment_voxels(points, levels, point_envs, 2, level_count=1, device=device)
+
+    point_envs = wp.array([0, -1], dtype=wp.int32, device=device)
+    point_mask = wp.array([1, 0], dtype=wp.int32, device=device)
+    geo = fem.Nanogrid.from_environment_voxels(points, point_envs, 2, point_mask=point_mask, device=device)
+    test.assertEqual(geo.cell_count(), 1)
+    np.testing.assert_array_equal(geo.cell_env.numpy(), np.array([0]))
+
+
+def test_nanogrid_multi_env_rebuildable_invalid_point_envs(test, device):
+    """Ignore out-of-range point environment indices when constructing a rebuildable Nanogrid.
+
+    Rebuildable construction must not wait on the device, so like ``rebuild()`` it drops points with an
+    out-of-range environment index and reports them through ``status`` instead of raising.
+    """
+    points = wp.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]], dtype=wp.vec3f, device=device)
+    point_envs = wp.array([0, 1, 2], dtype=wp.int32, device=device)
+    status = wp.zeros(1, dtype=wp.uint32, device=device)
+
+    geo = fem.Nanogrid.from_environment_voxels(points, point_envs, 2, device=device, rebuildable=True, status=status)
+
+    test.assertEqual(int(status.numpy()[0]), wp.Volume.REBUILD_INVALID_INPUT)
+    test.assertEqual(geo.cell_grid.get_active_stats().voxel_count, 2)
+    np.testing.assert_array_equal(np.sort(geo.cell_env.numpy()[:2]), np.array([0, 1]))
+
+
+def test_nanogrid_multi_env_capture_invalid_point_envs(test, device):
+    """Ignore out-of-range point environment indices when building a Nanogrid under graph capture.
+
+    Validating indices on the host would synchronize, so rebuildable construction and all rebuilds drop
+    points with an out-of-range environment index and report them through the rebuild status flags.
+    """
+    capacity = {"max_active_voxels": 4, "max_leaf_nodes": 4, "max_lower_nodes": 4, "max_upper_nodes": 4}
+    points = wp.array([[0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0]], dtype=wp.vec3i, device=device)
+    valid_envs = wp.array([0, 1, 0, 1], dtype=wp.int32, device=device)
+    invalid_envs = wp.array([0, 1, -1, 2], dtype=wp.int32, device=device)
+    point_envs = wp.clone(invalid_envs)
+    point_mask = wp.ones(4, dtype=wp.int32, device=device)
+    status = wp.zeros(1, dtype=wp.uint32, device=device)
+
+    geo = fem.Nanogrid.from_environment_voxels(points, valid_envs, 2, device=device, rebuildable=True, **capacity)
+
+    wp.load_module(device=device)
+    wp.load_module(module="warp.fem.geometry.nanogrid", device=device)
+
+    # Replaying a captured build that generates environment offsets fails independently of this check.
+    env_offsets = _make_env_offsets([[0, 0, 0], [8, 0, 0]], device)
+    with wp.ScopedCapture(device=device, force_module_load=False) as build_capture:
+        captured_geo = fem.Nanogrid.from_environment_voxels(
+            points,
+            point_envs,
+            2,
+            env_offsets,
+            point_mask=point_mask,
+            device=device,
+            rebuildable=True,
+            status=status,
+            **capacity,
+        )
+    with wp.ScopedCapture(device=device, force_module_load=False) as rebuild_capture:
+        geo.rebuild(points, point_envs=point_envs, status=status, point_mask=point_mask)
+
+    replay_cases = (
+        ("invalid", invalid_envs, [1, 1, 1, 1], wp.Volume.REBUILD_INVALID_INPUT, [0, 1]),
+        ("valid", valid_envs, [1, 1, 1, 1], wp.Volume.REBUILD_SUCCESS, [0, 0, 1, 1]),
+        ("masked_invalid", invalid_envs, [1, 1, 0, 0], wp.Volume.REBUILD_SUCCESS, [0, 1]),
+    )
+    for operation, graph, replay_geo in (
+        ("construction", build_capture.graph, captured_geo),
+        ("rebuild", rebuild_capture.graph, geo),
+    ):
+        for case, environments, mask, expected_status, expected_cell_env in replay_cases:
+            with test.subTest(operation=operation, case=case):
+                wp.copy(point_envs, environments)
+                point_mask.assign(np.array(mask, dtype=np.int32))
+                wp.capture_launch(graph)
+
+                test.assertEqual(int(status.numpy()[0]), expected_status)
+                voxel_count = len(expected_cell_env)
+                test.assertEqual(replay_geo.cell_grid.get_active_stats().voxel_count, voxel_count)
+                np.testing.assert_array_equal(
+                    np.sort(replay_geo.cell_env.numpy()[:voxel_count]), np.array(expected_cell_env)
+                )
+
+    # Without a status buffer or a user mask, invalid inputs must still be ignored safely.
+    test.assertIsNone(geo.rebuild(points, point_envs=invalid_envs))
+    test.assertEqual(geo.cell_grid.get_active_stats().voxel_count, 2)
+    np.testing.assert_array_equal(np.sort(geo.cell_env.numpy()[:2]), np.array([0, 1]))
+
+
 def test_adaptive_nanogrid_multi_env(test, device):
     if platform.system() == "Windows":
         test.skipTest("Skipping test due to NVRTC bug on Windows")
@@ -980,24 +1114,6 @@ def test_adaptive_nanogrid_multi_env(test, device):
 
     _test_sparse_grid_multi_env(test, device, geo, cell_env)
     _assert_environment_first_pressure_partition(test, geo, cell_env, device)
-
-    legacy_env_cells = (
-        wp.array([[0, 0, 0]], dtype=wp.vec3i, device=device),
-        wp.array([[i, j, k] for i in range(2) for j in range(2) for k in range(2)], dtype=wp.vec3i, device=device),
-    )
-    legacy_env_levels = (
-        wp.array([1], dtype=wp.uint8, device=device),
-        wp.array([0] * legacy_env_cells[1].shape[0], dtype=wp.uint8, device=device),
-    )
-    legacy_geo = fem.AdaptiveNanogrid.from_environment_voxels(
-        legacy_env_cells,
-        legacy_env_levels,
-        level_count=2,
-        voxel_size=0.5,
-        device=device,
-    )
-    np.testing.assert_array_equal(legacy_geo.env_offsets.numpy(), np.array([[0, 0, 0], [4, 0, 0]], dtype=np.int32))
-    test.assertEqual(legacy_geo.cell_count(), 9)
 
     aligned_points = wp.array([[-1, 0, 0], [0, 0, 0]], dtype=wp.vec3i, device=device)
     aligned_levels = wp.array([2, 0], dtype=wp.uint8, device=device)
@@ -1104,7 +1220,6 @@ def test_single_environment_space_partition_environmentless_tail(test, device):
 # -- Device setup and test registration --
 
 devices = get_test_devices()
-cuda_devices = get_selected_cuda_test_devices()
 cuda_devices_with_mempool = get_selected_cuda_test_devices_with_mempool()
 
 
@@ -1116,12 +1231,36 @@ add_function_test(TestFemMultiEnv, "test_grid_2d_multi_env", test_grid_2d_multi_
 add_function_test(TestFemMultiEnv, "test_grid_3d_multi_env", test_grid_3d_multi_env, devices=devices)
 add_function_test(TestFemMultiEnv, "test_deformed_grid_3d_multi_env", test_deformed_grid_3d_multi_env, devices=devices)
 add_function_test(TestFemMultiEnv, "test_mesh_multi_env", test_mesh_multi_env, devices=devices)
-add_function_test(TestFemMultiEnv, "test_nanogrid_multi_env", test_nanogrid_multi_env, devices=cuda_devices)
 add_function_test(
-    TestFemMultiEnv, "test_nanogrid_multi_env_rebuildable", test_nanogrid_multi_env_rebuildable, devices=cuda_devices
+    TestFemMultiEnv,
+    "test_nanogrid_multi_env_cell_boundary_lookup",
+    test_nanogrid_multi_env_cell_boundary_lookup,
+    devices=devices,
+)
+add_function_test(TestFemMultiEnv, "test_nanogrid_multi_env", test_nanogrid_multi_env, devices=devices)
+add_function_test(
+    TestFemMultiEnv, "test_nanogrid_multi_env_rebuildable", test_nanogrid_multi_env_rebuildable, devices=devices
 )
 add_function_test(
-    TestFemMultiEnv, "test_adaptive_nanogrid_multi_env", test_adaptive_nanogrid_multi_env, devices=cuda_devices
+    TestFemMultiEnv,
+    "test_sparse_grid_multi_env_invalid_point_envs",
+    test_sparse_grid_multi_env_invalid_point_envs,
+    devices=devices,
+)
+add_function_test(
+    TestFemMultiEnv,
+    "test_nanogrid_multi_env_rebuildable_invalid_point_envs",
+    test_nanogrid_multi_env_rebuildable_invalid_point_envs,
+    devices=devices,
+)
+add_function_test(
+    TestFemMultiEnv,
+    "test_nanogrid_multi_env_capture_invalid_point_envs",
+    test_nanogrid_multi_env_capture_invalid_point_envs,
+    devices=cuda_devices_with_mempool,
+)
+add_function_test(
+    TestFemMultiEnv, "test_adaptive_nanogrid_multi_env", test_adaptive_nanogrid_multi_env, devices=devices
 )
 add_function_test(
     TestFemMultiEnv,

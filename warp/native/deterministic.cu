@@ -58,6 +58,8 @@ enum DeterminismLevel {
 };
 
 constexpr int DETERMINISTIC_BLOCK_SIZE = 256;
+// Keep synchronized with ERROR_COUNTER_REPLAY_DIVERGENCE and the Python launcher status code.
+constexpr int DETERMINISTIC_ERROR_COUNTER_REPLAY_DIVERGENCE = 2;
 
 inline int deterministic_num_blocks(int count)
 {
@@ -191,6 +193,33 @@ __global__ void writeback_counter_totals_kernel(
     int dest = dest_index_from_key(keys[tid]);
     if (dest >= 0 && dest < counter_size) {
         counters[dest] = counter_totals[dest];
+    }
+}
+
+__global__ void validate_counter_replay_kernel(
+    const int* __restrict__ expected_counts,
+    const int* __restrict__ replay_counts,
+    int count,
+    int* __restrict__ error,
+    int debug
+)
+{
+    int tid;
+    if (!deterministic_thread_index(count, tid))
+        return;
+
+    int expected = expected_counts[tid];
+    int replayed = replay_counts[tid];
+    if (expected == replayed)
+        return;
+
+    int previous = atomicCAS(error, 0, DETERMINISTIC_ERROR_COUNTER_REPLAY_DIVERGENCE);
+    if (debug && previous == 0) {
+        printf(
+            "Warp deterministic mode: a thread made a different number of atomic_add() calls while assigning "
+            "stable slots; thread=%d expected_calls=%d actual_calls=%d\n",
+            tid, expected, replayed
+        );
     }
 }
 
@@ -744,6 +773,24 @@ size_t counter_workspace_size(int count, cudaStream_t stream)
     return offset;
 }
 
+// Whether a scalar RUN_TO_RUN reduction may go through the library's ReduceByKey.
+// CUB repeats its reduction order for identical input on one device. rocPRIM's
+// reduce_by_key does not for large inputs (observed on gfx1151 from 2^19 records),
+// so a floating-point sum through it is not bit-reproducible on HIP. Min/max and
+// integer sums do not depend on the order; floating-point sums take the ordered
+// generic path there instead.
+template <typename T> inline bool raw_scalar_reduce_is_reproducible(int op)
+{
+#if defined(__HIP_PLATFORM_AMD__)
+    constexpr bool is_float_value = std::is_same<T, wp::half>::value || std::is_same<T, wp::bfloat16>::value
+        || std::is_same<T, float>::value || std::is_same<T, double>::value;
+    return !(is_float_value && op == REDUCE_OP_ADD);
+#else
+    (void)op;
+    return true;
+#endif
+}
+
 template <typename T>
 size_t deterministic_workspace_size(int count, int op, int components, int determinism_level, cudaStream_t stream)
 {
@@ -759,7 +806,7 @@ size_t deterministic_workspace_size(int count, int op, int components, int deter
                 return binned_float_component_workspace_size(count, stream);
             }
         }
-        if (components == 1) {
+        if (components == 1 && raw_scalar_reduce_is_reproducible<T>(op)) {
             return raw_scalar_workspace_size<T>(count, op, stream);
         }
     }
@@ -1106,7 +1153,7 @@ void deterministic_sort_reduce_device(
                 return;
             }
         }
-        if (components == 1) {
+        if (components == 1 && raw_scalar_reduce_is_reproducible<T>(op)) {
             reduce_raw_scalar_run_to_run(keys, values, count, dest_array, dest_size, op, workspace, workspace_size);
             return;
         }
@@ -1241,6 +1288,23 @@ void deterministic_counter_writeback_device(
     const int num_blocks = deterministic_num_blocks(count);
     writeback_counter_totals_kernel<<<num_blocks, DETERMINISTIC_BLOCK_SIZE, 0, stream>>>(
         keys, count, counter_totals, counters, counter_size
+    );
+    check_kernel_launch();
+}
+
+void deterministic_counter_validate_replay_device(
+    const int* expected_counts, const int* replay_counts, int count, int* error, int debug
+)
+{
+    if (count <= 0)
+        return;
+
+    ContextGuard guard(wp_cuda_context_get_current());
+    cudaStream_t stream = static_cast<cudaStream_t>(wp_cuda_stream_get_current());
+
+    const int num_blocks = deterministic_num_blocks(count);
+    validate_counter_replay_kernel<<<num_blocks, DETERMINISTIC_BLOCK_SIZE, 0, stream>>>(
+        expected_counts, replay_counts, count, error, debug
     );
     check_kernel_launch();
 }
@@ -1391,5 +1455,15 @@ void wp_deterministic_counter_writeback_device(
     deterministic_counter_writeback_device(
         reinterpret_cast<int64_t*>(keys), count, reinterpret_cast<int*>(counter_totals),
         reinterpret_cast<int*>(counters), counter_size
+    );
+}
+
+void wp_deterministic_counter_validate_replay_device(
+    uint64_t expected_counts, uint64_t replay_counts, int count, uint64_t error, int debug
+)
+{
+    deterministic_counter_validate_replay_device(
+        reinterpret_cast<int*>(expected_counts), reinterpret_cast<int*>(replay_counts), count,
+        reinterpret_cast<int*>(error), debug
     );
 }

@@ -26,9 +26,10 @@ template <typename T> struct det_scatter_buf_t {
 struct det_counter_buf_t {
     int64_t* keys;
     int* values;
+    int* destinations;  // Phase-0 destination by record ordinal; keys are reordered during the scan.
     int* prefixes;
     int* record_slots;
-    int* cursors;
+    int* cursors;  // Per-thread reservation count for the active counting or execution pass.
     int* count;
     int capacity;
     int records_per_thread;
@@ -47,6 +48,33 @@ struct det_ctx {
 
 namespace deterministic {
 
+enum ErrorCode {
+    ERROR_OVERFLOW = 1,
+    // The execution pass changed a consumed-return counter reservation recorded by the counting pass.
+    ERROR_COUNTER_REPLAY_DIVERGENCE = 2,
+};
+
+inline CUDA_CALLABLE void report_counter_replay_divergence(det_ctx& ctx, int cursor, int dest_flat_idx, int value)
+{
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    if (ctx.overflow != nullptr) {
+        int prev = atomicCAS(ctx.overflow, 0, ERROR_COUNTER_REPLAY_DIVERGENCE);
+        if (ctx.debug && prev == 0) {
+            printf(
+                "Warp deterministic mode: atomic_add() call changed while assigning stable slots; "
+                "thread=%llu call=%d actual_array_offset=%d actual_increment=%d\n",
+                static_cast<unsigned long long>(ctx.idx), cursor, dest_flat_idx, value
+            );
+        }
+    }
+#else
+    (void)ctx;
+    (void)cursor;
+    (void)dest_flat_idx;
+    (void)value;
+#endif
+}
+
 // Device-side function called from generated kernel code in deterministic mode.
 // Writes a (key, value) record to the scatter buffer.
 //
@@ -56,19 +84,33 @@ namespace deterministic {
 // before this path is used. After a 64-bit radix sort, records targeting the same
 // destination are grouped together and ordered by thread ID, giving a
 // deterministic reduction order.
+#if defined(__HIP_DEVICE_COMPILE__)
+// HIP: keep the record write out of line. A backward kernel can record into many
+// gradient buffers; with every call site inlined, hipRTC at -O3 has produced code
+// that accesses a null address (seen with 17 buffers, not at -O2 or below).
+#define WP_DET_SCATTER_NOINLINE __attribute__((noinline))
+#else
+#define WP_DET_SCATTER_NOINLINE
+#endif
+
 template <typename T>
-inline CUDA_CALLABLE void scatter(det_ctx& ctx, det_scatter_buf_t<T>& buf, int dest_flat_idx, T value)
+WP_DET_SCATTER_NOINLINE inline CUDA_CALLABLE void
+scatter(det_ctx& ctx, det_scatter_buf_t<T>& buf, int dest_flat_idx, T value)
 {
-#ifdef __CUDA_ARCH__
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     int slot = atomicAdd(buf.count, 1);
     if (slot < buf.capacity) {
         buf.keys[slot] = (static_cast<int64_t>(dest_flat_idx) << 32)
             | static_cast<int64_t>(static_cast<unsigned int>(ctx.idx & 0xFFFFFFFFu));
         buf.vals[slot] = value;
     } else if (ctx.overflow != nullptr) {
-        int prev = atomicCAS(ctx.overflow, 0, 1);
+        int prev = atomicCAS(ctx.overflow, 0, ERROR_OVERFLOW);
         if (ctx.debug && prev == 0) {
-            printf("Warp deterministic scatter overflow: capacity=%d dest=%d\n", buf.capacity, dest_flat_idx);
+            printf(
+                "Warp deterministic mode: too many atomic updates for the temporary capacity; "
+                "capacity=%d array_offset=%d. Increase deterministic_max_records.\n",
+                buf.capacity, dest_flat_idx
+            );
         }
     }
 #else
@@ -82,15 +124,16 @@ inline CUDA_CALLABLE void scatter(det_ctx& ctx, det_scatter_buf_t<T>& buf, int d
 
 inline CUDA_CALLABLE int counter_add(det_ctx& ctx, det_counter_buf_t& buf, int dest_flat_idx, int value)
 {
-#ifdef __CUDA_ARCH__
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     int cursor = atomicAdd(&buf.cursors[ctx.idx], 1);
     if (cursor >= buf.records_per_thread) {
         if (ctx.overflow != nullptr) {
-            int prev = atomicCAS(ctx.overflow, 0, 1);
+            int prev = atomicCAS(ctx.overflow, 0, ERROR_OVERFLOW);
             if (ctx.debug && prev == 0) {
                 printf(
-                    "Warp deterministic counter overflow: records_per_thread=%d dest=%d\n", buf.records_per_thread,
-                    dest_flat_idx
+                    "Warp deterministic mode: this thread made too many atomic_add() calls; "
+                    "per_thread_limit=%d array_offset=%d. Increase deterministic_max_records.\n",
+                    buf.records_per_thread, dest_flat_idx
                 );
             }
         }
@@ -100,9 +143,13 @@ inline CUDA_CALLABLE int counter_add(det_ctx& ctx, det_counter_buf_t& buf, int d
     int64_t record_ordinal64 = static_cast<int64_t>(ctx.idx) * buf.records_per_thread + cursor;
     if (record_ordinal64 < 0 || record_ordinal64 >= buf.capacity) {
         if (ctx.overflow != nullptr) {
-            int prev = atomicCAS(ctx.overflow, 0, 1);
+            int prev = atomicCAS(ctx.overflow, 0, ERROR_OVERFLOW);
             if (ctx.debug && prev == 0) {
-                printf("Warp deterministic counter overflow: capacity=%d dest=%d\n", buf.capacity, dest_flat_idx);
+                printf(
+                    "Warp deterministic mode: too many atomic_add() calls for the temporary capacity; "
+                    "capacity=%d array_offset=%d. Increase deterministic_max_records.\n",
+                    buf.capacity, dest_flat_idx
+                );
             }
         }
         return 0;
@@ -114,13 +161,18 @@ inline CUDA_CALLABLE int counter_add(det_ctx& ctx, det_counter_buf_t& buf, int d
         int slot = atomicAdd(buf.count, 1);
         if (slot < buf.capacity) {
             buf.record_slots[record_ordinal] = slot;
+            buf.destinations[record_ordinal] = dest_flat_idx;
             buf.keys[slot] = (static_cast<int64_t>(dest_flat_idx) << 32)
                 | static_cast<int64_t>(static_cast<unsigned int>(record_ordinal));
             buf.values[slot] = value;
         } else if (ctx.overflow != nullptr) {
-            int prev = atomicCAS(ctx.overflow, 0, 1);
+            int prev = atomicCAS(ctx.overflow, 0, ERROR_OVERFLOW);
             if (ctx.debug && prev == 0) {
-                printf("Warp deterministic counter overflow: capacity=%d dest=%d\n", buf.capacity, dest_flat_idx);
+                printf(
+                    "Warp deterministic mode: too many atomic_add() calls for the temporary capacity; "
+                    "capacity=%d array_offset=%d. Increase deterministic_max_records.\n",
+                    buf.capacity, dest_flat_idx
+                );
             }
         }
         return 0;
@@ -130,6 +182,11 @@ inline CUDA_CALLABLE int counter_add(det_ctx& ctx, det_counter_buf_t& buf, int d
     // the contiguous range [slot, slot + value); caller code writes each element.
     int slot = buf.record_slots[record_ordinal];
     if (slot < 0 || slot >= buf.capacity) {
+        report_counter_replay_divergence(ctx, cursor, dest_flat_idx, value);
+        return 0;
+    }
+    if (buf.destinations[record_ordinal] != dest_flat_idx || buf.values[slot] != value) {
+        report_counter_replay_divergence(ctx, cursor, dest_flat_idx, value);
         return 0;
     }
     return buf.prefixes[slot];
@@ -144,7 +201,7 @@ inline CUDA_CALLABLE int counter_add(det_ctx& ctx, det_counter_buf_t& buf, int d
 
 inline CUDA_CALLABLE bool is_reachable_counter_element(const array_t<int>& target, const void* ptr)
 {
-#ifdef __CUDA_ARCH__
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     if (target.data == nullptr || target.ndim <= 0) {
         return false;
     }
@@ -213,7 +270,7 @@ inline CUDA_CALLABLE bool is_reachable_counter_element(const array_t<int>& targe
 
 inline CUDA_CALLABLE bool is_counter_store_target(det_ctx& ctx, const void* ptr)
 {
-#ifdef __CUDA_ARCH__
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     if (ctx.counter_targets == nullptr) {
         return false;
     }
@@ -232,8 +289,12 @@ inline CUDA_CALLABLE bool is_counter_store_target(det_ctx& ctx, const void* ptr)
 
 inline CUDA_CALLABLE bool is_global_store_target(const void* ptr)
 {
-#ifdef __CUDA_ARCH__
-#if defined(__clang__)
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#if defined(__HIP_DEVICE_COMPILE__)
+    // HIP: an address is global unless it lies in LDS (shared) or scratch (private).
+    return !__builtin_amdgcn_is_shared((const __attribute__((address_space(0))) void*)ptr)
+        && !__builtin_amdgcn_is_private((const __attribute__((address_space(0))) void*)ptr);
+#elif defined(__clang__)
     uint64_t addr = reinterpret_cast<uint64_t>(ptr);
     unsigned int result = 0;
     asm volatile("{ .reg .pred p; isspacep.global p, %1; selp.u32 %0, 1, 0, p; }" : "=r"(result) : "l"(addr));
@@ -286,11 +347,15 @@ inline CUDA_CALLABLE void array_store_if_active(det_ctx& ctx, const A<T>& buf, i
 }  // namespace deterministic
 }  // namespace wp
 
-#ifdef __CUDA_ARCH__
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
 #define WP_DET_SCATTER_OR_FALLBACK(det_ctx, helper, flat_idx, value, cpu_expr) \
     do { \
-        if ((det_ctx).phase != 0 && (helper).count != nullptr) { \
-            wp::deterministic::scatter((det_ctx), (helper), static_cast<int>(flat_idx), (value)); \
+        if ((det_ctx).phase != 0) { \
+            if ((helper).count != nullptr) { \
+                wp::deterministic::scatter((det_ctx), (helper), static_cast<int>(flat_idx), (value)); \
+            } else { \
+                cpu_expr; \
+            } \
         } \
     } while (0)
 
@@ -313,7 +378,8 @@ inline CUDA_CALLABLE void array_store_if_active(det_ctx& ctx, const A<T>& buf, i
             || !wp::deterministic::is_global_store_target(&_wp_det_slot) \
             || wp::deterministic::is_counter_store_target((det_ctx), &_wp_det_slot)) \
         { \
-            _wp_det_slot = (value_expr); \
+            auto _wp_det_value = (value_expr); \
+            wp::store(&_wp_det_slot, _wp_det_value); \
         } \
     } while (0)
 
@@ -349,7 +415,9 @@ inline CUDA_CALLABLE void array_store_if_active(det_ctx& ctx, const A<T>& buf, i
 #define WP_DET_SLOT_STORE_IF_ACTIVE(det_ctx, slot_lvalue, value_expr) \
     do { \
         (void)(det_ctx); \
-        (slot_lvalue) = (value_expr); \
+        auto& _wp_det_slot = (slot_lvalue); \
+        auto _wp_det_value = (value_expr); \
+        wp::store(&_wp_det_slot, _wp_det_value); \
     } while (0)
 
 #define WP_DET_SIDE_EFFECT_IF_ACTIVE(det_ctx, ...) \

@@ -420,6 +420,463 @@ Native Function Limitations
 - Users are responsible for native-code correctness, synchronization, memory
   safety, and portability.
 
+External Build Inputs
+---------------------
+
+.. admonition:: Experimental
+
+    The external-compilation APIs described in this section are experimental
+    and may change without deprecation in future releases. The registration
+    functions live in :mod:`warp.experimental.build`, which must be imported
+    explicitly.
+
+Extra build inputs for a module can be grouped in
+:class:`wp.ModuleBuildOptions <warp.ModuleBuildOptions>`:
+
+.. code:: python
+
+    build_options = wp.ModuleBuildOptions(
+        extra_cuda_include_dirs=[my_cuda_include_dir],
+        extra_cpu_include_dirs=[my_cpu_include_dir],
+        extra_cuda_preamble='#include "my_cuda_addon.h"',
+        extra_cpu_preamble='#include "my_cpu_addon.h"',
+        extra_build_dependencies=[my_cuda_addon_header, my_cpu_addon_header],
+    )
+    wp.set_module_options({"extra_build_options": build_options})
+
+The preambles are inserted after Warp's own headers, but before codegen-only
+cast macros and the generated code. An external header may therefore use public
+Warp macros such as ``CUDA_CALLABLE`` and ordinary C++ function-style casts,
+and the generated kernels see everything the preamble declares. A preamble
+cannot define macros that Warp's headers consume, because those are already
+included.
+
+Warp hashes the configured include-directory paths, but not the contents of
+headers resolved through them. List external headers and other build inputs in
+``extra_build_dependencies`` so Warp also hashes their contents. Dependency
+contents are re-read whenever the module hash is recomputed — after
+``wp.set_module_options()`` or in a new process — not on every launch.
+
+Changes to a :class:`wp.ModuleBuildOptions <warp.ModuleBuildOptions>` instance
+take effect when it is passed to :func:`wp.set_module_options()
+<warp.set_module_options>`. After modifying an instance, call
+``wp.set_module_options()`` again so Warp invalidates the module's cached
+compilation state.
+
+If more than one addon contributes build inputs, combine them without
+discarding earlier settings:
+
+.. code:: python
+
+    current = wp.get_module_options(kernel.module)["extra_build_options"]
+    if current is None:
+        current = wp.ModuleBuildOptions()
+    wp.set_module_options(
+        {"extra_build_options": current.merged(addon_build_options)},
+        module=kernel.module,
+    )
+
+External Native Value Types
+---------------------------
+
+External C++ value types can be used directly as kernel annotations, built-in
+arguments and return values, Warp struct fields, and array dtypes. Define the
+host ABI with :class:`ctypes.Structure` and register the same class:
+
+.. code:: python
+
+    import ctypes
+    import warp as wp
+    import warp.experimental.build
+
+    class Color(ctypes.Structure):
+        _fields_ = [
+            ("r", ctypes.c_float),
+            ("g", ctypes.c_float),
+            ("b", ctypes.c_float),
+        ]
+
+    wp.experimental.build.add_native_type(
+        Color,
+        native_name="render::Color",
+        fields={"r": wp.float32, "g": wp.float32, "b": wp.float32},
+        initializer="aggregate",
+    )
+
+The exact C++ definition must be made visible using the module preamble and
+include-directory options above. Warp emits compile-time checks for standard
+layout, trivial copyability, size, and alignment. CPU and CUDA compilation
+also check each exposed member's C++ type. CPU compilation checks every exposed
+field offset, while CUDA compilation checks each field size. Setting
+``initializer="aggregate"`` opts into ordered field construction such as
+``Color(r, g, b)`` inside kernels. In this mode, ``fields`` must contain every
+ctypes field in declaration order. Without it, only default construction is
+available.
+
+Pass ``fields=None`` (the default) for an opaque type. Opaque values can cross
+kernel and registered built-in boundaries and can be stored in arrays, but
+their members and captured constants are not exposed. Warp does not manage
+resources referenced by opaque values; the external package remains
+responsible for their ownership and lifetime.
+
+Native value types do not automatically gain arithmetic or differentiation.
+Register operations explicitly with :func:`warp.experimental.build.add_builtin`,
+and leave ``requires_grad`` disabled on Warp arrays containing native value types.
+
+A native value can provide context to a Warp function. For example, this helper
+uses a native ``Color`` without differentiating the color itself:
+
+.. code:: python
+
+    @wp.func
+    def scale_with_context(color: Color, value: float):
+        """Scale a differentiable value using a C++ Color."""
+        return color.r * value
+
+Warp computes the derivative with respect to ``value``; ``color.r`` has no
+gradient. This also works with Warp arrays of ``Color`` values and native value
+fields inside Warp structs. Ordinary floating-point fields in those Warp structs remain
+differentiable.
+
+External Function Signatures
+----------------------------
+
+Use :func:`warp.experimental.build.add_builtin` to give an external C++ function
+a Python name, ordered argument types, and a return type. Omit the return type
+for C++ ``void``. The returned handle supports positional and keyword calls.
+
+Use ``wp.ref[T]`` for a mutable C++ ``T&`` argument. Given this header declaration:
+
+.. code:: cpp
+
+    namespace my_addon {
+    CUDA_CALLABLE inline void write(float& output, float value) {
+        output = value;
+    }
+    }
+
+Register it in Python:
+
+.. code:: python
+
+    write = wp.experimental.build.add_builtin(
+        "my_addon_write",
+        {"output": wp.ref[wp.float32], "value": wp.float32},
+        native_name="my_addon::write",
+    )
+
+Inside a kernel, pass an array element or a mutable local:
+
+.. code:: python
+
+    write(output[i], value)
+    local = float(0.0)
+    write(local, value)
+
+These calls update the original storage. If two reference arguments point to the
+same element, they see each other's writes. A literal or temporary expression,
+such as ``write(0.0, value)``, is rejected. Calls with mutable reference parameters require
+``enable_backward=False`` unless protected by custom gradient and replay functions,
+as shown below.
+
+Overloads must differ in their ordered argument types. Changing only parameter
+names, return types, or reference qualifiers cannot distinguish a call and is
+rejected. Repeating an identical registration is allowed; changing an existing
+registration's derivative settings is a conflict.
+
+External Function Gradients
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Warp does not infer derivatives from C++ headers. Choose one of these approaches:
+
+- Supply a C++ adjoint and register the operation with ``is_differentiable=True``.
+  The example below uses a ``float`` input and return value.
+- Wrap the operation in :func:`warp.func` and supply :func:`warp.func_grad`
+  to write the derivative in Warp. This also lets you pass native value types
+  while differentiating ordinary Warp arguments.
+
+By default, external registrations are non-differentiable: no gradient flows
+through the call. The call can still run during backward replay. If it changes
+state, follow the replay guidance below.
+
+Supply a C++ adjoint
+^^^^^^^^^^^^^^^^^^^^^^
+
+Save the following header as ``external_framework.h``. It supplies the forward
+operation and its derivative:
+
+.. code:: cpp
+
+    #pragma once
+
+    namespace external_framework {
+
+    CUDA_CALLABLE inline float square(float x) {
+        return x * x;
+    }
+
+    CUDA_CALLABLE inline void adj_square(float x, float& adj_x, float adj_result) {
+        adj_x += 2.0f * x * adj_result;
+    }
+
+    }
+
+Save this Python script as ``external_framework_example.py`` beside the header.
+Start by registering the C++ operation. Warp finds its derivative by adding
+``adj_`` to the function name in the same C++ namespace:
+
+.. code:: python
+
+    from pathlib import Path
+
+    import warp as wp
+    import warp.experimental.build
+
+    square = wp.experimental.build.add_builtin(
+        "external_framework_square",
+        input_types={"x": wp.float32},
+        value_type=wp.float32,
+        native_name="external_framework::square",
+        is_differentiable=True,
+    )
+
+Call it from a kernel:
+
+.. code:: python
+
+    @wp.kernel
+    def compute_loss(x: wp.array[wp.float32], loss: wp.array[wp.float32]):
+        """Compute a scalar loss with the external square operation."""
+        loss[0] = square(x[0])
+
+Include the header in this kernel's module:
+
+.. code:: python
+
+    header = Path(__file__).resolve().with_name("external_framework.h")
+    build_options = wp.ModuleBuildOptions(
+        extra_cpu_include_dirs=[str(header.parent)],
+        extra_cuda_include_dirs=[str(header.parent)],
+        extra_cpu_preamble='#include "external_framework.h"',
+        extra_cuda_preamble='#include "external_framework.h"',
+        extra_build_dependencies=[str(header)],
+    )
+    wp.set_module_options({"extra_build_options": build_options}, module=compute_loss.module)
+
+Record a launch and run backward. Append each of these blocks to the same script:
+
+.. code:: python
+
+    device = "cpu"  # Use "cuda:0" to run on a GPU.
+    x = wp.array([3.0], dtype=wp.float32, device=device, requires_grad=True)
+    loss = wp.zeros(1, dtype=wp.float32, device=device, requires_grad=True)
+
+    with wp.Tape() as tape:
+        wp.launch(compute_loss, dim=1, inputs=[x], outputs=[loss], device=device)
+
+    tape.backward(loss=loss)
+
+Run ``uv run python -i external_framework_example.py``, then inspect the forward
+result and gradient in the same Python session:
+
+.. code-block:: pycon
+
+    >>> print(loss.numpy())
+    [9.]
+    >>> print(x.grad.numpy())
+    [6.]
+
+``tape.backward()`` calls ``external_framework::adj_square`` automatically. Its
+arguments are the original inputs, references to their gradients, and the
+return-value gradient (omitted for a ``void`` return). Use ``+=`` to accumulate
+into input gradients. Here the loss gradient is one, giving ``dx = 2 * 3 = 6``.
+``CUDA_CALLABLE`` makes the same header usable on CPU and CUDA.
+
+Use the forward result in an adjoint
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Some C++ adjoints use the forward result. For example, the derivative of
+``sqrt(x)`` is ``1 / (2 * result)``. Register such a function with both
+``is_differentiable=True`` and ``adjoint_uses_forward_output=True``:
+
+.. code:: cpp
+
+    CUDA_CALLABLE inline float root(float x) {
+        return wp::sqrt(x);
+    }
+
+    CUDA_CALLABLE inline void adj_root(float x, float result, float& adj_x, float adj_result) {
+        adj_x += adj_result / (2.0f * result);
+    }
+
+.. code:: python
+
+    root = wp.experimental.build.add_builtin(
+        "external_framework_root",
+        {"x": wp.float32},
+        wp.float32,
+        native_name="external_framework::root",
+        is_differentiable=True,
+        adjoint_uses_forward_output=True,
+    )
+
+Place these definitions in the same ``external_framework`` namespace as the
+previous example. Warp recomputes ``root(x)`` during backward replay and passes
+that result after the original inputs, before the gradient arguments. It does
+not save the original forward result. The same rule applies to :func:`warp.grad`.
+This option requires a differentiable registration with a non-void return.
+
+Provide a Warp gradient and safe replay
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Use :func:`warp.func_grad` to define a wrapper's derivative in Warp. The wrapper
+can accept native value types, such as ``Color``, and differentiate ordinary Warp
+arguments, such as ``float``. The native value itself has no gradient.
+
+For a wrapper that calls an external reference operation, also provide
+:func:`warp.func_replay`. Backward execution may need to recompute forward values;
+repeating the original mutation could change data twice.
+
+Using ``write`` from above, define the forward operation, its derivative, and a
+replay that recomputes the result without the reference write:
+
+.. code:: python
+
+    @wp.func
+    def square_with_native_write(x: float):
+        """Square a value through an external reference write."""
+        result = float(0.0)
+        write(result, x * x)
+        return result
+
+    @wp.func_grad(square_with_native_write)
+    def square_grad(x: float, adj_ret: float):
+        """Accumulate the square gradient."""
+        wp.adjoint[x] += 2.0 * x * adj_ret
+
+    @wp.func_replay(square_with_native_write)
+    def square_replay(x: float):
+        """Recompute the square without repeating the forward reference write."""
+        return x * x
+
+Put these callbacks on the function that contains the complete mutating
+operation. A callback on an inner function does not protect the ordinary forward
+body of an outer wrapper. A direct :func:`warp.grad` call uses the custom gradient
+without replaying the original function.
+
+Your wrapper must preserve any values needed to compute gradients and avoid
+unintended writes during replay. Custom callbacks may call external operations,
+but passing an array or a native value containing a pointer by value does not
+make the referenced data immutable. Warp rejects unprotected ``wp.ref`` replay; it cannot detect
+hidden writes through a C++ pointer.
+
+Limits when differentiating native value types
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+- Registered C++ adjoints support ordinary Warp types. Mutable reference inputs,
+  native value inputs or outputs, and Warp arrays containing native values require
+  a :func:`warp.func_grad` wrapper instead.
+- A Warp function returning a native value can still propagate gradients through
+  writes to ordinary Warp arrays. The native return value has no gradient.
+- A function returning both native values and ordinary Warp values requires a
+  custom :func:`warp.func_grad`. For :func:`warp.grad`, expose ordinary Warp
+  outputs through a wrapper; native outputs cannot receive gradient seeds.
+- A native snippet that takes or returns native value types needs an explicit
+  C++ adjoint to participate in backward execution. This includes native values
+  nested inside Warp structs or arrays, and snippets that return nothing but
+  write to differentiable arrays. Use a no-op adjoint only when no derivative
+  contribution is needed.
+
+Complete Addon Example
+----------------------
+
+An addon should register its types and built-ins when imported, then expose a
+small helper that applies its build inputs to the module containing the user's
+kernels. For example, ``my_addon.py`` can contain:
+
+.. code:: python
+
+    import ctypes
+    from pathlib import Path
+
+    import warp as wp
+    import warp.experimental.build
+
+    include_dir = Path(__file__).parent / "include"
+    header = include_dir / "my_addon.h"
+
+
+    class Color(ctypes.Structure):
+        _fields_ = [
+            ("r", ctypes.c_float),
+            ("g", ctypes.c_float),
+            ("b", ctypes.c_float),
+        ]
+
+
+    wp.experimental.build.add_native_type(
+        Color,
+        native_name="my_addon::Color",
+        fields={"r": wp.float32, "g": wp.float32, "b": wp.float32},
+        initializer="aggregate",
+    )
+    wp.experimental.build.add_builtin(
+        "my_addon_scale_color",
+        {"value": Color, "factor": wp.float32},
+        Color,
+        native_name="my_addon::scale_color",
+    )
+
+    _build_options = wp.ModuleBuildOptions(
+        extra_cuda_include_dirs=[include_dir],
+        extra_cpu_include_dirs=[include_dir],
+        extra_cuda_preamble='#include "my_addon.h"',
+        extra_cpu_preamble='#include "my_addon.h"',
+        extra_build_dependencies=[header],
+    )
+
+
+    def configure_module(module):
+        current = wp.get_module_options(module)["extra_build_options"]
+        if current is None:
+            current = wp.ModuleBuildOptions()
+        wp.set_module_options(
+            {"extra_build_options": current.merged(_build_options)},
+            module=module,
+        )
+
+Users import the addon before compiling kernels that call its built-ins, and
+configure each kernel module before its first launch or AOT compilation:
+
+.. code:: python
+
+    import warp as wp
+
+    import my_addon
+
+
+    @wp.kernel
+    def scale_colors(colors: wp.array[my_addon.Color], factor: float):
+        tid = wp.tid()
+        colors[tid] = wp.my_addon_scale_color(colors[tid], factor)
+
+
+    my_addon.configure_module(scale_colors.module)
+
+    # A normal wp.launch() now JIT-compiles with the addon's build inputs.
+    # For external runtimes, AOT compilation returns the generated artifact.
+    artifacts = wp.compile_aot_module(
+        scale_colors.module,
+        device="cuda",
+        use_ptx=True,
+    )
+
+Registered built-in names share Warp's global kernel namespace. Addons should
+use a package-specific prefix unless they intentionally add an overload to an
+existing Warp operation. Registrations are process-global and equivalent
+registrations are idempotent. Recreating a ctypes class on module reload does
+not make instances of the old and new Python classes interchangeable.
+
 Ahead-of-Time C++/CUDA Workflows
 --------------------------------
 
@@ -471,12 +928,98 @@ The C++ integration examples intentionally use a small native surface:
   Warp's generated type support.
 - ``warp/native/warp.h`` declares the core Warp C API exported by the native
   library.
+- ``warp/native/warp_clang.h`` declares the experimental CPU block runtime
+  binding, module loading, and symbol lookup API exported by ``warp-clang``.
 - ``warp/native/apic.h`` declares the APIC graph loading and replay API used by
   ``.wrp`` graph consumers.
 
 Other files in ``warp/native/`` implement Warp's runtime and kernel support
 library. They are useful when inspecting generated code, but the examples above
 are the recommended starting points for native host integration.
+
+.. _native_library_linking:
+
+Native Library Linking and Version Checks
+-----------------------------------------
+
+Windows wheels include ``warp.lib`` beside ``warp.dll`` and
+``warp-clang.lib`` beside ``warp-clang.dll``. At build time, link against the
+``.lib`` import libraries and deploy the corresponding DLLs. This records
+load-time dependencies on the DLLs. On Linux and macOS, link the application
+against the Warp and warp-clang shared libraries at build time.
+
+Warp does not currently provide an official ``find_package()`` configuration.
+A consuming CMake project that knows the wheel's package location can define
+ordinary imported targets. For example, the Windows targets can be defined as:
+
+.. code:: cmake
+
+    set(WARP_PACKAGE_ROOT ".../site-packages/warp")
+
+    add_library(Warp::runtime SHARED IMPORTED)
+    set_target_properties(Warp::runtime PROPERTIES
+        IMPORTED_LOCATION "${WARP_PACKAGE_ROOT}/bin/warp.dll"
+        IMPORTED_IMPLIB "${WARP_PACKAGE_ROOT}/bin/warp.lib"
+        INTERFACE_INCLUDE_DIRECTORIES "${WARP_PACKAGE_ROOT}/native"
+    )
+
+    add_library(Warp::clang SHARED IMPORTED)
+    set_target_properties(Warp::clang PROPERTIES
+        IMPORTED_LOCATION "${WARP_PACKAGE_ROOT}/bin/warp-clang.dll"
+        IMPORTED_IMPLIB "${WARP_PACKAGE_ROOT}/bin/warp-clang.lib"
+        INTERFACE_INCLUDE_DIRECTORIES "${WARP_PACKAGE_ROOT}/native"
+    )
+
+    target_link_libraries(my_app PRIVATE Warp::runtime Warp::clang)
+
+On Linux and macOS, set ``IMPORTED_LOCATION`` to the corresponding ``.so`` or
+``.dylib`` file and omit ``IMPORTED_IMPLIB``.
+
+The native C APIs and ``.wrp`` format do not currently guarantee backward or
+forward compatibility across Warp releases. Build and deploy a native
+application with the headers, DLLs or other shared libraries, Windows import
+libraries, ``.wrp`` files, and companion module artifacts from the same Warp
+release. Mixing these artifacts across releases is unsupported, even when a
+particular combination happens to work. Check both linked libraries during
+startup before loading a graph or CPU module:
+
+.. code:: cpp
+
+    #include "warp.h"
+    #include "warp_clang.h"
+
+    #include <cstring>
+
+    if (wp_init(WP_VERSION_STRING) != 0)
+        return 1;
+    if (std::strcmp(wp_warp_clang_version(), WP_VERSION_STRING) != 0)
+        return 2;
+
+Applications that load CPU object modules through ``wp_load_obj()`` must also
+bind the core Warp CPU block runtime after initialization and before loading
+the first object:
+
+.. code:: cpp
+
+    if (!wp_llvm_set_cpu_block_runtime(wp_cpu_block_runtime_get_api()))
+        return 3;
+
+These checks detect a library that reports a different Warp release, but they
+do not establish a stable ABI:
+
+- The Windows loader may reject a missing DLL or symbol before ``main()``, so
+  runtime version checks cannot recover from that failure.
+- An unchanged C symbol with a changed signature remains unsafe despite the
+  version checks.
+- Put the matching DLLs beside the executable or configure the DLL search path
+  deliberately.
+- Linking ``warp-clang.lib`` makes ``warp-clang.dll`` a startup dependency,
+  even for a process that later replays only CUDA graphs.
+- Both DLLs are included in the same Warp Windows distribution package, such
+  as a wheel or conda package, but remain separate libraries.
+- CPU APIC callers should include ``warp_clang.h`` for the runtime binding,
+  module loading, and symbol lookup declarations instead of copying
+  declarations from ``clang.cpp``.
 
 Related Topics
 --------------

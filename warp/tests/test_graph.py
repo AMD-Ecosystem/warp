@@ -3,13 +3,17 @@
 
 """Tests for graph capture and replay on CPU and CUDA devices."""
 
+import builtins
 import ctypes
 import enum
 import gc
+import os
 import shutil
 import subprocess
+import tempfile
 import time
 import unittest
+import weakref
 
 import numpy as np
 
@@ -20,6 +24,7 @@ from warp.tests.unittest_utils import (
     assert_np_equal,
     get_cuda_device_pair_with_mempool_access_support,
     get_cuda_device_pair_with_peer_access_support,
+    get_selected_cuda_test_devices,
     get_selected_cuda_test_devices_with_mempool,
     get_test_devices,
     get_test_devices_with_cuda_graph_module_load,
@@ -93,6 +98,66 @@ class TestGraph(unittest.TestCase):
         self.assertIs(get_current.restype, ctypes.c_uint64)
         self.assertEqual(trim.argtypes, [ctypes.c_int])
         self.assertIsNone(trim.restype)
+
+    def test_capture_debug_dot_print_cpu_graph_raises(self):
+        """Reject a CPU graph in ``capture_debug_dot_print()``, which has no CUDA graph to export."""
+        device = wp.get_device("cpu")
+        a = wp.array(np.arange(4, dtype=np.float32), device=device)
+        b = wp.zeros(4, dtype=float, device=device)
+
+        wp.load_module(device=device)
+        with wp.ScopedCapture(device=device, force_module_load=False) as capture:
+            wp.launch(scale_kernel, dim=4, inputs=[a, b, 2.0], device=device)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "graph.dot")
+            with self.assertRaisesRegex(
+                RuntimeError,
+                r"^capture_debug_dot_print\(\) requires a CUDA graph, got a graph on device 'cpu'$",
+            ):
+                wp.capture_debug_dot_print(capture.graph, path)
+            self.assertFalse(os.path.exists(path))
+
+
+def test_cuda_capture_apic_disabled_does_not_retain_caller(test, device):
+    """Ensure a default CUDA capture does not import APIC from its caller's stack."""
+    # Mimic a host import cache that retains exceptions and their traceback frames.
+    cached_exceptions = []
+    original_import = builtins.__import__
+
+    def cached_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "warp._src.apic.capture":
+            try:
+                raise FileNotFoundError(name)
+            except FileNotFoundError as exc:
+                cached_exceptions.append(exc)
+        return original_import(name, globals, locals, fromlist, level)
+
+    # Use a weak-referenceable sentinel to detect whether the caller frame stays alive.
+    class CallerState:
+        pass
+
+    def capture_with_caller_state():
+        caller_state = CallerState()
+        caller_state_ref = weakref.ref(caller_state)
+        builtins.__import__ = cached_import
+        try:
+            wp.capture_begin(device=device, force_module_load=False, apic=False)
+            graph = wp.capture_end(device=device)
+        finally:
+            builtins.__import__ = original_import
+        return caller_state_ref, graph
+
+    caller_state_ref, graph = capture_with_caller_state()
+    # Drop normal references so only a cached traceback could retain the sentinel.
+    del graph
+    gc.collect()
+
+    test.assertFalse(
+        cached_exceptions,
+        "capture_begin(apic=False) imported warp._src.apic.capture",
+    )
+    test.assertIsNone(caller_state_ref())
 
 
 def test_graph_single_kernel(test, device):
@@ -192,6 +257,35 @@ def test_graph_memset(test, device):
     np.testing.assert_allclose(arr.numpy(), np.zeros(n))
 
 
+@wp.kernel
+def atomic_count_kernel(counter: wp.array[wp.float64]):
+    wp.atomic_add(counter, 0, wp.float64(1.0))
+
+
+def test_cuda_graph_memset_root_pending_work(test, device):
+    """The first replay of a memset-rooted graph waits for pending stream work."""
+    n = 1_000_000
+    counter = wp.zeros(1, dtype=wp.float64, device=device)
+
+    def apply():
+        counter.zero_()
+        wp.launch(atomic_count_kernel, dim=n, inputs=[counter], device=device)
+
+    wp.load_module(device=device)
+    apply()
+    wp.synchronize_device(device)
+
+    # Leave work pending during capture, upload, and first launch.
+    for _ in range(8):
+        apply()
+    with wp.ScopedCapture(device=device, force_module_load=False) as capture:
+        apply()
+
+    for _ in range(3):
+        wp.capture_launch(capture.graph)
+        np.testing.assert_array_equal(counter.numpy(), [float(n)])
+
+
 def test_graph_fill_replay(test, device):
     """Verify a captured ``fill_()`` re-executes on every graph replay.
 
@@ -217,37 +311,51 @@ def test_graph_fill_replay(test, device):
     np.testing.assert_array_equal(arr.numpy(), expected)
 
 
-def test_graph_fill_noncontiguous_cpu_rejected(test, device):
-    """Reject a non-contiguous ``fill_()`` during CPU APIC capture with a clear ``NotImplementedError``.
+def test_graph_fill_noncontiguous_replay(test, device):
+    """Verify a captured ``fill_()`` of a strided view re-executes on every graph replay.
 
-    Non-contiguous ``arr.fill_()`` during CPU APIC capture has no recording path yet. Surfacing a clear
-    ``NotImplementedError`` prevents it from silently producing wrong replay output, the user-visible symptom that
-    motivated ``wp_memtile_host`` recording in the first place.
+    The array is mutated between launches, so the view can only end up at ``fill_value`` if the captured
+    ``fill_()`` re-executes on every replay. The rest of the array must keep the mutated values.
     """
-    if not device.is_cpu:
-        test.skipTest("CPU-only: CUDA fills go through wp_array_fill_device")
     arr = wp.zeros((4, 4), dtype=wp.int32, device=device)
     sliced = arr[:, 0]  # strided view; not contiguous
     assert not sliced.is_contiguous
 
     wp.load_module(device=device)
-    with wp.ScopedCapture(device=device, force_module_load=False):
-        with test.assertRaises(NotImplementedError):
-            sliced.fill_(42)
+    with wp.ScopedCapture(device=device, force_module_load=False) as capture:
+        sliced.fill_(42)
+
+    arr.fill_(-1)
+    wp.capture_launch(capture.graph)
+    expected = np.full((4, 4), -1, dtype=np.int32)
+    expected[:, 0] = 42
+    np.testing.assert_array_equal(arr.numpy(), expected)
+
+    arr.zero_()
+    wp.capture_launch(capture.graph)
+    expected = np.zeros((4, 4), dtype=np.int32)
+    expected[:, 0] = 42
+    np.testing.assert_array_equal(arr.numpy(), expected)
 
 
-def test_graph_fill_indexed_cpu_rejected(test, device):
-    # Indexedarray.fill_() during CPU APIC capture has no recording path yet.
-    if not device.is_cpu:
-        test.skipTest("CPU-only: CUDA indexed fill APIC rejection is covered in test_apic")
+def test_graph_fill_indexed_replay(test, device):
+    """Verify a captured indexed-array ``fill_()`` re-executes on every replay through the current indices."""
     arr = wp.zeros(8, dtype=wp.int32, device=device)
     idx = wp.array([0, 2, 4, 6], dtype=wp.int32, device=device)
     indexed = wp.indexedarray(arr, [idx])
 
     wp.load_module(device=device)
-    with wp.ScopedCapture(device=device, force_module_load=False):
-        with test.assertRaises(NotImplementedError):
-            indexed.fill_(42)
+    with wp.ScopedCapture(device=device, force_module_load=False) as capture:
+        indexed.fill_(42)
+
+    arr.fill_(-1)
+    wp.capture_launch(capture.graph)
+    np.testing.assert_array_equal(arr.numpy(), np.array([42, -1, 42, -1, 42, -1, 42, -1], dtype=np.int32))
+
+    idx.assign(np.array([1, 3, 5, 7], dtype=np.int32))
+    arr.fill_(-1)
+    wp.capture_launch(capture.graph)
+    np.testing.assert_array_equal(arr.numpy(), np.array([-1, 42, -1, 42, -1, 42, -1, 42], dtype=np.int32))
 
 
 def test_graph_copy_noncontiguous_cpu_rejected(test, device):
@@ -392,7 +500,7 @@ def test_graph_launch_array_access_mode_checked_mempool_access_cuda_capture(test
 
 
 def test_graph_alloc(test, device):
-    """Array allocated inside capture scope, used by subsequent kernel."""
+    """Test array allocated inside capture scope, used by subsequent kernel."""
     n = 128
     input_arr = wp.array(np.arange(n, dtype=np.float32) + 1.0, device=device)
     output_arr = wp.zeros(n, dtype=float, device=device)
@@ -422,7 +530,7 @@ def test_graph_alloc(test, device):
 
 
 def test_cuda_graph_alloc_free_preserves_merged_frontier(test, device):
-    """In-capture free preserves cross-stream dependencies merged via ``wait_stream``."""
+    """Verify that in-capture free preserves cross-stream dependencies merged via ``wait_stream``."""
     n = 1 << 14
     spin = 1 << 24
 
@@ -812,7 +920,7 @@ def test_cuda_graph_topo_alloc_sequential_free(test, device):
 
 
 def test_cuda_graph_topo_alloc_side_stream_independent(test, device):
-    """Alloc on an unjoined side stream is independent from the parent."""
+    """Verify that alloc on an unjoined side stream is independent from the parent."""
 
     # Expected topology:
     #
@@ -838,7 +946,7 @@ def test_cuda_graph_topo_alloc_side_stream_independent(test, device):
 
 
 def test_cuda_graph_topo_alloc_side_stream_independent_free(test, device):
-    """Alloc/free on an unjoined side stream doesn't serialize parent."""
+    """Verify that alloc/free on an unjoined side stream doesn't serialize parent."""
 
     # Expected topology:
     #
@@ -869,7 +977,7 @@ def test_cuda_graph_topo_alloc_side_stream_independent_free(test, device):
 
 
 def test_cuda_graph_topo_alloc_side_stream_joined(test, device):
-    """Joining a side stream exposes its alloc to the parent."""
+    """Verify that joining a side stream exposes its alloc to the parent."""
 
     # Expected topology:
     #
@@ -899,8 +1007,42 @@ def test_cuda_graph_topo_alloc_side_stream_joined(test, device):
         assert _depends_on(node3, (node1, node2))
 
 
+def test_graph_alloc_on_main_with_unjoined_fork(test, device):
+    """Allocating on the capture's main stream while a forked stream still has unjoined work."""
+
+    with wp.ScopedDevice(device):
+        main_stream = wp.get_stream()
+        side_stream = wp.Stream()
+        n = 8
+        a = wp.zeros(n, dtype=float)
+        b = wp.zeros(n, dtype=float)
+        with wp.ScopedCapture(force_module_load=False) as capture:
+            wp.launch(write_tid_kernel, dim=n, inputs=[a])
+            # fork: the side stream joins the capture and keeps unjoined work
+            side_stream.wait_stream(main_stream)
+            wp.launch(scale_kernel, dim=n, inputs=[a, b, 2.0], stream=side_stream)
+            # an allocation on the main stream while the fork is live
+            c = wp.empty(n, dtype=float)
+            wp.launch(scale_kernel, dim=n, inputs=[a, c, 3.0])
+            # more work on the fork after the allocation, still unjoined; it reads only
+            # pre-fork data, since nothing orders it after the main stream's work above
+            wp.launch(scale_kernel, dim=n, inputs=[a, b, 4.0], stream=side_stream)
+            # join back before the capture ends
+            main_stream.wait_stream(side_stream)
+            d = wp.empty(n, dtype=float)
+            wp.launch(add_kernel, dim=n, inputs=[b, c, d])
+
+        for _ in range(2):
+            wp.capture_launch(capture.graph)
+            wp.synchronize_device()
+            expected = np.arange(n, dtype=np.float32)
+            assert_np_equal(b.numpy(), 4.0 * expected)
+            assert_np_equal(c.numpy(), 3.0 * expected)
+            assert_np_equal(d.numpy(), 7.0 * expected)
+
+
 def test_cuda_graph_topo_alloc_fork(test, device):
-    """A forked side stream inherits allocs from before the fork, but not from after the fork."""
+    """Verify that a forked side stream inherits allocs from before the fork, but not from after the fork."""
 
     # Expected topology:
     #
@@ -936,7 +1078,7 @@ def test_cuda_graph_topo_alloc_fork(test, device):
 
 
 def test_cuda_graph_topo_alloc_fork_free_on_main(test, device):
-    """Forked allocs freed on main stream without sync."""
+    """Test forked allocs freed on main stream without sync."""
 
     # Expected topology:
     #
@@ -984,7 +1126,7 @@ def test_cuda_graph_topo_alloc_fork_free_on_main(test, device):
 
 
 def test_cuda_graph_topo_alloc_fork_free_on_side(test, device):
-    """Forked allocs freed on side stream without sync."""
+    """Test forked allocs freed on side stream without sync."""
 
     # Expected topology:
     #
@@ -1032,7 +1174,7 @@ def test_cuda_graph_topo_alloc_fork_free_on_side(test, device):
 
 
 def test_cuda_graph_topo_alloc_parallel_streams(test, device):
-    """Parallel side streams' allocs are mutually independent."""
+    """Verify that parallel side streams' allocs are mutually independent."""
 
     # Expected topology:
     #
@@ -1061,7 +1203,7 @@ def test_cuda_graph_topo_alloc_parallel_streams(test, device):
 
 
 def test_cuda_graph_topo_alloc_parallel_streams_free_on_sides(test, device):
-    """Freeing side stream allocs does not serialize independent streams"""
+    """Keep independent streams concurrent when freeing side-stream allocations."""
 
     # Expected topology:
     #
@@ -1096,7 +1238,7 @@ def test_cuda_graph_topo_alloc_parallel_streams_free_on_sides(test, device):
 
 
 def test_cuda_graph_topo_alloc_parallel_streams_free_on_main(test, device):
-    """Freeing side stream allocs does not serialize independent streams"""
+    """Keep independent streams concurrent when freeing allocations on the main stream."""
 
     # Expected topology:
     #
@@ -1131,7 +1273,7 @@ def test_cuda_graph_topo_alloc_parallel_streams_free_on_main(test, device):
 
 
 def test_cuda_graph_topo_alloc_parallel_streams_free_on_other(test, device):
-    """Freeing side stream allocs does not serialize independent streams"""
+    """Keep independent streams concurrent when freeing allocations on another stream."""
 
     # Expected topology:
     #
@@ -1170,7 +1312,7 @@ def test_cuda_graph_topo_alloc_parallel_streams_free_on_other(test, device):
 
 
 def test_cuda_graph_topo_alloc_parallel_streams_joined(test, device):
-    """Joining parallel side streams exposes both allocs to the parent."""
+    """Verify that joining parallel side streams exposes both allocs to the parent."""
 
     # Expected topology:
     #
@@ -1224,7 +1366,7 @@ def test_cuda_graph_topo_alloc_parallel_streams_joined(test, device):
 
 
 def test_cuda_graph_topo_alloc_nested_streams_chain(test, device):
-    """Nested ``ScopedStream`` blocks chain alloc visibility."""
+    """Verify that nested ``ScopedStream`` blocks chain alloc visibility."""
 
     # Expected topology:
     #
@@ -1263,7 +1405,7 @@ def test_cuda_graph_topo_alloc_nested_streams_chain(test, device):
 
 
 def test_cuda_graph_topo_alloc_nested_streams_chain_free(test, device):
-    """Nested ``ScopedStream`` blocks chain alloc visibility."""
+    """Verify that nested ``ScopedStream`` blocks chain alloc visibility."""
 
     # Expected topology:
     #
@@ -1388,6 +1530,12 @@ add_function_test(
 )
 add_function_test(
     TestGraph,
+    "test_graph_alloc_on_main_with_unjoined_fork",
+    test_graph_alloc_on_main_with_unjoined_fork,
+    devices=[d for d in devices_with_graph_capture_allocation_and_cuda_graph_module_load if d.is_cuda],
+)
+add_function_test(
+    TestGraph,
     "test_graph_multiple_kernels",
     test_graph_multiple_kernels,
     devices=devices_with_cuda_graph_module_load,
@@ -1403,16 +1551,17 @@ add_function_test(TestGraph, "test_graph_memset", test_graph_memset, devices=dev
 add_function_test(TestGraph, "test_graph_fill_replay", test_graph_fill_replay, devices=devices)
 add_function_test(
     TestGraph,
-    "test_graph_fill_noncontiguous_cpu_rejected",
-    test_graph_fill_noncontiguous_cpu_rejected,
-    devices=devices,
+    "test_cuda_graph_memset_root_pending_work",
+    test_cuda_graph_memset_root_pending_work,
+    devices=get_selected_cuda_test_devices(),
 )
 add_function_test(
     TestGraph,
-    "test_graph_fill_indexed_cpu_rejected",
-    test_graph_fill_indexed_cpu_rejected,
+    "test_graph_fill_noncontiguous_replay",
+    test_graph_fill_noncontiguous_replay,
     devices=devices,
 )
+add_function_test(TestGraph, "test_graph_fill_indexed_replay", test_graph_fill_indexed_replay, devices=devices)
 add_function_test(
     TestGraph,
     "test_graph_copy_noncontiguous_cpu_rejected",
@@ -1458,6 +1607,12 @@ cuda_devices = get_selected_cuda_test_devices_with_mempool()
 # returns null on gfx1151. Scope these tests to non-HIP CUDA devices.
 graph_mem_node_devices = [device for device in cuda_devices if not device.is_hip]
 
+add_function_test(
+    TestGraph,
+    "test_cuda_capture_apic_disabled_does_not_retain_caller",
+    test_cuda_capture_apic_disabled_does_not_retain_caller,
+    devices=cuda_devices,
+)
 add_function_test(
     TestGraph,
     "test_cuda_graph_alloc_free_preserves_merged_frontier",

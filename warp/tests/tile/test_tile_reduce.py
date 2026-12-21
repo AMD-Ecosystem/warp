@@ -1,11 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import subprocess
+import sys
 import unittest
 
 import numpy as np
 
 import warp as wp
+from warp.tests import aux_test_tile_reduce_warnings as warning_kernels
 from warp.tests.unittest_utils import *
 
 TILE_M = wp.constant(8)
@@ -14,6 +17,46 @@ TILE_K = wp.constant(8)
 
 # num threads per-tile
 TILE_DIM = 64
+
+PARTIAL_BLOCK_DIM = 64
+PARTIAL_ACTIVE_DIM = 32
+PARTIAL_SCAN_DIM = 128
+
+
+def _nvrtc_log(python_module, kernel_name, arch):
+    """Compile a module through NVRTC and return its compiler log."""
+    script = """
+import importlib
+import os
+import sys
+import tempfile
+
+import warp as wp
+
+python_module = importlib.import_module(sys.argv[1])
+kernel = getattr(python_module, sys.argv[2])
+arch = int(sys.argv[3])
+
+with wp.ScopedLogLevel(wp.LOG_DEBUG):
+    with tempfile.TemporaryDirectory() as build_dir:
+        wp.compile_aot_module(
+            kernel.module,
+            device=None,
+            arch=arch,
+            module_dir=os.path.join(build_dir, "module"),
+            use_ptx=True,
+        )
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, python_module.__name__, kernel_name, str(arch)],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"NVRTC subprocess failed:\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}")
+    return result.stdout
 
 
 @wp.kernel
@@ -373,7 +416,8 @@ def create_tile_reduce_custom_kernel(tile_dim: int):
     return tile_reduce_custom_kernel
 
 
-def test_tile_reduce_custom(test, device, block_dim=TILE_DIM):
+def test_tile_reduce_product(test, device, block_dim=TILE_DIM):
+    """Reduce tiles with multiplication across the requested block dimension."""
     batch_count = 56
 
     N = block_dim
@@ -546,6 +590,177 @@ def test_tile_scan_min_inclusive(test, device):
         np.testing.assert_allclose(scan_wp[i], scan_np, rtol=1e-5, atol=1e-6)
 
 
+def create_tile_scan_min_max_inclusive_kernel(dtype, tile_dim: int):
+    @wp.kernel(module="unique")
+    def tile_scan_min_max_inclusive_kernel(
+        input: wp.array2d[dtype],
+        max_output: wp.array2d[dtype],
+        min_output: wp.array2d[dtype],
+    ):
+        i = wp.tid()
+        t = wp.tile_load(input[i], shape=tile_dim)
+        wp.tile_store(max_output[i], wp.tile_scan_max_inclusive(t))
+        wp.tile_store(min_output[i], wp.tile_scan_min_inclusive(t))
+
+    return tile_scan_min_max_inclusive_kernel
+
+
+def run_tile_scan_min_max_inclusive(device, dtype, input_np, block_dim=TILE_DIM):
+    input_wp = wp.array2d(input_np, dtype=dtype, device=device)
+    max_output = wp.empty_like(input_wp)
+    min_output = wp.empty_like(input_wp)
+
+    wp.launch_tiled(
+        create_tile_scan_min_max_inclusive_kernel(dtype, input_np.shape[1]),
+        dim=[input_np.shape[0]],
+        inputs=[input_wp],
+        outputs=[max_output, min_output],
+        block_dim=block_dim,
+        device=device,
+    )
+
+    return max_output.numpy(), min_output.numpy()
+
+
+def test_tile_scan_min_max_inclusive_float_extremes(test, device):
+    # Each prefix must match a C fmax/fmin fold over the input elements alone, so
+    # values at or beyond any finite starting sentinel are returned unchanged.
+    # The odd length leaves a partially filled final pass over the tile.
+    N = 67
+    f32 = np.finfo(np.float32)
+
+    input_np = np.stack(
+        [
+            np.full(N, f32.min, dtype=np.float32),
+            np.full(N, f32.max, dtype=np.float32),
+            np.full(N, -np.inf, dtype=np.float32),
+            np.full(N, np.inf, dtype=np.float32),
+        ]
+    )
+
+    max_wp, min_wp = run_tile_scan_min_max_inclusive(device, wp.float32, input_np)
+
+    np.testing.assert_array_equal(max_wp, np.fmax.accumulate(input_np, axis=1))
+    np.testing.assert_array_equal(min_wp, np.fmin.accumulate(input_np, axis=1))
+
+
+def test_tile_scan_min_max_inclusive_nan(test, device, block_dim=TILE_DIM):
+    # NaN elements are missing: element i must equal the fmax/fmin of the non-NaN
+    # elements among 0..i, and be NaN only when all of them are NaN.
+    # The CUDA scan merges partial results every 32 elements (one warp) and every
+    # block_dim elements (one pass over the tile). NaN runs therefore end just
+    # before, on, and just after each such boundary for block_dim 32, 64, and 256,
+    # which would expose a merge step that lets a NaN partial result override a
+    # number, or that drops a number when the other side is NaN.
+    N = 300
+    boundaries = (1, 31, 32, 33, 63, 64, 65, 255, 256, 257, N - 1)
+
+    rng = np.random.default_rng(42)
+
+    def with_nan_run(start, stop):
+        row = rng.uniform(-100.0, 100.0, N).astype(np.float32)
+        row[start:stop] = np.nan
+        return row
+
+    rows = [np.full(N, np.nan, dtype=np.float32)]
+    for k in boundaries:
+        rows.append(with_nan_run(0, k))  # the first number is element k
+        rows.append(with_nan_run(k, N))  # numbers 0..k-1 carry through a NaN tail
+        rows.append(with_nan_run(1, k))  # element 0 carries across NaNs to element k
+
+    sparse = rng.uniform(-100.0, 100.0, N).astype(np.float32)
+    sparse[rng.random(N) < 0.2] = np.nan
+    rows.append(sparse)
+
+    # Infinities are values, not missing elements, even when surrounded by NaNs.
+    rows.append(rng.choice(np.array([np.nan, -np.inf, np.inf, -1.0, 1.0], dtype=np.float32), N))
+
+    input_np = np.stack(rows)
+
+    max_wp, min_wp = run_tile_scan_min_max_inclusive(device, wp.float32, input_np, block_dim)
+
+    np.testing.assert_array_equal(max_wp, np.fmax.accumulate(input_np, axis=1))
+    np.testing.assert_array_equal(min_wp, np.fmin.accumulate(input_np, axis=1))
+
+
+def test_tile_scan_min_max_inclusive_integer_extremes(test, device):
+    N = 67
+    rng = np.random.default_rng(42)
+
+    for dtype, np_dtype in ((wp.int32, np.int32), (wp.uint32, np.uint32)):
+        info = np.iinfo(np_dtype)
+        input_np = np.stack(
+            [
+                np.full(N, info.min, dtype=np_dtype),
+                np.full(N, info.max, dtype=np_dtype),
+                rng.integers(info.min, info.max, N, dtype=np_dtype, endpoint=True),
+            ]
+        )
+
+        max_wp, min_wp = run_tile_scan_min_max_inclusive(device, dtype, input_np)
+
+        np.testing.assert_array_equal(max_wp, np.maximum.accumulate(input_np, axis=1), err_msg=f"dtype={np_dtype}")
+        np.testing.assert_array_equal(min_wp, np.minimum.accumulate(input_np, axis=1), err_msg=f"dtype={np_dtype}")
+
+
+@wp.kernel
+def tile_scan_partial_block_kernel(
+    add_input: wp.array2d[float],
+    min_input: wp.array2d[float],
+    inclusive_output: wp.array2d[float],
+    exclusive_output: wp.array2d[float],
+    max_output: wp.array2d[float],
+    min_output: wp.array2d[float],
+):
+    block = wp.tid() // PARTIAL_BLOCK_DIM
+
+    add_tile = wp.tile_load(add_input[block], shape=PARTIAL_SCAN_DIM)
+    wp.tile_store(inclusive_output[block], wp.tile_scan_inclusive(add_tile))
+    wp.tile_store(exclusive_output[block], wp.tile_scan_exclusive(add_tile))
+    wp.tile_store(max_output[block], wp.tile_scan_max_inclusive(add_tile))
+
+    min_tile = wp.tile_load(min_input[block], shape=PARTIAL_SCAN_DIM)
+    wp.tile_store(min_output[block], wp.tile_scan_min_inclusive(min_tile))
+
+
+def test_tile_scan_partial_block(test, device):
+    # The full first block poisons the scratch slots that the inactive fibers
+    # in the second block will not overwrite. Correct scans must skip them.
+    add_input_np = np.empty((2, PARTIAL_SCAN_DIM), dtype=np.float32)
+    add_input_np[0].fill(100.0)
+    add_input_np[1].fill(1.0)
+    min_input_np = np.empty_like(add_input_np)
+    min_input_np[0].fill(100.0)
+    min_input_np[1].fill(200.0)
+
+    add_input = wp.array(add_input_np, device=device)
+    min_input = wp.array(min_input_np, device=device)
+    inclusive_output = wp.zeros_like(add_input)
+    exclusive_output = wp.zeros_like(add_input)
+    max_output = wp.zeros_like(add_input)
+    min_output = wp.zeros_like(add_input)
+
+    wp.launch(
+        tile_scan_partial_block_kernel,
+        dim=PARTIAL_BLOCK_DIM + PARTIAL_ACTIVE_DIM,
+        inputs=[add_input, min_input],
+        outputs=[inclusive_output, exclusive_output, max_output, min_output],
+        block_dim=PARTIAL_BLOCK_DIM,
+        device=device,
+    )
+
+    active = (np.arange(PARTIAL_SCAN_DIM) % PARTIAL_BLOCK_DIM) < PARTIAL_ACTIVE_DIM
+    expected_inclusive = np.cumsum(add_input_np[1][active])
+    expected_exclusive = np.empty_like(expected_inclusive)
+    expected_exclusive[0] = 0.0
+    expected_exclusive[1:] = expected_inclusive[:-1]
+
+    np.testing.assert_allclose(inclusive_output.numpy()[1][active], expected_inclusive, rtol=0.0, atol=0.0)
+    np.testing.assert_allclose(exclusive_output.numpy()[1][active], expected_exclusive, rtol=0.0, atol=0.0)
+    np.testing.assert_allclose(max_output.numpy()[1][active], 1.0, rtol=0.0, atol=0.0)
+    np.testing.assert_allclose(min_output.numpy()[1][active], 200.0, rtol=0.0, atol=0.0)
+
+
 @wp.struct
 class KeyValue:
     key: wp.int32
@@ -577,7 +792,8 @@ def create_tile_reduce_custom_struct_kernel(tile_dim: int):
     return tile_reduce_custom_struct_kernel
 
 
-def test_tile_reduce_custom_struct(test, device, block_dim=TILE_DIM):
+def test_tile_reduce_custom_struct_argmax(test, device, block_dim=TILE_DIM):
+    """Select the largest keyed struct with a custom tile reduction."""
     batch_count = 56
 
     N = block_dim
@@ -671,6 +887,39 @@ def test_tile_reduce_simt(test, device):
     test.assertEqual(output.numpy()[0], np.sum(np.arange(N)))
 
 
+@wp.kernel(module="tile_reduce_partial_block")
+def tile_reduce_partial_block_kernel(values: wp.array[int], total: wp.array[int], squares: wp.array[int]):
+    i = wp.tid()
+
+    value = int(values[i])
+    t = wp.tile(value)
+    wp.tile_atomic_add(total, wp.tile_sum(t))
+    wp.tile_atomic_add(squares, wp.tile_dot(t, t))
+
+
+def test_tile_reduce_partial_block(test, device):
+    # A launch that does not fill its last block: fewer threads run than the block has warps,
+    # as few as one. The reductions must count the running threads only.
+    block_dim = 256
+
+    for n in (block_dim, 1, 3, 2 * block_dim + 1, block_dim, 2):
+        values_np = np.arange(1, n + 1, dtype=np.int32)
+        values = wp.array(values_np, dtype=int, device=device)
+        total = wp.zeros(shape=1, dtype=int, device=device)
+        squares = wp.zeros(shape=1, dtype=int, device=device)
+
+        wp.launch(
+            tile_reduce_partial_block_kernel,
+            dim=n,
+            inputs=[values, total, squares],
+            block_dim=block_dim,
+            device=device,
+        )
+
+        test.assertEqual(total.numpy()[0], int(np.sum(values_np)), msg=f"sum, dim={n}")
+        test.assertEqual(squares.numpy()[0], int(np.sum(values_np * values_np)), msg=f"dot, dim={n}")
+
+
 # Tier 1: axis size <= 32
 @wp.kernel
 def tile_reduce_axis_tier1_sum_axis0_kernel(x: wp.array2d[float], y: wp.array[float]):
@@ -693,6 +942,162 @@ def tile_reduce_axis_tier1_sum_axis2_kernel(x: wp.array3d[float], y: wp.array2d[
     wp.tile_store(y, b)
 
 
+@wp.kernel(module="tile_sum_axis_1d_gradient")
+def tile_sum_axis_1d_gradient_kernel(x: wp.array[float], y: wp.array[float]):
+    a = wp.tile_load(x, shape=8, storage="shared")
+    wp.tile_store(y, wp.tile_sum(a, axis=0))
+
+
+@wp.kernel
+def tile_sum_axis0_gradient_kernel(x: wp.array2d[float], y: wp.array[float]):
+    a = wp.tile_load(x, shape=(2, 3), storage="shared")
+    wp.tile_store(y, wp.tile_sum(a, axis=0))
+
+
+@wp.kernel
+def tile_sum_axis1_gradient_kernel(x: wp.array2d[float], y: wp.array[float]):
+    a = wp.tile_load(x, shape=(3, 2), storage="shared")
+    wp.tile_store(y, wp.tile_sum(a, axis=1))
+
+
+@wp.kernel
+def tile_sum_axis_3d_axis0_gradient_kernel(x: wp.array3d[float], y: wp.array2d[float]):
+    a = wp.tile_load(x, shape=(2, 3, 4), storage="shared")
+    wp.tile_store(y, wp.tile_sum(a, axis=0))
+
+
+@wp.kernel
+def tile_sum_axis_3d_axis1_gradient_kernel(x: wp.array3d[float], y: wp.array2d[float]):
+    a = wp.tile_load(x, shape=(2, 3, 4), storage="shared")
+    wp.tile_store(y, wp.tile_sum(a, axis=1))
+
+
+@wp.kernel
+def tile_sum_axis_3d_axis2_gradient_kernel(x: wp.array3d[float], y: wp.array2d[float]):
+    a = wp.tile_load(x, shape=(2, 3, 4), storage="shared")
+    wp.tile_store(y, wp.tile_sum(a, axis=2))
+
+
+@wp.kernel
+def tile_sum_axis_4d_axis0_gradient_kernel(x: wp.array4d[float], y: wp.array3d[float]):
+    a = wp.tile_load(x, shape=(2, 3, 4, 5), storage="shared")
+    wp.tile_store(y, wp.tile_sum(a, axis=0))
+
+
+@wp.kernel
+def tile_sum_axis_4d_axis1_gradient_kernel(x: wp.array4d[float], y: wp.array3d[float]):
+    a = wp.tile_load(x, shape=(2, 3, 4, 5), storage="shared")
+    wp.tile_store(y, wp.tile_sum(a, axis=1))
+
+
+@wp.kernel
+def tile_sum_axis_4d_axis2_gradient_kernel(x: wp.array4d[float], y: wp.array3d[float]):
+    a = wp.tile_load(x, shape=(2, 3, 4, 5), storage="shared")
+    wp.tile_store(y, wp.tile_sum(a, axis=2))
+
+
+@wp.kernel
+def tile_sum_axis_4d_axis3_gradient_kernel(x: wp.array4d[float], y: wp.array3d[float]):
+    a = wp.tile_load(x, shape=(2, 3, 4, 5), storage="shared")
+    wp.tile_store(y, wp.tile_sum(a, axis=3))
+
+
+@wp.kernel
+def tile_sum_axis_broadcast_gradient_kernel(x: wp.array2d[float], y: wp.array[float]):
+    a = wp.tile_load(x, shape=(3, 1), storage="shared")
+    broadcasted = wp.tile_broadcast(a, shape=(3, 4))
+    wp.tile_store(y, wp.tile_sum(broadcasted, axis=0))
+
+
+@wp.kernel
+def tile_sum_axis0_large_gradient_kernel(x: wp.array2d[float], y: wp.array[float]):
+    a = wp.tile_load(x, shape=(2, 4608), storage="shared")
+    wp.tile_store(y, wp.tile_sum(a, axis=0))
+
+
+@wp.kernel(module="unique")
+def tile_sum_axis0_large_cpu_gradient_kernel(x: wp.array2d[float], y: wp.array[float]):
+    a = wp.tile_load(x, shape=(2, 14000), storage="shared")
+    wp.tile_store(y, wp.tile_sum(a, axis=0))
+
+
+def test_tile_sum_axis_gradients(test, device):
+    """Verify tile sum gradients for every axis in ranks one through four."""
+    cases = (
+        (tile_sum_axis_1d_gradient_kernel, (8,), 0),
+        (tile_sum_axis0_gradient_kernel, (2, 3), 0),
+        (tile_sum_axis1_gradient_kernel, (3, 2), 1),
+        (tile_sum_axis_3d_axis0_gradient_kernel, (2, 3, 4), 0),
+        (tile_sum_axis_3d_axis1_gradient_kernel, (2, 3, 4), 1),
+        (tile_sum_axis_3d_axis2_gradient_kernel, (2, 3, 4), 2),
+        (tile_sum_axis_4d_axis0_gradient_kernel, (2, 3, 4, 5), 0),
+        (tile_sum_axis_4d_axis1_gradient_kernel, (2, 3, 4, 5), 1),
+        (tile_sum_axis_4d_axis2_gradient_kernel, (2, 3, 4, 5), 2),
+        (tile_sum_axis_4d_axis3_gradient_kernel, (2, 3, 4, 5), 3),
+    )
+
+    for kernel, shape, axis in cases:
+        with test.subTest(kernel=kernel.key, shape=shape, axis=axis):
+            input_values = np.arange(1, np.prod(shape) + 1, dtype=np.float32).reshape(shape)
+            expected_output = np.atleast_1d(np.sum(input_values, axis=axis, dtype=np.float32))
+            output_gradient = np.arange(1, expected_output.size + 1, dtype=np.float32).reshape(expected_output.shape)
+            output_gradient += 0.25
+            if len(shape) == 1:
+                expected_gradient = np.full(shape, output_gradient[0], dtype=np.float32)
+            else:
+                expected_gradient = np.broadcast_to(np.expand_dims(output_gradient, axis), shape)
+
+            x = wp.array(input_values, dtype=float, requires_grad=True, device=device)
+            y = wp.zeros(expected_output.shape, dtype=float, requires_grad=True, device=device)
+
+            with wp.Tape() as tape:
+                wp.launch_tiled(kernel, dim=[1], inputs=[x], outputs=[y], block_dim=32, device=device)
+
+            y.grad = wp.array(output_gradient, dtype=float, device=device)
+            tape.backward()
+
+            np.testing.assert_array_equal(y.numpy(), expected_output)
+            np.testing.assert_array_equal(x.grad.numpy(), expected_gradient)
+
+
+def test_tile_sum_axis_broadcast_gradient(test, device):
+    """Verify gradients of tile sums over broadcast views."""
+    x = wp.array([[1.0], [2.0], [3.0]], dtype=float, requires_grad=True, device=device)
+    y = wp.zeros(4, dtype=float, requires_grad=True, device=device)
+
+    with wp.Tape() as tape:
+        wp.launch_tiled(
+            tile_sum_axis_broadcast_gradient_kernel, dim=[1], inputs=[x], outputs=[y], block_dim=32, device=device
+        )
+
+    y.grad = wp.array([1.25, 2.25, 3.25, 4.25], dtype=float, device=device)
+    tape.backward()
+
+    np.testing.assert_array_equal(y.numpy(), [6.0] * 4)
+    np.testing.assert_array_equal(x.grad.numpy(), [[11.0], [11.0], [11.0]])
+
+
+def test_tile_sum_axis_large_gradient(test, device):
+    """Verify a large CUDA tile sum propagates distinct output gradients."""
+    if device.max_shared_memory_per_block < 96 * 1024:
+        test.skipTest("Requires at least 96 KiB of shared memory per block")
+
+    x = wp.ones((2, 4608), dtype=float, requires_grad=True, device=device)
+    y = wp.zeros(4608, dtype=float, requires_grad=True, device=device)
+    output_gradient = np.arange(4608, dtype=np.float32) / 16.0
+
+    with wp.Tape() as tape:
+        wp.launch_tiled(
+            tile_sum_axis0_large_gradient_kernel, dim=[1], inputs=[x], outputs=[y], block_dim=32, device=device
+        )
+
+    y.grad = wp.array(output_gradient, dtype=float, device=device)
+    tape.backward()
+
+    np.testing.assert_array_equal(y.numpy(), np.full(4608, 2.0, dtype=np.float32))
+    np.testing.assert_array_equal(x.grad.numpy(), np.stack((output_gradient, output_gradient)))
+
+
 # Tier 2: 32 < axis size <= 256
 @wp.kernel
 def tile_reduce_axis_tier2_sum_axis0_kernel(x: wp.array2d[float], y: wp.array[float]):
@@ -712,6 +1117,15 @@ def tile_reduce_axis_tier2_prod_axis1_kernel(x: wp.array2d[float], y: wp.array[f
 def tile_reduce_axis_tier2_sum_axis2_kernel(x: wp.array3d[float], y: wp.array2d[float]):
     a = wp.tile_load(x, shape=(8, 8, 128), storage="shared")
     b = wp.tile_sum(a, axis=2)
+    wp.tile_store(y, b)
+
+
+# Tier 2 with a block whose warps are not all full. Small enough to stay well inside
+# shared memory on every architecture, so we can check axis coverage and gradients.
+@wp.kernel(module="unique")
+def tile_reduce_axis_tier2_partial_warp_kernel(x: wp.array2d[float], y: wp.array[float]):
+    a = wp.tile_load(x, shape=(100, 8), storage="shared")
+    b = wp.tile_sum(a, axis=0)
     wp.tile_store(y, b)
 
 
@@ -737,7 +1151,8 @@ def tile_reduce_axis_tier3_sum_axis2_kernel(x: wp.array3d[float], y: wp.array2d[
     wp.tile_store(y, b)
 
 
-def test_tile_reduce_axis_tier1(test, device, block_dim=TILE_DIM):
+def test_tile_reduce_axis_lengths_up_to_32(test, device, block_dim=TILE_DIM):
+    """Reduce axes no longer than 32 elements across dimensions and gradients."""
     # 2D sum: axis=0, size 32 (forward and backward)
     x = wp.ones((32, 64), dtype=float, requires_grad=True, device=device)
     y = wp.zeros(64, dtype=float, requires_grad=True, device=device)
@@ -791,7 +1206,8 @@ def test_tile_reduce_axis_tier1(test, device, block_dim=TILE_DIM):
     assert_np_equal(x.grad.numpy(), np.ones((8, 8, 16), dtype=float))
 
 
-def test_tile_reduce_axis_tier2(test, device, block_dim=TILE_DIM):
+def test_tile_reduce_axis_lengths_33_to_256(test, device, block_dim=TILE_DIM):
+    """Reduce axes from 33 through 256 elements across dimensions and gradients."""
     # 2D sum: axis=0, size 200 (forward and backward)
     x = wp.ones((200, 32), dtype=float, requires_grad=True, device=device)
     y = wp.zeros(32, dtype=float, requires_grad=True, device=device)
@@ -824,42 +1240,80 @@ def test_tile_reduce_axis_tier2(test, device, block_dim=TILE_DIM):
 
     assert_np_equal(y.numpy(), np.prod(x_np, axis=1), tol=1e-2)
 
-    # The 3D (8, 8, 128) axis reduction's backward pass needs ~66 KB of shared
-    # memory, which exceeds gfx1151's 64 KB LDS (sm_86 provides 100 KB). Skip
-    # the 3D sub-case where it does not fit rather than overflowing LDS.
-    if device.max_shared_memory_per_block < 66 * 1024:
-        test.skipTest("3D axis-reduce backward needs >64 KB shared memory (exceeds gfx1151 LDS)")
 
-    # 3D sum: axis=2, size 128 (forward and backward)
-    x = wp.ones((8, 8, 128), dtype=float, requires_grad=True, device=device)
-    y = wp.zeros((8, 8), dtype=float, requires_grad=True, device=device)
+def test_tile_reduce_axis_tier2_3d(test, device):
+    """Reduce the innermost axis of a 3D tile of 128 elements, forward and backward.
 
-    with wp.Tape() as tape:
-        wp.launch_tiled(
-            tile_reduce_axis_tier2_sum_axis2_kernel,
-            dim=[1],
-            inputs=[x],
-            outputs=[y],
-            block_dim=block_dim,
-            device=device,
-        )
+    Split out of test_tile_reduce_axis_lengths_33_to_256 because the (8, 8, 128) float
+    tile is 32 KiB and the backward pass needs it twice, so the adjoint launch cannot be
+    configured on a device limited to 64 KiB of shared memory.
+    """
+    if device.is_cuda and device.max_shared_memory_per_block < 96 * 1024:
+        test.skipTest("Requires at least 96 KiB of shared memory per block")
 
-    y.grad = wp.ones_like(y)
-    tape.backward()
+    for block_dim in (32, TILE_DIM):
+        with test.subTest(block_dim=block_dim):
+            # 3D sum: axis=2, size 128 (forward and backward)
+            x = wp.ones((8, 8, 128), dtype=float, requires_grad=True, device=device)
+            y = wp.zeros((8, 8), dtype=float, requires_grad=True, device=device)
 
-    assert_np_equal(y.numpy(), np.ones((8, 8), dtype=float) * 128.0)
-    assert_np_equal(x.grad.numpy(), np.ones((8, 8, 128), dtype=float))
+            with wp.Tape() as tape:
+                wp.launch_tiled(
+                    tile_reduce_axis_tier2_sum_axis2_kernel,
+                    dim=[1],
+                    inputs=[x],
+                    outputs=[y],
+                    block_dim=block_dim,
+                    device=device,
+                )
+
+            y.grad = wp.ones_like(y)
+            tape.backward()
+
+            assert_np_equal(y.numpy(), np.ones((8, 8), dtype=float) * 128.0)
+            assert_np_equal(x.grad.numpy(), np.ones((8, 8, 128), dtype=float))
 
 
-def test_tile_reduce_axis_tier3(test, device, block_dim=TILE_DIM):
-    # KNOWN GAP (HIP/gfx1151): the Tier 3 block-level axis reduction (reduction
-    # dimension > 256, cooperative reduction across the whole block) returns
-    # incorrect results on HIP — the forward reduction reads uninitialized
-    # shared memory. Under investigation; see KNOWN_ISSUES-AMD.md. Tier 1/2
-    # axis reductions and all non-axis reductions are correct.
-    if device.is_hip:
-        test.skipTest("Tier 3 block-level axis reduction is incorrect on HIP (known gap, under investigation)")
+def test_tile_reduce_axis_partial_warp_block(test, device):
+    """Check tier 2 axis sums and gradients from blocks whose warps are not all full.
 
+    The lanes a warp runs are not always the architectural warp size. A block narrower
+    than a warp leaves the upper lanes inactive, and a block_dim that is not a multiple
+    of the warp size gives the last warp a partial one. Either way the axis has to be
+    walked in chunks of the lanes the warp has, or the elements owned by the absent lanes
+    go unread and the reduction returns a partial result. The multiples of the warp size
+    are controls.
+    """
+    output_gradient = np.arange(1, 9, dtype=np.float32)
+    expected_gradient = np.broadcast_to(output_gradient, (100, 8))
+
+    for block_dim in (4, 8, 16, 32, 33, 48, 64, 65, 96):
+        with test.subTest(block_dim=block_dim):
+            x = wp.ones((100, 8), dtype=float, requires_grad=True, device=device)
+            y = wp.zeros(8, dtype=float, requires_grad=True, device=device)
+
+            with wp.Tape() as tape:
+                wp.launch_tiled(
+                    tile_reduce_axis_tier2_partial_warp_kernel,
+                    dim=[1],
+                    inputs=[x],
+                    outputs=[y],
+                    block_dim=block_dim,
+                    device=device,
+                )
+
+            np.testing.assert_allclose(
+                y.numpy(),
+                np.ones(8, dtype=float) * 100.0,
+                err_msg=f"axis of 100 elements was not fully reduced at block_dim={block_dim}",
+            )
+
+            tape.backward(grads={y: wp.array(output_gradient, dtype=float, device=device)})
+            np.testing.assert_array_equal(x.grad.numpy(), expected_gradient)
+
+
+def test_tile_reduce_axis_lengths_over_256(test, device, block_dim=TILE_DIM):
+    """Reduce axes longer than 256 elements across dimensions and gradients."""
     # 2D sum: axis=0, size 400 (forward and backward)
     x = wp.ones((400, 16), dtype=float, requires_grad=True, device=device)
     y = wp.zeros(16, dtype=float, requires_grad=True, device=device)
@@ -894,7 +1348,8 @@ def test_tile_reduce_axis_tier3(test, device, block_dim=TILE_DIM):
 
     # The 3D (4, 4, 384) axis reduction's backward pass exceeds gfx1151's 64 KB
     # LDS (sm_86 provides 100 KB). Skip the 3D sub-case where it does not fit.
-    if device.max_shared_memory_per_block < 66 * 1024:
+    device = wp.get_device(device)
+    if device.is_cuda and device.max_shared_memory_per_block < 66 * 1024:
         test.skipTest("3D axis-reduce backward needs >64 KB shared memory (exceeds gfx1151 LDS)")
 
     # 3D sum: axis=2, size 384 (forward and backward)
@@ -919,128 +1374,137 @@ def test_tile_reduce_axis_tier3(test, device, block_dim=TILE_DIM):
 
 
 @wp.kernel
-def tile_untile_kernel(output: wp.array[int]):
-    # thread index
-    i = wp.tid()
+def tile_reduce_axis_partial_block_kernel(
+    positive: wp.array2d[float],
+    negative: wp.array2d[float],
+    sum_output: wp.array[float],
+    product_output: wp.array[float],
+    min_output: wp.array[float],
+    max_output: wp.array[float],
+):
+    positive_tile = wp.tile_load(positive, shape=(32, 8), storage="shared")
+    negative_tile = wp.tile_load(negative, shape=(32, 8), storage="shared")
 
-    # convert to block wide tile
-    t = wp.tile(i) * 2
-    s = wp.untile(t)
-
-    output[i] = s
-
-
-def test_tile_untile(test, device):
-    # use an unaligned grid dimension
-    N = TILE_DIM * 4 + 5
-
-    output = wp.zeros(shape=N, dtype=int, requires_grad=True, device=device)
-
-    with wp.Tape():
-        wp.launch(tile_untile_kernel, dim=N, inputs=[output], block_dim=TILE_DIM, device=device)
-
-    assert_np_equal(output.numpy(), np.arange(N) * 2)
+    wp.tile_store(sum_output, wp.tile_sum(positive_tile, axis=0))
+    wp.tile_store(product_output, wp.tile_reduce(wp.mul, positive_tile, axis=0))
+    wp.tile_store(min_output, wp.tile_reduce(wp.min, positive_tile, axis=0))
+    wp.tile_store(max_output, wp.tile_reduce(wp.max, negative_tile, axis=0))
 
 
-@wp.kernel
-def tile_untile_scalar_kernel(output: wp.array[int]):
-    # thread index
-    i = wp.tid()
+def test_tile_reduce_axis_partial_block(test, device):
+    positive_np = 1.0 + np.arange(32 * 8, dtype=np.float32).reshape(32, 8) * 0.0001
+    negative_np = -positive_np
+    active = (np.arange(32 * 8).reshape(32, 8) % PARTIAL_BLOCK_DIM) < PARTIAL_ACTIVE_DIM
 
-    # convert to block wide tile
-    t = wp.tile(i) * 2
-    s = wp.untile(t)
-
-    output[i] = s
-
-
-def test_tile_untile_scalar(test, device):
-    # use an unaligned grid dimension
-    N = TILE_DIM * 4 + 5
-
-    output = wp.zeros(shape=N, dtype=int, requires_grad=True, device=device)
-
-    with wp.Tape():
-        wp.launch(tile_untile_kernel, dim=N, inputs=[output], block_dim=TILE_DIM, device=device)
-
-    assert_np_equal(output.numpy(), np.arange(N) * 2)
-
-
-@wp.kernel
-def test_untile_vector_kernel(input: wp.array[wp.vec3], output: wp.array[wp.vec3]):
-    i = wp.tid()
-
-    v = input[i] * 0.5
-
-    t = wp.tile(v)
-    u = wp.untile(t)
-
-    output[i] = u * 2.0
-
-
-def test_tile_untile_vector(test, device):
-    input = wp.full(TILE_DIM, wp.vec3(1.0, 2.0, 3.0), requires_grad=True, device=device)
-    output = wp.zeros_like(input, device=device)
+    positive = wp.array(positive_np, requires_grad=True, device=device)
+    negative = wp.array(negative_np, device=device)
+    sum_output = wp.zeros(8, requires_grad=True, device=device)
+    product_output = wp.zeros(8, device=device)
+    min_output = wp.zeros(8, device=device)
+    max_output = wp.zeros(8, device=device)
 
     with wp.Tape() as tape:
-        wp.launch(test_untile_vector_kernel, dim=TILE_DIM, inputs=[input, output], block_dim=TILE_DIM, device=device)
+        wp.launch(
+            tile_reduce_axis_partial_block_kernel,
+            dim=PARTIAL_ACTIVE_DIM,
+            inputs=[positive, negative],
+            outputs=[sum_output, product_output, min_output, max_output],
+            block_dim=PARTIAL_BLOCK_DIM,
+            device=device,
+        )
 
-    output.grad = wp.ones_like(output, device=device)
+    sum_output.grad.fill_(1.0)
     tape.backward()
 
-    assert_np_equal(output.numpy(), input.numpy())
-    assert_np_equal(input.grad.numpy(), np.ones((TILE_DIM, 3)))
+    expected_sum = np.array([positive_np[:, i][active[:, i]].sum() for i in range(8)])
+    expected_product = np.array([positive_np[:, i][active[:, i]].prod() for i in range(8)])
+    expected_min = np.array([positive_np[:, i][active[:, i]].min() for i in range(8)])
+    expected_max = np.array([negative_np[:, i][active[:, i]].max() for i in range(8)])
+
+    np.testing.assert_allclose(sum_output.numpy(), expected_sum, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(product_output.numpy(), expected_product, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(min_output.numpy(), expected_min, rtol=0.0, atol=0.0)
+    np.testing.assert_allclose(max_output.numpy(), expected_max, rtol=0.0, atol=0.0)
+    np.testing.assert_allclose(positive.grad.numpy(), active.astype(np.float32), rtol=0.0, atol=0.0)
 
 
 @wp.kernel
-def tile_ones_kernel(out: wp.array[float]):
-    i = wp.tid()
+def tile_reduce_axis_empty_partial_slices_kernel(
+    values: wp.array2d[float],
+    sum_output: wp.array[float],
+    product_output: wp.array[float],
+    min_output: wp.array[float],
+    max_output: wp.array[float],
+):
+    values_tile = wp.tile_load(values, shape=(32, 8), storage="shared")
 
-    t = wp.tile_ones(dtype=float, shape=(16, 16))
-    s = wp.tile_sum(t)
+    wp.tile_store(sum_output, wp.tile_sum(values_tile, axis=1))
+    wp.tile_store(product_output, wp.tile_reduce(wp.mul, values_tile, axis=1))
+    wp.tile_store(min_output, wp.tile_reduce(wp.min, values_tile, axis=1))
+    wp.tile_store(max_output, wp.tile_reduce(wp.max, values_tile, axis=1))
 
-    wp.tile_store(out, s)
+
+def test_tile_reduce_axis_empty_partial_slices(test, device):
+    values_np = np.ones((32, 8), dtype=np.float32)
+    active = (np.arange(32 * 8).reshape(32, 8) % PARTIAL_BLOCK_DIM) < PARTIAL_ACTIVE_DIM
+    has_active_value = np.any(active, axis=1)
+
+    values = wp.array(values_np, device=device)
+    sum_output = wp.zeros(32, device=device)
+    product_output = wp.zeros(32, device=device)
+    min_output = wp.zeros(32, device=device)
+    max_output = wp.zeros(32, device=device)
+
+    wp.launch(
+        tile_reduce_axis_empty_partial_slices_kernel,
+        dim=PARTIAL_ACTIVE_DIM,
+        inputs=[values],
+        outputs=[sum_output, product_output, min_output, max_output],
+        block_dim=PARTIAL_BLOCK_DIM,
+        device=device,
+    )
+
+    np.testing.assert_array_equal(sum_output.numpy(), np.sum(active, axis=1, dtype=np.float32))
+    # This is the exact review repro: every non-empty product is one and the
+    # multiplication identity makes every empty row one as well.
+    np.testing.assert_array_equal(product_output.numpy(), np.ones(32, dtype=np.float32))
+    np.testing.assert_array_equal(min_output.numpy(), np.where(has_active_value, 1.0, np.inf))
+    np.testing.assert_array_equal(max_output.numpy(), np.where(has_active_value, 1.0, -np.inf))
 
 
-def test_tile_ones(test, device):
-    output = wp.zeros(1, dtype=float, device=device)
-
-    with wp.Tape():
-        wp.launch_tiled(tile_ones_kernel, dim=[1], inputs=[output], block_dim=TILE_DIM, device=device)
-
-    test.assertAlmostEqual(output.numpy()[0], 256.0)
+@wp.func
+def custom_partial_product(a: float, b: float):
+    return a * b
 
 
 @wp.kernel
-def tile_arange_kernel(out: wp.array2d[int]):
-    i = wp.tid()
-
-    a = wp.tile_arange(17, dtype=int)
-    b = wp.tile_arange(5, 23, dtype=int)
-    c = wp.tile_arange(0, 34, 2, dtype=int)
-    d = wp.tile_arange(-1, 16, dtype=int)
-    e = wp.tile_arange(17, 0, -1, dtype=int)
-
-    wp.tile_store(out[0], a)
-    wp.tile_store(out[1], b)
-    wp.tile_store(out[2], c)
-    wp.tile_store(out[3], d)
-    wp.tile_store(out[4], e)
+def tile_reduce_axis_empty_custom_slices_kernel(values: wp.array2d[float], output: wp.array[float]):
+    values_tile = wp.tile_load(values, shape=(32, 8), storage="shared")
+    wp.tile_store(output, wp.tile_reduce(custom_partial_product, values_tile, axis=1))
 
 
-def test_tile_arange(test, device):
-    N = 17
+def _run_tile_reduce_axis_empty_custom_slices():
+    wp.config.enable_cpu_blocks = True
+    values = wp.ones((32, 8), dtype=float, device="cpu")
+    output = wp.zeros(32, dtype=float, device="cpu")
+    wp.launch(
+        tile_reduce_axis_empty_custom_slices_kernel,
+        dim=PARTIAL_ACTIVE_DIM,
+        inputs=[values],
+        outputs=[output],
+        block_dim=PARTIAL_BLOCK_DIM,
+        device="cpu",
+    )
 
-    output = wp.zeros(shape=(5, N), dtype=int, device=device)
 
-    with wp.Tape():
-        wp.launch_tiled(tile_arange_kernel, dim=[1], inputs=[output], block_dim=TILE_DIM, device=device)
-
-    assert_np_equal(output.numpy()[0], np.arange(17))
-    assert_np_equal(output.numpy()[1], np.arange(5, 22))
-    assert_np_equal(output.numpy()[2], np.arange(0, 34, 2))
-    assert_np_equal(output.numpy()[3], np.arange(-1, 16))
-    assert_np_equal(output.numpy()[4], np.arange(17, 0, -1))
+def test_tile_reduce_axis_empty_custom_slices(test, device):
+    result = run_python_subprocess(
+        "import warp.tests.tile.test_tile_reduce as m; m._run_tile_reduce_axis_empty_custom_slices()",
+        timeout=120,
+        hide_gpu=True,
+    )
+    test.assertNotEqual(result.returncode, 0, "empty custom axis reduction unexpectedly succeeded")
+    test.assertIn("operator has no declared identity", result.stderr)
 
 
 @wp.kernel(module="unique")
@@ -1068,7 +1532,8 @@ def tile_strided_loop_kernel(arr: wp.array[float], max_val: wp.array[float]):
         max_val[0] = thread_max
 
 
-def test_tile_strided_loop(test, device):
+def test_tile_max_strided_loop_handles_short_input(test, device):
+    """Find the maximum of a short input through a block-strided tile loop."""
     N = 5  # Length of array
 
     rng = np.random.default_rng(42)
@@ -1135,10 +1600,52 @@ def test_tile_reduce_vector(test, device, block_dim=TILE_DIM):
 
 
 devices = get_test_devices()
+cpu_devices = get_cpu_test_devices()
 
 
 class TestTileReduce(unittest.TestCase):
-    pass
+    def test_tile_sum_axis_large_cpu_gradient(self):
+        """Verify a large CPU tile sum propagates distinct output gradients.
+
+        The tile size exercises gradient storage reuse during the backward pass.
+        """
+        x = wp.ones((2, 14000), dtype=float, requires_grad=True, device="cpu")
+        y = wp.zeros(14000, dtype=float, requires_grad=True, device="cpu")
+        output_gradient = np.arange(14000, dtype=np.float32) / 16.0
+
+        with wp.Tape() as tape:
+            wp.launch_tiled(
+                tile_sum_axis0_large_cpu_gradient_kernel,
+                dim=[1],
+                inputs=[x],
+                outputs=[y],
+                block_dim=32,
+                device="cpu",
+            )
+
+        y.grad = wp.array(output_gradient, dtype=float, device="cpu")
+        tape.backward()
+
+        np.testing.assert_array_equal(y.numpy(), np.full(14000, 2.0, dtype=np.float32))
+        np.testing.assert_array_equal(x.grad.numpy(), np.stack((output_gradient, output_gradient)))
+
+    def test_tile_reduce_has_no_dynamic_shared_initialization(self):
+        """Compile a vector reduction without dynamic shared-memory initialization."""
+        supported_archs = wp.get_cuda_supported_archs()
+        if not supported_archs:
+            self.skipTest("NVRTC not available")
+        arch = supported_archs[0]
+        if not isinstance(arch, int):
+            # HIP builds report gfx targets and compile with HIPRTC; this test reads NVRTC's diagnostic log
+            self.skipTest("NVRTC diagnostics only (HIP compiles with HIPRTC)")
+
+        diagnostic = "dynamic initialization is not supported for a function-scope static __shared__ variable"
+
+        control = _nvrtc_log(warning_kernels, "compiler_warning_control", arch)
+        self.assertIn(diagnostic, control, "the NVRTC diagnostic log is not reaching the test")
+
+        log = _nvrtc_log(warning_kernels, "reduce_vec3_tile", arch)
+        self.assertNotIn(diagnostic, log)
 
 
 add_function_test(TestTileReduce, "test_tile_reduce_sum", test_tile_reduce_sum, devices=devices)
@@ -1153,53 +1660,202 @@ add_function_test(TestTileReduce, "test_tile_reduce_min", test_tile_reduce_min, 
 add_function_test(TestTileReduce, "test_tile_reduce_max", test_tile_reduce_max, devices=devices)
 add_function_test(TestTileReduce, "test_tile_reduce_argmin", test_tile_reduce_argmin, devices=devices)
 add_function_test(TestTileReduce, "test_tile_reduce_argmax", test_tile_reduce_argmax, devices=devices)
-add_function_test(TestTileReduce, "test_tile_reduce_custom", test_tile_reduce_custom, devices=devices)
-add_function_test(
-    TestTileReduce, "test_tile_reduce_custom_single_warp", test_tile_reduce_custom, devices=devices, block_dim=32
-)
-add_function_test(TestTileReduce, "test_tile_reduce_custom_struct", test_tile_reduce_custom_struct, devices=devices)
+add_function_test(TestTileReduce, "test_tile_reduce_product", test_tile_reduce_product, devices=devices)
 add_function_test(
     TestTileReduce,
-    "test_tile_reduce_custom_struct_single_warp",
-    test_tile_reduce_custom_struct,
+    "test_tile_reduce_product_single_warp",
+    test_tile_reduce_product,
+    devices=devices,
+    block_dim=32,
+)
+add_function_test(
+    TestTileReduce,
+    "test_tile_reduce_custom_struct_argmax",
+    test_tile_reduce_custom_struct_argmax,
+    devices=devices,
+)
+add_function_test(
+    TestTileReduce,
+    "test_tile_reduce_custom_struct_argmax_single_warp",
+    test_tile_reduce_custom_struct_argmax,
     devices=devices,
     block_dim=32,
 )
 add_function_test(TestTileReduce, "test_tile_reduce_grouped_sum", test_tile_reduce_grouped_sum, devices=devices)
 add_function_test(TestTileReduce, "test_tile_reduce_simt", test_tile_reduce_simt, devices=devices)
-add_function_test(TestTileReduce, "test_tile_reduce_axis_tier1", test_tile_reduce_axis_tier1, devices=devices)
+add_function_test(
+    TestTileReduce, "test_tile_reduce_partial_block", test_tile_reduce_partial_block, devices=get_cuda_test_devices()
+)
 add_function_test(
     TestTileReduce,
-    "test_tile_reduce_axis_tier1_single_warp",
-    test_tile_reduce_axis_tier1,
+    "test_tile_sum_axis_gradients",
+    test_tile_sum_axis_gradients,
+    devices=devices,
+    enable_cpu_blocks=True,
+)
+add_function_test(
+    TestTileReduce,
+    "test_tile_sum_axis_broadcast_gradient",
+    test_tile_sum_axis_broadcast_gradient,
+    devices=devices,
+    enable_cpu_blocks=True,
+)
+add_function_test(
+    TestTileReduce,
+    "test_tile_sum_axis_large_gradient",
+    test_tile_sum_axis_large_gradient,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestTileReduce,
+    "test_tile_reduce_axis_lengths_up_to_32",
+    test_tile_reduce_axis_lengths_up_to_32,
+    devices=devices,
+)
+add_function_test(
+    TestTileReduce,
+    "test_tile_reduce_axis_lengths_up_to_32_single_warp",
+    test_tile_reduce_axis_lengths_up_to_32,
     devices=devices,
     block_dim=32,
 )
-add_function_test(TestTileReduce, "test_tile_reduce_axis_tier2", test_tile_reduce_axis_tier2, devices=devices)
 add_function_test(
     TestTileReduce,
-    "test_tile_reduce_axis_tier2_single_warp",
-    test_tile_reduce_axis_tier2,
+    "test_tile_reduce_axis_lengths_33_to_256",
+    test_tile_reduce_axis_lengths_33_to_256,
+    devices=devices,
+)
+add_function_test(
+    TestTileReduce,
+    "test_tile_reduce_axis_lengths_33_to_256_single_warp",
+    test_tile_reduce_axis_lengths_33_to_256,
     devices=devices,
     block_dim=32,
 )
-add_function_test(TestTileReduce, "test_tile_reduce_axis_tier3", test_tile_reduce_axis_tier3, devices=devices)
 add_function_test(
     TestTileReduce,
-    "test_tile_reduce_axis_tier3_single_warp",
-    test_tile_reduce_axis_tier3,
+    "test_tile_reduce_axis_tier2_3d",
+    test_tile_reduce_axis_tier2_3d,
+    devices=devices,
+)
+add_function_test(
+    TestTileReduce,
+    "test_tile_reduce_axis_partial_warp_block",
+    test_tile_reduce_axis_partial_warp_block,
+    devices=devices,
+)
+add_function_test(
+    TestTileReduce,
+    "test_tile_reduce_axis_lengths_over_256",
+    test_tile_reduce_axis_lengths_over_256,
+    devices=devices,
+)
+add_function_test(
+    TestTileReduce,
+    "test_tile_reduce_axis_lengths_over_256_single_warp",
+    test_tile_reduce_axis_lengths_over_256,
     devices=devices,
     block_dim=32,
 )
-add_function_test(TestTileReduce, "test_tile_ones", test_tile_ones, devices=devices)
-add_function_test(TestTileReduce, "test_tile_arange", test_tile_arange, devices=devices)
-add_function_test(TestTileReduce, "test_tile_untile_scalar", test_tile_untile_scalar, devices=devices)
-add_function_test(TestTileReduce, "test_tile_untile_vector", test_tile_untile_vector, devices=devices)
-add_function_test(TestTileReduce, "test_tile_strided_loop", test_tile_strided_loop, devices=devices)
+add_function_test(
+    TestTileReduce,
+    "test_tile_reduce_axis_partial_block",
+    test_tile_reduce_axis_partial_block,
+    devices=cpu_devices,
+    enable_cpu_blocks=True,
+)
+add_function_test(
+    TestTileReduce,
+    "test_tile_reduce_axis_empty_partial_slices",
+    test_tile_reduce_axis_empty_partial_slices,
+    devices=cpu_devices,
+    enable_cpu_blocks=True,
+)
+add_function_test(
+    TestTileReduce,
+    "test_tile_reduce_axis_empty_custom_slices",
+    test_tile_reduce_axis_empty_custom_slices,
+    devices=cpu_devices,
+    enable_cpu_blocks=True,
+)
+add_function_test(
+    TestTileReduce,
+    "test_tile_max_strided_loop_handles_short_input",
+    test_tile_max_strided_loop_handles_short_input,
+    devices=devices,
+)
 add_function_test(TestTileReduce, "test_tile_scan_inclusive", test_tile_scan_inclusive, devices=devices)
 add_function_test(TestTileReduce, "test_tile_scan_exclusive", test_tile_scan_exclusive, devices=devices)
 add_function_test(TestTileReduce, "test_tile_scan_max_inclusive", test_tile_scan_max_inclusive, devices=devices)
 add_function_test(TestTileReduce, "test_tile_scan_min_inclusive", test_tile_scan_min_inclusive, devices=devices)
+add_function_test(
+    TestTileReduce,
+    "test_tile_scan_min_max_inclusive_float_extremes",
+    test_tile_scan_min_max_inclusive_float_extremes,
+    devices=devices,
+)
+add_function_test(
+    TestTileReduce,
+    "test_tile_scan_min_max_inclusive_nan",
+    test_tile_scan_min_max_inclusive_nan,
+    devices=devices,
+)
+for block_dim in (32, 256):
+    add_function_test(
+        TestTileReduce,
+        f"test_tile_scan_min_max_inclusive_nan_block_{block_dim}",
+        test_tile_scan_min_max_inclusive_nan,
+        devices=get_cuda_test_devices(),
+        block_dim=block_dim,
+    )
+add_function_test(
+    TestTileReduce,
+    "test_tile_scan_min_max_inclusive_integer_extremes",
+    test_tile_scan_min_max_inclusive_integer_extremes,
+    devices=devices,
+)
+add_function_test(
+    TestTileReduce,
+    "test_tile_scan_partial_block",
+    test_tile_scan_partial_block,
+    devices=cpu_devices,
+    enable_cpu_blocks=True,
+)
+
+# Exercise the register-layout boundary values independently on CPU. The
+# ordinary cross-device registrations above retain block_dim=1 compatibility
+# coverage when CPU blocks are disabled.
+for block_dim in (31, 32, 63, 64, 65):
+    add_function_test(
+        TestTileReduce,
+        f"test_tile_reduce_product_cpu_block_{block_dim}",
+        test_tile_reduce_product,
+        devices=cpu_devices,
+        block_dim=block_dim,
+        enable_cpu_blocks=True,
+    )
+
+for name, func in (
+    ("sum", test_tile_reduce_sum),
+    ("min", test_tile_reduce_min),
+    ("max", test_tile_reduce_max),
+    ("argmin", test_tile_reduce_argmin),
+    ("argmax", test_tile_reduce_argmax),
+    ("scan_inclusive", test_tile_scan_inclusive),
+    ("scan_exclusive", test_tile_scan_exclusive),
+    ("scan_max_inclusive", test_tile_scan_max_inclusive),
+    ("scan_min_inclusive", test_tile_scan_min_inclusive),
+    ("scan_min_max_inclusive_float_extremes", test_tile_scan_min_max_inclusive_float_extremes),
+    ("scan_min_max_inclusive_nan", test_tile_scan_min_max_inclusive_nan),
+    ("scan_min_max_inclusive_integer_extremes", test_tile_scan_min_max_inclusive_integer_extremes),
+):
+    add_function_test(
+        TestTileReduce,
+        f"test_tile_{name}_cpu_blocks",
+        func,
+        devices=cpu_devices,
+        enable_cpu_blocks=True,
+    )
 add_function_test(TestTileReduce, "test_tile_reduce_matrix", test_tile_reduce_matrix, devices=devices)
 add_function_test(
     TestTileReduce, "test_tile_reduce_matrix_single_warp", test_tile_reduce_matrix, devices=devices, block_dim=32

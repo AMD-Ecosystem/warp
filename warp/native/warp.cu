@@ -17,6 +17,7 @@
 
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 
 #if !defined(__HIP_PLATFORM_AMD__)
@@ -41,6 +42,19 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+#if defined(__HIP_PLATFORM_AMD__)
+// True on success. A failed HIP runtime call also stays pending as the thread's last error, where rocPRIM and
+// Warp's launch checks would read it against unrelated work (see hip_driver_result in cuda_util.cpp); calls
+// whose failure is handled locally go through this so that nothing stays pending.
+static inline bool hip_call_ok(hipError_t result)
+{
+    if (result == hipSuccess)
+        return true;
+    (void)hipGetLastError();
+    return false;
+}
+#endif  // defined(__HIP_PLATFORM_AMD__)
 
 #define check_any(result) (check_generic(result, __FILE__, __LINE__))
 #define check_nvrtc(code) (check_nvrtc_result(code, __FILE__, __LINE__))
@@ -212,19 +226,6 @@ struct GraphAllocInfo {
     bool stable = false;  // plain allocation made under a paused capture; free with the plain allocator
 };
 
-// Information used when deferring module unloading.
-struct ModuleInfo {
-    void* context = NULL;
-    void* module = NULL;
-};
-
-// Information used when deferring graph destruction.
-struct GraphDestroyInfo {
-    void* context = NULL;
-    void* graph = NULL;
-    void* graph_exec = NULL;
-};
-
 static std::unordered_map<CUfunction, std::string> g_kernel_names;
 
 // cached info for all devices, indexed by ordinal
@@ -248,18 +249,18 @@ static std::unordered_map<uint64_t, CaptureInfo*> g_captures;
 // See wp_alloc_device_async() and wp_free_device_async().
 static std::unordered_map<void*, GraphAllocInfo> g_graph_allocs;
 
+// Allocations of captures Warp doesn't track, e.g. conditional bodies; their graph may never run.
+static std::unordered_set<void*> g_untracked_graph_allocs;
 
-// Memory that cannot be freed immediately gets queued here.
-// Call free_deferred_allocs() to release.
-static std::vector<FreeInfo> g_deferred_free_list;
-
-// Modules that cannot be unloaded immediately get queued here.
-// Call unload_deferred_modules() to release.
-static std::vector<ModuleInfo> g_deferred_module_list;
-
-// Graphs that cannot be destroyed immediately get queued here.
-// Call destroy_deferred_graphs() to release.
-static std::vector<GraphDestroyInfo> g_deferred_graph_list;
+// Releases that would invalidate a graph capture, queued until all captures end.
+struct ReleaseInfo {
+    ReleaseKind kind;
+    void* context;  // NULL for releases that are not tied to a context
+    uint64_t handle;
+};
+static std::vector<ReleaseInfo> g_deferred_releases;
+// Garbage collection can release resources from any Python thread.
+static std::mutex g_deferred_releases_mutex;
 
 // Data from on_graph_destroy() callbacks that run on a different thread.
 static std::vector<GraphDestroyCallbackInfo*> g_deferred_graph_destroy_list;
@@ -352,10 +353,10 @@ int cuda_init()
 #if defined(__HIP_PLATFORM_AMD__)
                 g_devices[i].is_ipc_supported = 0;
                 int prev_device = -1;
-                if (hipGetDevice(&prev_device) == hipSuccess) {
-                    if (hipSetDevice(i) == hipSuccess) {
+                if (hip_call_ok(hipGetDevice(&prev_device))) {
+                    if (hip_call_ok(hipSetDevice(i))) {
                         void* ipc_ptr = nullptr;
-                        if (hipMalloc(&ipc_ptr, 4) == hipSuccess) {
+                        if (hip_call_ok(hipMalloc(&ipc_ptr, 4))) {
                             CUipcMemHandle mem_handle;
                             if (cuIpcGetMemHandle_f(&mem_handle, (CUdeviceptr)ipc_ptr) == CUDA_SUCCESS) {
                                 g_devices[i].is_ipc_supported = 1;
@@ -458,7 +459,9 @@ static ContextInfo* get_context_info(CUcontext ctx)
         if (check_cu(cuCtxGetDevice_f(&device))) {
             DeviceInfo* device_info = g_device_map[device];
 
-            // workaround for https://nvbugspro.nvidia.com/bug/4456003
+            // Work around a CUDA driver bug observed with Linux driver 535.54.03: cudaFreeAsync() could crash when
+            // directly freeing a graph allocation on an uninitialized default stream. Prime the stream's allocator
+            // bookkeeping with an ordinary asynchronous allocation and free.
             if (device_info->is_mempool_supported) {
                 void* dummy = NULL;
                 check_cuda(cudaMallocAsync(&dummy, 1, NULL));
@@ -530,6 +533,26 @@ CaptureInfo* find_capture_info(uint64_t capture_id)
             return capture;
     }
     return NULL;
+}
+
+// Remember a stream that an event wait has just pulled into a capture that began on another
+// stream. CUDA accepts the dependency-set join that wp_cuda_graph_end_capture() performs; HIP
+// still reports such streams as unjoined work, so they are joined back there with events.
+static void note_forked_stream(CUstream stream)
+{
+#if defined(__HIP_PLATFORM_AMD__)
+    if (g_captures.empty() || !wp_cuda_stream_is_capturing(stream))
+        return;
+    CaptureInfo* capture = find_capture_info(get_capture_id(stream));
+    if (!capture || capture->stream == stream)
+        return;
+    for (CUstream forked : capture->forked_streams)
+        if (forked == stream)
+            return;
+    capture->forked_streams.push_back(stream);
+#else
+    (void)stream;
+#endif
 }
 
 static inline bool is_context_capturing(CUcontext context)
@@ -648,148 +671,181 @@ static bool capturable_tmp_alloc(void* context, const void* data, size_t size, v
     return true;
 }
 
-static void deferred_free(void* ptr, void* context, bool is_async)
+// The resource's context, if any, must be current.
+static bool release_now(ReleaseKind kind, void* context, uint64_t handle)
 {
-    FreeInfo free_info;
-    free_info.ptr = ptr;
-    free_info.context = context ? context : get_current_context();
-    free_info.is_async = is_async;
-    g_deferred_free_list.push_back(free_info);
+    (void)context;  // selects the free stream on HIP only
+    switch (kind) {
+    case ReleaseKind::DeviceFree:
+        return check_cuda(cudaFree((void*)handle));
+    case ReleaseKind::DeviceFreeAsync:
+        // Consumer streams are unknown. Callers must provide dependencies for non-blocking
+        // uses; single-stream scratch should use free_device_on_stream(). On HIP the NULL
+        // stream does not synchronize with Warp's streams; see WP_HIP_FREE_STREAM.
+        return check_cuda(cudaFreeAsync((void*)handle, WP_HIP_FREE_STREAM(context)));
+    case ReleaseKind::DeviceFreeAsyncUnmapped: {
+        cudaError_t res = cudaFreeAsync((void*)handle, WP_HIP_FREE_STREAM(context));
+        if (res == cudaErrorInvalidValue) {
+            // The graph was never launched, so the memory isn't mapped. Clear the error.
+            cudaGetLastError();
+            return true;
+        }
+        return check_cuda(res);
+    }
+    case ReleaseKind::PinnedFree:
+        // errors were never reported here; keep it that way
+        cudaFreeHost((void*)handle);
+        return true;
+    case ReleaseKind::Module:
+        return check_cu(cuModuleUnload_f((CUmodule)handle));
+    case ReleaseKind::Graph:
+        return check_cuda(cudaGraphDestroy((cudaGraph_t)handle));
+    case ReleaseKind::GraphExec:
+        return check_cuda(cudaGraphExecDestroy((cudaGraphExec_t)handle));
+    case ReleaseKind::TextureObject:
+        return check_cu(cuTexObjectDestroy_f((CUtexObject)handle));
+    case ReleaseKind::SurfaceObject:
+        return check_cuda(cudaDestroySurfaceObject((cudaSurfaceObject_t)handle));
+    case ReleaseKind::Array:
+        return check_cu(cuArrayDestroy_f((CUarray)handle));
+    case ReleaseKind::MipmappedArray:
+        return check_cu(cuMipmappedArrayDestroy_f((CUmipmappedArray)handle));
+    }
+    return false;
 }
 
-static int free_deferred_allocs(void* context = NULL)
+// Queue unconditionally, e.g. while tearing down a failed capture.
+static void defer_release(ReleaseKind kind, void* context, uint64_t handle)
 {
-    if (g_deferred_free_list.empty() || !g_captures.empty())
-        return 0;
+    if (kind == ReleaseKind::PinnedFree || kind == ReleaseKind::Graph)
+        context = NULL;
+    else if (!context)
+        context = get_current_context();
 
-    int num_freed_allocs = 0;
-    for (auto it = g_deferred_free_list.begin(); it != g_deferred_free_list.end(); /*noop*/) {
-        const FreeInfo& free_info = *it;
-
-        // free the pointer if it matches the given context or if the context is unspecified
-        if (free_info.context == context || !context) {
-            ContextGuard guard(free_info.context);
-
-            if (free_info.is_async) {
-                // this could be a regular stream-ordered allocation or a graph allocation
-                cudaError_t res = cudaFreeAsync(free_info.ptr, WP_HIP_FREE_STREAM(free_info.context));
-                if (res != cudaSuccess) {
-                    if (res == cudaErrorInvalidValue) {
-                        // This can happen if we try to release the pointer but the graph was
-                        // never launched, so the memory isn't mapped.
-                        // This is fine, so clear the error.
-                        ignore_cuda_error(cudaGetLastError());
-                    } else {
-                        // something else went wrong, report error
-                        check_cuda(res);
-                    }
-                }
-            } else {
-                check_cuda(cudaFree(free_info.ptr));
-            }
-
-            ++num_freed_allocs;
-
-            it = g_deferred_free_list.erase(it);
-        } else {
-            ++it;
-        }
-    }
-
-    return num_freed_allocs;
+    std::lock_guard<std::mutex> lock(g_deferred_releases_mutex);
+    g_deferred_releases.push_back({ kind, context, handle });
 }
 
-static int unload_deferred_modules(void* context = NULL)
+bool release_or_defer(ReleaseKind kind, void* context, uint64_t handle)
 {
-    if (g_deferred_module_list.empty() || !g_captures.empty())
-        return 0;
+    if (!handle)
+        return true;
 
-    int num_unloaded_modules = 0;
-    for (auto it = g_deferred_module_list.begin(); it != g_deferred_module_list.end(); /*noop*/) {
-        // free the module if it matches the given context or if the context is unspecified
-        const ModuleInfo& module_info = *it;
-        if (module_info.context == context || !context) {
-            wp_cuda_unload_module(module_info.context, module_info.module);
-            ++num_unloaded_modules;
-            it = g_deferred_module_list.erase(it);
-        } else {
-            ++it;
-        }
+    // Conservative: the release may only be unsafe for some captures, depending on device and mode.
+    if (!g_captures.empty()) {
+        defer_release(kind, context, handle);
+        return true;
     }
 
-    return num_unloaded_modules;
+    ContextGuard guard(context);
+    return release_now(kind, context, handle);
 }
 
-static int destroy_deferred_graphs(void* context = NULL)
+static int release_deferred(void* context = NULL)
 {
-    if (g_deferred_graph_list.empty() || !g_captures.empty())
+    if (!g_captures.empty())
         return 0;
 
-    int num_destroyed_graphs = 0;
-    for (auto it = g_deferred_graph_list.begin(); it != g_deferred_graph_list.end(); /*noop*/) {
-        // destroy the graph if it matches the given context or if the context is unspecified
-        const GraphDestroyInfo& graph_info = *it;
-        if (graph_info.context == context || !context) {
-            if (graph_info.graph) {
-                check_cuda(cudaGraphDestroy((cudaGraph_t)graph_info.graph));
-            }
-            if (graph_info.graph_exec) {
-                check_cuda(cudaGraphExecDestroy((cudaGraphExec_t)graph_info.graph_exec));
-            }
-            ++num_destroyed_graphs;
-            it = g_deferred_graph_list.erase(it);
-        } else {
-            ++it;
+    // release outside the lock, since frees can block on device synchronization
+    std::vector<ReleaseInfo> pending;
+    {
+        std::lock_guard<std::mutex> lock(g_deferred_releases_mutex);
+        std::vector<ReleaseInfo> kept;
+        for (const ReleaseInfo& info : g_deferred_releases) {
+            if (!context || !info.context || info.context == context)
+                pending.push_back(info);
+            else
+                kept.push_back(info);
         }
+        g_deferred_releases.swap(kept);
     }
 
-    return num_destroyed_graphs;
+    for (const ReleaseInfo& info : pending) {
+        // restore, since deferred work must not change the current device
+        ContextGuard guard(info.context, true);
+        release_now(info.kind, info.context, info.handle);
+    }
+
+    return int(pending.size());
+}
+
+// The driver releases a context's resources with it, except stream-ordered allocations,
+// which belong to the device's memory pool, so free those from another context of the device.
+static void discard_deferred_releases(void* context, void* device_context)
+{
+    std::lock_guard<std::mutex> lock(g_deferred_releases_mutex);
+    std::vector<ReleaseInfo> kept;
+    for (ReleaseInfo info : g_deferred_releases) {
+        if (info.context == context) {
+            bool stream_ordered
+                = info.kind == ReleaseKind::DeviceFreeAsync || info.kind == ReleaseKind::DeviceFreeAsyncUnmapped;
+            if (!stream_ordered || !device_context)
+                continue;
+            info.context = device_context;
+        }
+        kept.push_back(info);
+    }
+    g_deferred_releases.swap(kept);
 }
 
 static int process_deferred_graph_destroy_callbacks(void* context = NULL)
 {
     int num_freed = 0;
 
-    std::lock_guard<std::mutex> lock(g_graph_destroy_mutex);
-
-    for (auto it = g_deferred_graph_destroy_list.begin(); it != g_deferred_graph_destroy_list.end(); /*noop*/) {
-        GraphDestroyCallbackInfo* graph_info = *it;
-        if (graph_info->context == context || !context) {
-            // handle unfreed graph allocations (may have outstanding user references)
-            for (void* ptr : graph_info->unfreed_allocs) {
-                auto alloc_iter = g_graph_allocs.find(ptr);
-                if (alloc_iter != g_graph_allocs.end()) {
-                    // unlink this allocation from the destroyed graph
-                    // and free it if no user reference remains
-                    GraphAllocInfo& alloc_info = alloc_iter->second;
-                    alloc_info.graph_destroyed = true;
-                    if (!alloc_info.ref_exists) {
-                        wp_free_device_async(alloc_info.context, ptr);
-                    }
-                }
+    // Take the matching entries off the shared list first and release them without the lock.
+    // Freeing can synchronize the device (a plain free of a stable capture allocation on HIP does),
+    // and a runtime that completes another destroyed graph inside that call runs on_graph_destroy()
+    // on this thread, which would then wait on the mutex this function still held.
+    std::vector<GraphDestroyCallbackInfo*> ready;
+    {
+        std::lock_guard<std::mutex> lock(g_graph_destroy_mutex);
+        for (auto it = g_deferred_graph_destroy_list.begin(); it != g_deferred_graph_destroy_list.end(); /*noop*/) {
+            GraphDestroyCallbackInfo* graph_info = *it;
+            if (graph_info->context == context || !context) {
+                ready.push_back(graph_info);
+                it = g_deferred_graph_destroy_list.erase(it);
+            } else {
+                ++it;
             }
-
-            // handle temporary allocations owned by the graph (no user references)
-            for (const FreeInfo& tmp_info : graph_info->tmp_allocs) {
-                if (tmp_info.context) {
-                    // GPU alloc
-                    if (tmp_info.is_async) {
-                        wp_free_device_async(tmp_info.context, tmp_info.ptr);
-                    } else {
-                        wp_free_device_default(tmp_info.context, tmp_info.ptr);
-                    }
-                } else {
-                    // CPU alloc
-                    wp_free_host(tmp_info.ptr);
-                }
-            }
-
-            ++num_freed;
-            delete graph_info;
-            it = g_deferred_graph_destroy_list.erase(it);
-        } else {
-            ++it;
         }
+    }
+
+    for (GraphDestroyCallbackInfo* graph_info : ready) {
+        // handle unfreed graph allocations (may have outstanding user references)
+        for (void* ptr : graph_info->unfreed_allocs) {
+            auto alloc_iter = g_graph_allocs.find(ptr);
+            if (alloc_iter != g_graph_allocs.end()) {
+                // unlink this allocation from the destroyed graph
+                // and free it if no user reference remains
+                GraphAllocInfo& alloc_info = alloc_iter->second;
+                alloc_info.graph_destroyed = true;
+                if (!alloc_info.ref_exists) {
+                    // Multi-GPU graphs own allocations of other contexts than their own.
+                    // Restore, since deferred work must not change the current device.
+                    ContextGuard guard(alloc_info.context, true);
+                    wp_free_device_async(alloc_info.context, ptr);
+                }
+            }
+        }
+
+        // handle temporary allocations owned by the graph (no user references)
+        for (const FreeInfo& tmp_info : graph_info->tmp_allocs) {
+            if (tmp_info.context) {
+                // GPU alloc; restore the context as above
+                ContextGuard guard(tmp_info.context, true);
+                if (tmp_info.is_async) {
+                    wp_free_device_async(tmp_info.context, tmp_info.ptr);
+                } else {
+                    wp_free_device_default(tmp_info.context, tmp_info.ptr);
+                }
+            } else {
+                // CPU alloc
+                wp_free_host(tmp_info.ptr);
+            }
+        }
+
+        ++num_freed;
+        delete graph_info;
     }
 
     return num_freed;
@@ -798,9 +854,7 @@ static int process_deferred_graph_destroy_callbacks(void* context = NULL)
 static int run_deferred_actions(void* context = NULL)
 {
     int num_actions = 0;
-    num_actions += free_deferred_allocs(context);
-    num_actions += unload_deferred_modules(context);
-    num_actions += destroy_deferred_graphs(context);
+    num_actions += release_deferred(context);
     num_actions += process_deferred_graph_destroy_callbacks(context);
     return num_actions;
 }
@@ -851,15 +905,16 @@ void wp_free_pinned(void* ptr)
 {
     if (g_alloc_tracker.enabled && ptr)
         g_alloc_tracker.record_free(ptr);
-    // HIP returns an error (rather than deferring) when freeing pinned memory
-    // that is still referenced by a capturing graph; ignore it like free_device
-    ignore_cuda_error(cudaFreeHost(ptr));
+    release_or_defer(ReleaseKind::PinnedFree, NULL, (uint64_t)ptr);
 }
 
 #if defined(__HIP_PLATFORM_AMD__)
-// Pointers that wp_alloc_device served from the stream-ordered pool, which on
-// HIP happens only during graph capture. wp_free_device consults this so each
-// pointer goes back to the allocator it came from.
+// Pointers served from the stream-ordered pool: everything wp_alloc_device_async
+// returns except the plain stable-capture allocations, which g_graph_allocs
+// tracks instead. wp_alloc_device reaches the pool only during graph capture,
+// while some native scratch (scan, run-length encode, sort) calls
+// wp_alloc_device_async directly. wp_free_device consults this so each pointer
+// goes back to the allocator it came from.
 //
 // Both low-level deallocators drop the pointer as well, because several call
 // sites free memory through them directly rather than through wp_free_device.
@@ -868,6 +923,15 @@ void wp_free_pinned(void* ptr)
 // a plain pointer through the pool and corrupt the heap.
 static std::unordered_set<void*> g_hip_pool_allocs;
 static std::mutex g_hip_pool_allocs_mutex;
+// Plain allocations wp_alloc_device_async handed out in place of pool ones
+// (a stream outside a relaxed capture); guarded by g_hip_pool_allocs_mutex.
+static std::unordered_set<void*> g_hip_plain_fallback_allocs;
+
+static bool hip_plain_fallback_forget(void* ptr)
+{
+    std::lock_guard<std::mutex> guard(g_hip_pool_allocs_mutex);
+    return g_hip_plain_fallback_allocs.erase(ptr) > 0;
+}
 
 static void hip_pool_allocs_forget(void* ptr)
 {
@@ -897,12 +961,7 @@ void* wp_alloc_device(void* context, size_t s, const char* tag)
         if (!wp_cuda_stream_is_capturing(get_current_stream(context)))
             return wp_alloc_device_default(context, s, tag);
 
-        void* ptr = wp_alloc_device_async(context, s, WP_CURRENT_STREAM, tag);
-        if (ptr) {
-            std::lock_guard<std::mutex> guard(g_hip_pool_allocs_mutex);
-            g_hip_pool_allocs.insert(ptr);
-        }
-        return ptr;
+        return wp_alloc_device_async(context, s, WP_CURRENT_STREAM, tag);
     }
     return wp_alloc_device_default(context, s, tag);
 #else
@@ -1002,7 +1061,8 @@ void wp_free_device(void* context, void* ptr)
         if (from_pool)
             g_hip_pool_allocs.erase(it);
     }
-    if (from_pool)
+    // graph allocations, including plain stable ones, need the graph-aware path
+    if (from_pool || g_graph_allocs.find(ptr) != g_graph_allocs.end())
         wp_free_device_async(context, ptr);
     else
         wp_free_device_default(context, ptr);
@@ -1015,6 +1075,36 @@ void wp_free_device(void* context, void* ptr)
     else
         wp_free_device_default(context, ptr);
 #endif
+}
+
+void free_device_on_stream(void* context, void* ptr, void* stream)
+{
+    if (!ptr)
+        return;
+
+    int ordinal = wp_cuda_context_get_device_ordinal(context);
+    if (!wp_cuda_device_is_mempool_supported(ordinal)) {
+        wp_free_device_default(context, ptr);
+        return;
+    }
+
+    ContextGuard guard(context);
+
+    CUstream cuda_stream = static_cast<CUstream>(stream);
+    bool is_legacy_stream = cuda_stream == NULL || cuda_stream == CU_STREAM_LEGACY;
+
+    // Preserve graph-aware cleanup. Check the legacy stream first: querying its capture
+    // status during a blocking-stream capture is invalid.
+    if ((is_legacy_stream && !g_captures.empty()) || g_graph_allocs.find(ptr) != g_graph_allocs.end()
+        || wp_cuda_stream_is_capturing(stream)) {
+        wp_free_device_async(context, ptr);
+        return;
+    }
+
+    if (g_alloc_tracker.enabled)
+        g_alloc_tracker.record_free(ptr);
+
+    check_cuda(cudaFreeAsync(ptr, cuda_stream));
 }
 
 void* wp_alloc_device_default(void* context, size_t s, const char* tag)
@@ -1055,20 +1145,13 @@ void wp_free_device_default(void* context, void* ptr)
 {
 #if defined(__HIP_PLATFORM_AMD__)
     hip_pool_allocs_forget(ptr);
+    hip_plain_fallback_forget(ptr);
 #endif
 
     if (g_alloc_tracker.enabled && ptr)
         g_alloc_tracker.record_free(ptr);
 
-    ContextGuard guard(context);
-
-    // check if a capture is in progress
-    if (g_captures.empty()) {
-        check_cuda(cudaFree(ptr));
-    } else {
-        // we must defer the operation until graph captures complete
-        deferred_free(ptr, context, false);
-    }
+    release_or_defer(ReleaseKind::DeviceFree, context, (uint64_t)ptr);
 }
 
 void* wp_alloc_device_async(void* context, size_t s, void* stream_, const char* tag)
@@ -1105,16 +1188,38 @@ void* wp_alloc_device_async(void* context, size_t s, void* stream_, const char* 
                 stable_capture = stable_capture_iter->second;
         }
         // Only intercept allocations made on the capture's origin stream:
-        // pausing requires EndCapture on the origin, which is invalid while a
-        // forked stream's capture frontier is active, and a failed pause
-        // leaves the stream wedged in capture state. Forked-stream
-        // allocations keep the pooled path (alloc nodes), which multi-stream
-        // captures used before this opt-in existed.
+        // pausing requires EndCapture on the origin, and ending the capture
+        // from a forked stream is invalid. Forked-stream allocations keep the
+        // pooled path (alloc nodes), which multi-stream captures used before
+        // this opt-in existed.
         if (stable_capture && static_cast<CUstream>(stream) == stable_capture->stream) {
-            // Pause/resume must run on the stream that began the capture;
-            // ending the capture from a forked stream is invalid. The plain
-            // allocation itself is not stream-bound.
+            // Pause/resume must run on the stream that began the capture. The
+            // plain allocation itself is not stream-bound.
             CUstream origin_stream = stable_capture->stream;
+
+            // HIP refuses to end a capture while a stream that an event wait
+            // pulled into it still has unjoined work (hipErrorStreamCaptureUnjoined),
+            // and a failed pause leaves the origin stream in capture state for
+            // the rest of the process. Join every live fork into the origin
+            // before the pause and fork it again after the resume, so its
+            // later work stays in the capture; the added edges only order the
+            // fork's work around the allocation. The events live until the
+            // capture ends.
+            std::vector<CUstream> live_forks;
+            for (CUstream forked : stable_capture->forked_streams) {
+                if (forked != origin_stream && wp_cuda_stream_is_capturing(forked))
+                    live_forks.push_back(forked);
+            }
+            for (CUstream forked : live_forks) {
+                CUevent join_event = NULL;
+                if (!check_cu(cuEventCreate_f(&join_event, CU_EVENT_DISABLE_TIMING)))
+                    return NULL;
+                stable_capture->pause_events.push_back(join_event);
+                if (!check_cu(cuEventRecordWithFlags_f(join_event, forked, CU_EVENT_RECORD_DEFAULT))
+                    || !check_cu(cuStreamWaitEvent_f(origin_stream, join_event, CU_EVENT_WAIT_DEFAULT)))
+                    return NULL;
+            }
+
             void* graph = NULL;
             if (!wp_cuda_graph_pause_capture(context, origin_stream, &graph))
                 return NULL;
@@ -1122,6 +1227,14 @@ void* wp_alloc_device_async(void* context, size_t s, void* stream_, const char* 
             if (!wp_cuda_graph_resume_capture(context, origin_stream, graph)) {
                 wp_free_device_default(context, stable_ptr);
                 return NULL;
+            }
+            for (CUstream forked : live_forks) {
+                CUevent fork_event = NULL;
+                if (!check_cu(cuEventCreate_f(&fork_event, CU_EVENT_DISABLE_TIMING)))
+                    break;
+                stable_capture->pause_events.push_back(fork_event);
+                check_cu(cuEventRecordWithFlags_f(fork_event, origin_stream, CU_EVENT_RECORD_DEFAULT));
+                check_cu(cuStreamWaitEvent_f(forked, fork_event, CU_EVENT_WAIT_DEFAULT));
             }
             if (stable_ptr) {
                 GraphAllocInfo alloc_info;
@@ -1137,8 +1250,39 @@ void* wp_alloc_device_async(void* context, size_t s, void* stream_, const char* 
     }
 #endif  // defined(__HIP_PLATFORM_AMD__)
 
+#if defined(__HIP_PLATFORM_AMD__)
+    // HIP refuses a stream-ordered allocation on any stream while another
+    // stream captures (hipErrorStreamCaptureUnsupported), where CUDA allows it
+    // on a stream outside the capture. Serve those from the plain allocator
+    // and remember them, so every free path returns them to it.
+    // That is legal only when every active capture is in relaxed mode: in
+    // the other modes HIP rejects the plain allocation too and the rejection
+    // invalidates the capture, so the request is left to fail below, which
+    // keeps the capture valid.
+    if (!g_captures.empty() && !wp_cuda_stream_is_capturing(stream)) {
+        bool all_relaxed = true;
+        for (const auto& entry : g_captures)
+            all_relaxed = all_relaxed && entry.second->mode == cudaStreamCaptureModeRelaxed;
+        if (all_relaxed) {
+            void* plain_ptr = wp_alloc_device_default(context, s, tag);
+            if (plain_ptr) {
+                std::lock_guard<std::mutex> guard(g_hip_pool_allocs_mutex);
+                g_hip_plain_fallback_allocs.insert(plain_ptr);
+            }
+            return plain_ptr;
+        }
+    }
+#endif  // defined(__HIP_PLATFORM_AMD__)
+
     void* ptr = NULL;
     check_cuda(cudaMallocAsync(&ptr, s, stream));
+
+#if defined(__HIP_PLATFORM_AMD__)
+    if (ptr) {
+        std::lock_guard<std::mutex> guard(g_hip_pool_allocs_mutex);
+        g_hip_pool_allocs.insert(ptr);
+    }
+#endif
 
     if (ptr) {
         // if the stream is capturing, the allocation requires special handling
@@ -1180,6 +1324,8 @@ void* wp_alloc_device_async(void* context, size_t s, void* stream_, const char* 
                 }
 
                 g_graph_allocs[ptr] = alloc_info;
+            } else {
+                g_untracked_graph_allocs.insert(ptr);
             }
         }
     }
@@ -1216,6 +1362,11 @@ void* wp_alloc_device_managed(void* context, size_t s, const char* tag)
 void wp_free_device_async(void* context, void* ptr, void** dbg_node_ret)
 {
 #if defined(__HIP_PLATFORM_AMD__)
+    // a plain allocation made in place of a pool one goes back to the plain allocator
+    if (hip_plain_fallback_forget(ptr)) {
+        wp_free_device_default(context, ptr);
+        return;
+    }
     hip_pool_allocs_forget(ptr);
 #endif
 
@@ -1234,23 +1385,9 @@ void wp_free_device_async(void* context, void* ptr, void** dbg_node_ret)
     // check if this allocation was made during graph capture
     auto alloc_iter = g_graph_allocs.find(ptr);
     if (alloc_iter == g_graph_allocs.end()) {
-        // Not a graph allocation.
-        // Check if graph capture is ongoing.
-        if (g_captures.empty()) {
-            // cudaFreeAsync on the null stream does not block or trigger synchronization, but it postpones
-            // the deallocation until a synchronization point is reached, so preceding work on this pointer
-            // should safely complete.
-            //
-            // gfx1151/HIP: unlike CUDA, HIP's default (NULL) stream does NOT synchronize with Warp's
-            // streams, so cudaFreeAsync(ptr, NULL) recycles memory still in use on the current stream ->
-            // silent aliasing/corruption under allocation churn (whole classes of unit tests fail
-            // nondeterministically). Free on the current stream so the stream-ordered deallocation is
-            // correctly ordered after the memory's last use.
-            check_cuda(cudaFreeAsync(ptr, WP_HIP_FREE_STREAM(context)));
-        } else {
-            // We must defer the free operation until graph capture completes.
-            deferred_free(ptr, context, true);
-        }
+        ReleaseKind kind
+            = g_untracked_graph_allocs.erase(ptr) ? ReleaseKind::DeviceFreeAsyncUnmapped : ReleaseKind::DeviceFreeAsync;
+        release_or_defer(kind, context, (uint64_t)ptr);
     } else {
         // get the graph allocation details
         GraphAllocInfo& alloc_info = alloc_iter->second;
@@ -1263,10 +1400,7 @@ void wp_free_device_async(void* context, void* ptr, void** dbg_node_ret)
             // only once the graph is gone, with the plain allocator that
             // created it.
             if (alloc_info.graph_destroyed) {
-                if (g_captures.empty())
-                    wp_free_device_default(context, ptr);
-                else
-                    deferred_free(ptr, context, false);
+                release_or_defer(ReleaseKind::DeviceFree, context, (uint64_t)ptr);
                 g_graph_allocs.erase(alloc_iter);
             } else {
                 alloc_info.ref_exists = false;
@@ -1409,22 +1543,7 @@ void wp_free_device_async(void* context, void* ptr, void** dbg_node_ret)
             // being captured. If the owning graph was already destroyed, we can free the
             // pointer now.
             if (alloc_info.graph_destroyed) {
-                if (g_captures.empty()) {
-                    // try to free the pointer now
-                    cudaError_t res = cudaFreeAsync(ptr, WP_HIP_FREE_STREAM(context));
-                    if (res == cudaErrorInvalidValue) {
-                        // This can happen if we try to release the pointer but the graph was
-                        // never launched, so the memory isn't mapped.
-                        // This is fine, so clear the error.
-                        ignore_cuda_error(cudaGetLastError());
-                    } else {
-                        // check for other errors
-                        check_cuda(res);
-                    }
-                } else {
-                    // We must defer the operation until graph capture completes.
-                    deferred_free(ptr, context, true);
-                }
+                release_or_defer(ReleaseKind::DeviceFreeAsyncUnmapped, context, (uint64_t)ptr);
 
                 // we're done with this allocation
                 g_graph_allocs.erase(alloc_iter);
@@ -1900,7 +2019,7 @@ void wp_memtile_device(void* context, void* dst, const void* src, size_t srcsize
         wp_launch_device(WP_CURRENT_CONTEXT, memtile_kernel, n, (dst, value_devptr, srcsize, n));
 
         if (free_devptr) {
-            wp_free_device(WP_CURRENT_CONTEXT, value_devptr);
+            free_device_on_stream(WP_CURRENT_CONTEXT, value_devptr, get_current_stream());
         }
     }
 }
@@ -2766,6 +2885,19 @@ WP_API void wp_array_fill_device(void* context, void* arr_ptr, int arr_type, con
 
     ContextGuard guard(context);
 
+    // Record-and-execute a strided or indexed fill under CUDA APIC capture: record the
+    // layout and value into the byte stream, then fall through so the live fill issues
+    // onto the captured stream. Only values the by-value kernels take are recordable;
+    // the Python fill_() path rejects larger ones under CUDA APIC capture. Recording
+    // runs under the fill's context, so a fill on another device is not recorded.
+    APICState* apic_state = wp_apic_get_cuda_recording_state();
+    if (apic_state && (arr_type == wp::ARRAY_TYPE_REGULAR || arr_type == wp::ARRAY_TYPE_INDEXED) && value_size > 0
+        && static_cast<size_t>(value_size) <= WP_FILL_VALUE_INLINE_BYTES_2) {
+        apic_record_array_fill(
+            apic_state, /*live=*/true, arr_ptr, arr_type, value_ptr, static_cast<uint32_t>(value_size)
+        );
+    }
+
     void* value_devptr = NULL;
     bool free_devptr = true;
 
@@ -2835,7 +2967,7 @@ WP_API void wp_array_fill_device(void* context, void* arr_ptr, int arr_type, con
     }
 
     if (free_devptr) {
-        wp_free_device(WP_CURRENT_CONTEXT, value_devptr);
+        free_device_on_stream(WP_CURRENT_CONTEXT, value_devptr, get_current_stream());
     }
 }
 
@@ -2866,36 +2998,100 @@ static void apic_capture_array_scan_device(
     );
 }
 
-void wp_array_scan_int_device(
-    uint64_t in, uint64_t out, int len, int in_stride, int out_stride, int type_len, bool inclusive
+bool wp_array_scan_int_device(
+    uint64_t in,
+    uint64_t out,
+    int len,
+    int in_stride,
+    int out_stride,
+    int type_len,
+    bool inclusive,
+    uint64_t temp_storage,
+    size_t temp_storage_bytes
 )
 {
     apic_capture_array_scan_device(in, out, len, in_stride, out_stride, type_len, APIC_TYPE_INT32, inclusive);
-    scan_device((const int*)in, (int*)out, len, in_stride, out_stride, type_len, inclusive);
+    return scan_device(
+        (const int*)in, (int*)out, len, in_stride, out_stride, type_len, inclusive, (void*)temp_storage,
+        temp_storage_bytes
+    );
 }
 
-void wp_array_scan_int64_device(
-    uint64_t in, uint64_t out, int len, int in_stride, int out_stride, int type_len, bool inclusive
+bool wp_array_scan_int_device_temp_storage_size(void* context, int len, size_t* temp_storage_bytes)
+{
+    return scan_device_temp_storage_size<int>(context, len, temp_storage_bytes);
+}
+
+bool wp_array_scan_int64_device(
+    uint64_t in,
+    uint64_t out,
+    int len,
+    int in_stride,
+    int out_stride,
+    int type_len,
+    bool inclusive,
+    uint64_t temp_storage,
+    size_t temp_storage_bytes
 )
 {
     apic_capture_array_scan_device(in, out, len, in_stride, out_stride, type_len, APIC_TYPE_INT64, inclusive);
-    scan_device((const int64_t*)in, (int64_t*)out, len, in_stride, out_stride, type_len, inclusive);
+    return scan_device(
+        (const int64_t*)in, (int64_t*)out, len, in_stride, out_stride, type_len, inclusive, (void*)temp_storage,
+        temp_storage_bytes
+    );
 }
 
-void wp_array_scan_float_device(
-    uint64_t in, uint64_t out, int len, int in_stride, int out_stride, int type_len, bool inclusive
+bool wp_array_scan_int64_device_temp_storage_size(void* context, int len, size_t* temp_storage_bytes)
+{
+    return scan_device_temp_storage_size<int64_t>(context, len, temp_storage_bytes);
+}
+
+bool wp_array_scan_float_device(
+    uint64_t in,
+    uint64_t out,
+    int len,
+    int in_stride,
+    int out_stride,
+    int type_len,
+    bool inclusive,
+    uint64_t temp_storage,
+    size_t temp_storage_bytes
 )
 {
     apic_capture_array_scan_device(in, out, len, in_stride, out_stride, type_len, APIC_TYPE_FLOAT32, inclusive);
-    scan_device((const float*)in, (float*)out, len, in_stride, out_stride, type_len, inclusive);
+    return scan_device(
+        (const float*)in, (float*)out, len, in_stride, out_stride, type_len, inclusive, (void*)temp_storage,
+        temp_storage_bytes
+    );
 }
 
-void wp_array_scan_double_device(
-    uint64_t in, uint64_t out, int len, int in_stride, int out_stride, int type_len, bool inclusive
+bool wp_array_scan_float_device_temp_storage_size(void* context, int len, size_t* temp_storage_bytes)
+{
+    return scan_device_temp_storage_size<float>(context, len, temp_storage_bytes);
+}
+
+bool wp_array_scan_double_device(
+    uint64_t in,
+    uint64_t out,
+    int len,
+    int in_stride,
+    int out_stride,
+    int type_len,
+    bool inclusive,
+    uint64_t temp_storage,
+    size_t temp_storage_bytes
 )
 {
     apic_capture_array_scan_device(in, out, len, in_stride, out_stride, type_len, APIC_TYPE_FLOAT64, inclusive);
-    scan_device((const double*)in, (double*)out, len, in_stride, out_stride, type_len, inclusive);
+    return scan_device(
+        (const double*)in, (double*)out, len, in_stride, out_stride, type_len, inclusive, (void*)temp_storage,
+        temp_storage_bytes
+    );
+}
+
+bool wp_array_scan_double_device_temp_storage_size(void* context, int len, size_t* temp_storage_bytes)
+{
+    return scan_device_temp_storage_size<double>(context, len, temp_storage_bytes);
 }
 
 int wp_cuda_driver_version()
@@ -3138,8 +3334,7 @@ int wp_cuda_set_memory_coarse_grain(void* context, void* ptr, size_t size)
         return 0;
 
     int ordinal = wp_cuda_context_get_device_ordinal(context);
-    hipError_t err = hipMemAdvise(ptr, size, hipMemAdviseSetCoarseGrain, ordinal);
-    return err == hipSuccess ? 1 : 0;
+    return hip_call_ok(hipMemAdvise(ptr, size, hipMemAdviseSetCoarseGrain, ordinal)) ? 1 : 0;
 #else
     (void)context;
     (void)ptr;
@@ -3357,11 +3552,19 @@ void wp_cuda_context_pop_current()
 
 void* wp_cuda_context_create(int device_ordinal)
 {
+#if defined(__HIP_PLATFORM_AMD__)
+    // HIP has one context per device: hipCtxCreate() hands back the device's primary context, so a "new"
+    // context would alias the one Warp already uses for the device, and destroying it would destroy that.
+    (void)device_ordinal;
+    wp::set_error_string("Warp error: HIP has one context per device; a secondary context cannot be created");
+    return NULL;
+#else
     CUcontext ctx = NULL;
     CUdevice device;
     if (check_cu(cuDeviceGet_f(&device, device_ordinal)))
         check_cu(cuCtxCreate_f(&ctx, 0, device));
     return ctx;
+#endif
 }
 
 void wp_cuda_context_destroy(void* context)
@@ -3378,7 +3581,11 @@ void wp_cuda_context_destroy(void* context)
 
         // release the cached info about this context
         ContextInfo* info = get_context_info(ctx);
+        void* device_context = NULL;
         if (info) {
+            if (info->device_info)
+                device_context = wp_cuda_device_get_primary_context(info->device_info->ordinal);
+
             if (info->stream)
                 check_cu(cuStreamDestroy_f(info->stream));
 
@@ -3388,6 +3595,7 @@ void wp_cuda_context_destroy(void* context)
             g_contexts.erase(ctx);
         }
 
+        discard_deferred_releases(context, device_context);
 #if defined(__HIP_PLATFORM_AMD__)
         wp_descriptor_pool_release(ctx);
 #endif
@@ -3396,21 +3604,27 @@ void wp_cuda_context_destroy(void* context)
     }
 }
 
-void wp_cuda_context_synchronize(void* context)
+bool wp_cuda_context_synchronize(void* context)
 {
     ContextGuard guard(context);
 
-    check_cu(cuCtxSynchronize_f());
+    // Report failures from earlier asynchronous work before running deferred actions,
+    // which would replace the error string. Pending actions run after the next
+    // successful synchronization or graph capture.
+    if (!check_cu(cuCtxSynchronize_f()))
+        return false;
 
     if (!context)
         context = get_current_context();
 
     if (run_deferred_actions(context) > 0) {
         // ensure deferred asynchronous operations complete
-        check_cu(cuCtxSynchronize_f());
+        return check_cu(cuCtxSynchronize_f());
     }
 
     // check_cuda(cudaDeviceGraphMemTrim(wp_cuda_context_get_device_ordinal(context)));
+
+    return true;
 }
 
 bool wp_cuda_profiler_start(void* context)
@@ -3443,8 +3657,16 @@ uint64_t wp_cuda_context_check(void* context)
 
         // synchronize if the stream is not capturing
         if (status == cudaStreamCaptureStatusNone) {
+#if defined(__HIP_PLATFORM_AMD__)
+            // check_cuda() does not leave a failure pending on HIP (see hip_driver_result in
+            // cuda_util.cpp), so take a synchronization failure from the call itself.
+            cudaError_t sync_result = cudaDeviceSynchronize();
+            check_cuda(sync_result);
+            e = sync_result != cudaSuccess ? sync_result : cudaGetLastError();
+#else
             check_cuda(cudaDeviceSynchronize());
             e = cudaGetLastError();
+#endif  // defined(__HIP_PLATFORM_AMD__)
         }
     }
 
@@ -3506,6 +3728,7 @@ void wp_cuda_context_set_stream(void* context, void* stream, int sync)
                 CUevent cached_event = old_stream_info->cached_event;
                 check_cu(cuEventRecord_f(cached_event, old_stream));
                 check_cu(cuStreamWaitEvent_f(new_stream, cached_event, CU_EVENT_WAIT_DEFAULT));
+                note_forked_stream(new_stream);
             }
         }
 
@@ -3829,12 +4052,53 @@ void wp_cuda_stream_unregister(void* context, void* stream)
 
 void* wp_cuda_stream_get_current() { return get_current_stream(); }
 
-void wp_cuda_stream_synchronize(void* stream) { check_cu(cuStreamSynchronize_f(static_cast<CUstream>(stream))); }
+bool wp_cuda_stream_synchronize(void* stream) { return check_cu(cuStreamSynchronize_f(static_cast<CUstream>(stream))); }
+
+#if defined(__HIP_PLATFORM_AMD__)
+// The stream and capture of each event's last record made during a capture. ROCm faults on an
+// external wait on the stream that recorded the event in the same capture. That wait adds no
+// ordering beyond the stream's own, so it is skipped.
+struct HipCaptureRecord {
+    CUstream stream;
+    uint64_t capture_id;
+};
+static std::unordered_map<CUevent, HipCaptureRecord>& g_hip_capture_records
+    = *new std::unordered_map<CUevent, HipCaptureRecord>();
+static std::mutex& g_hip_capture_records_mutex = *new std::mutex();
+// Events Warp created. Only these are tracked: an event created elsewhere can be recorded
+// through another API that Warp does not see, so its last record cannot be known.
+static std::unordered_set<CUevent>& g_hip_owned_events = *new std::unordered_set<CUevent>();
+
+// Remember where an event was just recorded, or forget it when recorded outside a capture.
+static void hip_note_event_record(void* event, void* stream)
+{
+    std::lock_guard<std::mutex> lock(g_hip_capture_records_mutex);
+    if (g_hip_owned_events.count(static_cast<CUevent>(event)) && !g_captures.empty()
+        && wp_cuda_stream_is_capturing(stream))
+        g_hip_capture_records[static_cast<CUevent>(event)]
+            = { static_cast<CUstream>(stream), wp_cuda_stream_get_capture_id(stream) };
+    else
+        g_hip_capture_records.erase(static_cast<CUevent>(event));
+}
+
+// Whether an external wait on stream for event adds nothing to the stream's own order.
+static bool hip_wait_is_redundant(void* event, void* stream)
+{
+    std::lock_guard<std::mutex> lock(g_hip_capture_records_mutex);
+    auto record = g_hip_capture_records.find(static_cast<CUevent>(event));
+    return record != g_hip_capture_records.end() && record->second.stream == static_cast<CUstream>(stream)
+        && record->second.capture_id == wp_cuda_stream_get_capture_id(stream);
+}
+#endif  // defined(__HIP_PLATFORM_AMD__)
 
 void wp_cuda_stream_wait_event(void* stream, void* event, bool external)
 {
     // the external flag can only be used during graph capture
     if (external && !g_captures.empty() && wp_cuda_stream_is_capturing(stream)) {
+#if defined(__HIP_PLATFORM_AMD__)
+        if (hip_wait_is_redundant(event, stream))
+            return;
+#endif  // defined(__HIP_PLATFORM_AMD__)
         // wait for an external event during graph capture
         check_cu(
             cuStreamWaitEvent_f(static_cast<CUstream>(stream), static_cast<CUevent>(event), CU_EVENT_WAIT_EXTERNAL)
@@ -3844,6 +4108,7 @@ void wp_cuda_stream_wait_event(void* stream, void* event, bool external)
             cuStreamWaitEvent_f(static_cast<CUstream>(stream), static_cast<CUevent>(event), CU_EVENT_WAIT_DEFAULT)
         );
     }
+    note_forked_stream(static_cast<CUstream>(stream));
 }
 
 void wp_cuda_stream_wait_stream(void* stream, void* other_stream, void* event, bool external)
@@ -3860,7 +4125,13 @@ void wp_cuda_stream_wait_stream(void* stream, void* other_stream, void* event, b
     }
 
     check_cu(cuEventRecordWithFlags_f(static_cast<CUevent>(event), static_cast<CUstream>(other_stream), record_flags));
+#if defined(__HIP_PLATFORM_AMD__)
+    hip_note_event_record(event, other_stream);
+    if (wait_flags == CU_EVENT_WAIT_EXTERNAL && hip_wait_is_redundant(event, stream))
+        return;
+#endif  // defined(__HIP_PLATFORM_AMD__)
     check_cu(cuStreamWaitEvent_f(static_cast<CUstream>(stream), static_cast<CUevent>(event), wait_flags));
+    note_forked_stream(static_cast<CUstream>(stream));
 }
 
 int wp_cuda_stream_is_capturing(void* stream)
@@ -3892,7 +4163,21 @@ int wp_cuda_thread_exchange_capture_mode(int mode)
     return int(capture_mode);
 }
 
-uint64_t wp_cuda_stream_get_capture_id(void* stream) { return get_capture_id(static_cast<CUstream>(stream)); }
+bool wp_cuda_any_capture_active() { return !g_captures.empty(); }
+
+uint64_t wp_cuda_stream_get_capture_id(void* stream)
+{
+    uint64_t id = get_capture_id(static_cast<CUstream>(stream));
+#if defined(__HIP_PLATFORM_AMD__)
+    // ROCm gives a resumed capture a new id (see wp_cuda_graph_resume_capture), and stable
+    // capture allocations pause and resume the capture. Report the id the capture began
+    // with: Python keys its capture registry by it, and a miss there skips module retention.
+    auto capture_iter = g_captures.find(id);
+    if (capture_iter != g_captures.end())
+        return capture_iter->second->begin_id;
+#endif
+    return id;
+}
 
 int wp_cuda_stream_get_priority(void* stream)
 {
@@ -3907,9 +4192,13 @@ void* wp_cuda_event_create(void* context, unsigned flags)
     ContextGuard guard(context, true);
 
     CUevent event;
-    if (check_cu(cuEventCreate_f(&event, flags)))
+    if (check_cu(cuEventCreate_f(&event, flags))) {
+#if defined(__HIP_PLATFORM_AMD__)
+        std::lock_guard<std::mutex> lock(g_hip_capture_records_mutex);
+        g_hip_owned_events.insert(event);
+#endif  // defined(__HIP_PLATFORM_AMD__)
         return event;
-    else
+    } else
         return NULL;
 }
 
@@ -3932,6 +4221,11 @@ void wp_cuda_event_destroy(void* event)
     {
         std::lock_guard<std::mutex> lock(g_hip_external_capture_events_mutex);
         g_hip_external_capture_events.erase(static_cast<CUevent>(event));
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_hip_capture_records_mutex);
+        g_hip_capture_records.erase(static_cast<CUevent>(event));
+        g_hip_owned_events.erase(static_cast<CUevent>(event));
     }
 #endif  // defined(__HIP_PLATFORM_AMD__)
     check_cu(cuEventDestroy_f(static_cast<CUevent>(event)));
@@ -3964,9 +4258,12 @@ void wp_cuda_event_record(void* event, void* stream, bool external)
     } else {
         check_cu(cuEventRecord_f(static_cast<CUevent>(event), static_cast<CUstream>(stream)));
     }
+#if defined(__HIP_PLATFORM_AMD__)
+    hip_note_event_record(event, stream);
+#endif  // defined(__HIP_PLATFORM_AMD__)
 }
 
-void wp_cuda_event_synchronize(void* event)
+bool wp_cuda_event_synchronize(void* event)
 {
 #if defined(__HIP_PLATFORM_AMD__)
     // See g_hip_external_capture_events: a replayed external record does not
@@ -3979,12 +4276,10 @@ void wp_cuda_event_synchronize(void* event)
         std::lock_guard<std::mutex> lock(g_hip_external_capture_events_mutex);
         recorded_in_graph = g_hip_external_capture_events.count(static_cast<CUevent>(event)) != 0;
     }
-    if (recorded_in_graph) {
-        check_cuda(hipDeviceSynchronize());
-        return;
-    }
+    if (recorded_in_graph)
+        return check_cuda(hipDeviceSynchronize());
 #endif  // defined(__HIP_PLATFORM_AMD__)
-    check_cu(cuEventSynchronize_f(static_cast<CUevent>(event)));
+    return check_cu(cuEventSynchronize_f(static_cast<CUevent>(event)));
 }
 
 float wp_cuda_event_elapsed_time(void* start_event, void* end_event)
@@ -4049,6 +4344,7 @@ bool wp_cuda_graph_begin_capture(void* context, void* stream, int external, int 
     capture->stream = cuda_stream;
     capture->context = context ? static_cast<CUcontext>(context) : get_current_context();
     capture->id = capture_id;
+    capture->begin_id = capture_id;
     capture->external = bool(external);
     capture->mode = capture_mode;
 
@@ -4060,6 +4356,52 @@ bool wp_cuda_graph_begin_capture(void* context, void* stream, int external, int 
 
     return true;
 }
+
+// The root-kernel workaround targets NVIDIA drivers before R580 and uses CUDA-only graph calls.
+#if !defined(__HIP_PLATFORM_AMD__)
+static __global__ void graph_root_kernel() { }
+
+// Pre-R580 drivers can run a graph's first non-kernel node (e.g., a memset) before
+// earlier work in the launch stream has finished.
+static bool insert_graph_root_kernel(cudaGraph_t cuda_graph)
+{
+    size_t num_roots = 0;
+    if (!check_cuda(cudaGraphGetRootNodes(cuda_graph, NULL, &num_roots)))
+        return false;
+    std::vector<cudaGraphNode_t> roots(num_roots);
+    if (!check_cuda(cudaGraphGetRootNodes(cuda_graph, roots.data(), &num_roots)))
+        return false;
+
+    bool all_kernels = true;
+    for (cudaGraphNode_t root : roots) {
+        CUgraphNodeType node_type;
+        if (!check_cu(cuGraphNodeGetType_f(root, &node_type)))
+            return false;
+        if (node_type != CU_GRAPH_NODE_TYPE_KERNEL) {
+            all_kernels = false;
+            break;
+        }
+    }
+    if (all_kernels)
+        return true;
+
+    cudaKernelNodeParams params = {};
+    params.func = (void*)graph_root_kernel;
+    params.gridDim = dim3(1);
+    params.blockDim = dim3(1);
+
+    cudaGraphNode_t kernel_node = NULL;
+    if (!check_cuda(cudaGraphAddKernelNode(&kernel_node, cuda_graph, NULL, 0, &params)))
+        return false;
+
+    std::vector<cudaGraphNode_t> from(num_roots, kernel_node);
+#if CUDA_VERSION >= 13000
+    return check_cuda(cudaGraphAddDependencies(cuda_graph, from.data(), roots.data(), NULL, num_roots));
+#else
+    return check_cuda(cudaGraphAddDependencies(cuda_graph, from.data(), roots.data(), num_roots));
+#endif
+}
+#endif  // !defined(__HIP_PLATFORM_AMD__)
 
 bool wp_cuda_graph_end_capture(void* context, void* stream, void** graph_ret)
 {
@@ -4087,14 +4429,41 @@ bool wp_cuda_graph_end_capture(void* context, void* stream, void** graph_ret)
     bool external = capture->external;
     uint64_t capture_id = capture->id;
     std::vector<FreeInfo> tmp_allocs = capture->tmp_allocs;
+    std::vector<CUstream> forked_streams = capture->forked_streams;
+    std::vector<CUevent> pause_events = capture->pause_events;
 
     // clear capture info
     stream_info->capture = NULL;
     g_captures.erase(capture_id);
     delete capture;
 
+    // HIP counts a forked stream as unjoined until the capture stream waits on an event recorded on
+    // it, whatever the dependency set below says, and hipStreamEndCapture then fails with
+    // hipErrorStreamCaptureUnjoined. Join every stream that an event wait pulled into this capture.
+    std::vector<CUevent> join_events = pause_events;  // the stable-allocation pauses' events go with the capture
+#if defined(__HIP_PLATFORM_AMD__)
+    for (CUstream forked : forked_streams) {
+        if (!wp_cuda_stream_is_capturing(forked))
+            continue;
+        CUevent join_event = NULL;
+        if (!check_cu(cuEventCreate_f(&join_event, CU_EVENT_DISABLE_TIMING)))
+            continue;
+        check_cu(cuEventRecordWithFlags_f(join_event, forked, CU_EVENT_RECORD_DEFAULT));
+        check_cu(cuStreamWaitEvent_f(cuda_stream, join_event, CU_EVENT_WAIT_DEFAULT));
+        join_events.push_back(join_event);
+    }
+#else
+    (void)forked_streams;
+#endif
+    auto destroy_join_events = [&join_events]() {
+        for (CUevent join_event : join_events)
+            check_cu(cuEventDestroy_f(join_event));
+        join_events.clear();
+    };
+
     // a lambda to clean up on exit in case of error
-    auto clean_up = [cuda_stream, capture_id, external]() {
+    auto clean_up = [cuda_stream, capture_id, external, &destroy_join_events]() {
+        destroy_join_events();
         // unreference outstanding graph allocs so that they will be released with the user reference
         for (auto it = g_graph_allocs.begin(); it != g_graph_allocs.end(); /*noop*/) {
             GraphAllocInfo& alloc_info = it->second;
@@ -4104,7 +4473,10 @@ bool wp_cuda_graph_end_capture(void* context, void* stream, void** graph_ret)
                     // body capture). No graph instance will exist to own the allocation, so
                     // free it once graph captures complete. Stable allocations came from the
                     // plain allocator and must be freed the matching way.
-                    deferred_free(it->first, alloc_info.context, !alloc_info.stable);
+                    defer_release(
+                        alloc_info.stable ? ReleaseKind::DeviceFree : ReleaseKind::DeviceFreeAsyncUnmapped,
+                        alloc_info.context, (uint64_t)it->first
+                    );
                     it = g_graph_allocs.erase(it);
                     continue;
                 }
@@ -4184,17 +4556,28 @@ bool wp_cuda_graph_end_capture(void* context, void* stream, void** graph_ret)
     }
 
     // for external captures, we don't instantiate the graph ourselves, so we're done
-    if (external)
+    if (external) {
+        destroy_join_events();
         return true;
+    }
 
     // end the capture
-    if (!check_cuda(cudaStreamEndCapture(cuda_stream, &graph)))
+    bool ended = check_cuda(cudaStreamEndCapture(cuda_stream, &graph));
+    destroy_join_events();
+    if (!ended)
         return false;
 
     // process deferred free list if no more captures are ongoing
     if (g_captures.empty()) {
         run_deferred_actions();
     }
+
+#if !defined(__HIP_PLATFORM_AMD__)
+    if (wp_cuda_driver_version() < 13000 && !insert_graph_root_kernel(graph)) {
+        cudaGraphDestroy(graph);
+        return false;
+    }
+#endif
 
     if (graph_ret)
         *graph_ret = graph;
@@ -4792,12 +5175,10 @@ bool wp_cuda_graph_insert_if_else(
         return false;
     }
 
-    // int driver_version = wp_cuda_driver_version();
-
-    // IF-ELSE nodes are only supported with CUDA 12.8+
-    // Somehow child graphs produce wrong results when an else branch is used
-    // Seems to be a bug in the CUDA driver: https://nvbugs/5241330
-    if (num_branches == 1 /*|| driver_version >= 12080*/) {
+    // Multi-graph IF-ELSE nodes are supported starting with CUDA 12.8, but CUDA 12.8 and 12.9 drivers
+    // can reparent nodes from child graphs incorrectly during instantiation. Use two single-body conditional nodes
+    // until CUDA 12.x is no longer supported; the driver issue was fixed in CUDA 13.0.
+    if (num_branches == 1) {
         cudaGraphConditionalHandle handle;
         check_cuda(cudaGraphConditionalHandleCreate(&handle, cuda_graph));
 
@@ -4935,7 +5316,10 @@ static const char* get_graph_node_type_name(CUgraphNodeType type)
 // check if a graph can be launched as a child graph
 static bool is_valid_child_graph(void* child_graph)
 {
-    // disallowed child graph nodes according to the documentation of cuGraphAddChildGraphNode()
+    // Node types that cudaGraphAddChildGraphNode() rejects because it clones the
+    // child graph. CUDA 12.9+ accepts alloc/free nodes if the child is moved into
+    // the parent instead, but moving consumes the caller's graph. Conditional
+    // nodes are rejected either way.
     static const std::unordered_set<CUgraphNodeType> disallowed_nodes {
         CU_GRAPH_NODE_TYPE_MEM_ALLOC,
         CU_GRAPH_NODE_TYPE_MEM_FREE,
@@ -4971,7 +5355,7 @@ static bool is_valid_child_graph(void* child_graph)
 }
 
 // check if a graph can be used as a conditional body graph
-// https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html#condtional-node-body-graph-requirements
+// https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/cuda-graphs.html#conditional-node-body-graph-requirements
 bool wp_cuda_graph_check_conditional_body(void* body_graph)
 {
     static const std::unordered_set<CUgraphNodeType> allowed_nodes {
@@ -5198,32 +5582,12 @@ bool wp_cuda_graph_launch(void* graph_exec, void* stream)
 
 bool wp_cuda_graph_destroy(void* context, void* graph)
 {
-    // ensure there are no graph captures in progress
-    if (g_captures.empty()) {
-        ContextGuard guard(context);
-        return check_cuda(cudaGraphDestroy((cudaGraph_t)graph));
-    } else {
-        GraphDestroyInfo info;
-        info.context = context ? context : get_current_context();
-        info.graph = graph;
-        g_deferred_graph_list.push_back(info);
-        return true;
-    }
+    return release_or_defer(ReleaseKind::Graph, context, (uint64_t)graph);
 }
 
 bool wp_cuda_graph_exec_destroy(void* context, void* graph_exec)
 {
-    // ensure there are no graph captures in progress
-    if (g_captures.empty()) {
-        ContextGuard guard(context);
-        return check_cuda(cudaGraphExecDestroy((cudaGraphExec_t)graph_exec));
-    } else {
-        GraphDestroyInfo info;
-        info.context = context ? context : get_current_context();
-        info.graph_exec = graph_exec;
-        g_deferred_graph_list.push_back(info);
-        return true;
-    }
+    return release_or_defer(ReleaseKind::GraphExec, context, (uint64_t)graph_exec);
 }
 
 bool write_file(const char* data, size_t size, std::string filename, const char* mode)
@@ -5246,6 +5610,14 @@ bool write_file(const char* data, size_t size, std::string filename, const char*
     }
 }
 
+// NVRTC and nvJitLink count the PTX string's NUL terminator in its size.
+// Leaving it out keeps the PTX files Warp writes plain text; the module
+// loaders append their own terminator.
+static size_t ptx_size_without_nul(const char* ptx, size_t size)
+{
+    return (size > 0 && ptx[size - 1] == '\0') ? size - 1 : size;
+}
+
 #if WP_ENABLE_MATHDX && !defined(__HIP_PLATFORM_AMD__)
 bool check_nvjitlink_result(nvJitLinkHandle handle, nvJitLinkResult result, const char* file, int line)
 {
@@ -5265,7 +5637,285 @@ bool check_nvjitlink_result(nvJitLinkHandle handle, nvJitLinkResult result, cons
         return true;
     }
 }
+
+// Link Warp's NVRTC LTO-IR with the MathDx inputs. On success, `output` holds
+// the linked PTX or CUBIN instead of the LTO-IR. With `quiet_nvvm_error`, an
+// NVVM failure in nvJitLinkComplete() is returned without printing its log, so
+// the caller can retry with other options.
+static nvJitLinkResult link_ltoirs(
+    std::vector<char>& output,
+    std::vector<const char*>& lopts,
+    bool use_ptx,
+    size_t num_ltoirs,
+    char** ltoirs,
+    size_t* ltoir_sizes,
+    int* ltoir_input_types,
+    bool quiet_nvvm_error
+)
+{
+    nvJitLinkHandle handle = nullptr;
+    nvJitLinkResult result = nvJitLinkCreate(&handle, lopts.size(), lopts.data());
+    if (!check_nvjitlink(handle, result))
+        return result;
+
+    result = nvJitLinkAddData(handle, NVJITLINK_INPUT_LTOIR, output.data(), output.size(), "nvrtc_output");
+    check_nvjitlink(handle, result);
+
+    for (size_t ltoidx = 0; ltoidx < num_ltoirs && result == NVJITLINK_SUCCESS; ltoidx++) {
+        nvJitLinkInputType input_type = static_cast<nvJitLinkInputType>(ltoir_input_types[ltoidx]);
+        result = nvJitLinkAddData(handle, input_type, ltoirs[ltoidx], ltoir_sizes[ltoidx], "lto_online");
+        check_nvjitlink(handle, result);
+    }
+
+    if (result == NVJITLINK_SUCCESS) {
+        result = nvJitLinkComplete(handle);
+        if (!(quiet_nvvm_error && result == NVJITLINK_ERROR_NVVM_COMPILE))
+            check_nvjitlink(handle, result);
+    }
+
+    if (result == NVJITLINK_SUCCESS) {
+        size_t linked_size = 0;
+        std::vector<char> linked;
+        if (use_ptx) {
+            check_nvjitlink(handle, nvJitLinkGetLinkedPtxSize(handle, &linked_size));
+            linked.resize(linked_size);
+            check_nvjitlink(handle, nvJitLinkGetLinkedPtx(handle, linked.data()));
+        } else {
+            check_nvjitlink(handle, nvJitLinkGetLinkedCubinSize(handle, &linked_size));
+            linked.resize(linked_size);
+            check_nvjitlink(handle, nvJitLinkGetLinkedCubin(handle, linked.data()));
+        }
+        output.swap(linked);
+    }
+
+    check_nvjitlink(handle, nvJitLinkDestroy(&handle));
+    return result;
+}
 #endif
+
+// Whether a debug-mode NVRTC build compiles device-debug code (-G). Windows
+// debug builds keep assertions and line info only.
+static bool nvrtc_device_debug(bool debug)
+{
+#ifdef _WIN32
+    (void)debug;
+    return false;
+#else
+    return debug;
+#endif
+}
+
+// Append every NVRTC option shared by Warp's normal module compiler and APIC's
+// portable source-recompile path. Keep path-specific options (include paths,
+// precompiled headers, link inputs, and compile-time tracing) in the callers.
+// In particular, CUDA-version workarounds belong here so a source-recompiled
+// APIC module cannot silently drift from the module used during capture.
+static void append_common_nvrtc_compile_options(
+    std::vector<const char*>& options,
+    bool use_ptx,
+    int arch,
+    bool debug,
+    int optimization_level,
+    bool verify_fp,
+    bool fast_math,
+    bool fuse_fp,
+    bool lineinfo
+)
+{
+    options.push_back("--std=c++17");
+
+#if CUDA_VERSION >= 12080 && CUDA_VERSION < 13000
+    // CUDA 12 miscompiles optimized CUBIN texture sampling when texture handles
+    // vary across lanes on sm_90 and newer targets. CUDA 12.8 is covered as a
+    // precaution because it is not exercised in CI.
+    const bool is_affected_texture_cubin_target = arch >= 90;
+#else
+    // CUDA 13 CUBIN has not reproduced the miscompile on any target tested so far.
+    const bool is_affected_texture_cubin_target = false;
+#endif
+
+#if CUDA_VERSION >= 12080 && CUDA_VERSION < 12090
+    // Precaution, untested: CUDA 12.8 is not expected to honor optimization
+    // levels here, so even level 0 may trigger the miscompile.
+    const bool optimizations_may_trigger_texture_bug = true;
+#else
+    const bool optimizations_may_trigger_texture_bug = optimization_level > 0;
+#endif
+
+    if (!use_ptx && is_affected_texture_cubin_target && optimizations_may_trigger_texture_bug)
+        options.push_back("--define-macro=WP_WORKAROUND_CUDA_TEXTURE_CUBIN");
+
+    // CUDA 12.9+ supports --Ofast-compile, which works inversely to normal -O
+    // optimization levels.
+#if CUDA_VERSION >= 12090
+    switch (optimization_level) {
+    case 0:
+#if CUDA_VERSION >= 13010
+        // CUDA 13.1+ corrupts process-wide NVRTC compiler state after a
+        // --Ofast-compile=max build. Later builds can then emit invalid parameter
+        // addressing, so use the next-fastest setting until NVIDIA fixes NVRTC.
+        options.push_back("--Ofast-compile=mid");
+#else
+        options.push_back("--Ofast-compile=max");
+#endif
+        break;
+    case 1:
+        options.push_back("--Ofast-compile=mid");
+        break;
+    case 2:
+        options.push_back("--Ofast-compile=min");
+        break;
+    default:
+        options.push_back("--Ofast-compile=0");
+        break;  // 3 and up
+    }
+#endif
+
+    if (debug) {
+        options.push_back("--define-macro=_DEBUG");
+        options.push_back("--generate-line-info");
+        if (nvrtc_device_debug(debug))
+            options.push_back("--device-debug");  // -G
+    } else {
+        options.push_back("--define-macro=NDEBUG");
+
+        if (lineinfo)
+            options.push_back("--generate-line-info");
+    }
+
+    if (verify_fp)
+        options.push_back("--define-macro=WP_VERIFY_FP");
+    else
+        options.push_back("--undefine-macro=WP_VERIFY_FP");
+
+#if WP_ENABLE_MATHDX
+    options.push_back("--define-macro=WP_ENABLE_MATHDX=1");
+#else
+    options.push_back("--define-macro=WP_ENABLE_MATHDX=0");
+#endif
+
+    if (fast_math)
+        options.push_back("--use_fast_math");
+
+    if (fuse_fp)
+        options.push_back("--fmad=true");
+    else
+        options.push_back("--fmad=false");
+
+    options.push_back("--device-as-default-execution-space");
+    options.push_back("--extra-device-vectorization");
+    options.push_back("--restrict");
+    options.push_back("--diag-suppress=177,550");  // "was declared but never referenced", "was set but never used"
+}
+
+#if defined(__HIP_PLATFORM_AMD__)
+// The HIPRTC options shared by every HIP module compile: wp_cuda_compile_program() and the API-capture
+// replay fallback. Architecture and include options are added by the caller.
+static void append_hiprtc_compile_options(
+    std::vector<std::string>& stored_options,
+    bool debug,
+    int optimization_level,
+    bool verify_fp,
+    bool fast_math,
+    bool fuse_fp,
+    bool lineinfo
+)
+{
+    stored_options.push_back("--std=c++17");
+
+    // HIP: prevent hipRTC optimizer from hanging on deeply-nested template
+    // instantiations (e.g. hipcub::DeviceReduce, Newton VBD solver kernels).
+    // Without these flags, hipRTC can stall for 30+ minutes on a single kernel.
+    // Matches the flags used in the AOT build path (build_dll.py hip_fp_flags).
+    stored_options.push_back("-fno-finite-math-only");
+    stored_options.push_back("-fno-associative-math");
+    stored_options.push_back("-fno-reciprocal-math");
+    stored_options.push_back("-fno-strict-aliasing");
+
+    // Disable RDNA3.5 "true16" 16-bit register mode. ROCm 7.2's AMDGPU backend
+    // misallocates the _hi16/_lo16 subregisters it produces for packed
+    // float16/bfloat16 code, failing at -O2/-O3 with "Illegal instruction:
+    // Operand has incorrect register class" on kernels that mix half-precision
+    // vector/matrix ops (e.g. test_vec_scalar_ops). Forcing 16-bit ops through
+    // 32-bit registers avoids the buggy allocation; the AOT build passes the
+    // same flag (build_dll.py).
+    stored_options.push_back("-Xclang");
+    stored_options.push_back("-target-feature");
+    stored_options.push_back("-Xclang");
+    stored_options.push_back("-real-true16");
+
+    if (debug) {
+        stored_options.push_back("-O0");
+        stored_options.push_back("-g");
+    } else if (optimization_level >= 0) {
+        stored_options.push_back(std::string("-O") + std::to_string(optimization_level));
+    }
+
+    if (!debug) {
+        // Match NVRTC (and the warp_rocm port): define NDEBUG in release mode.
+        // Without it, device-side assert() in array.h/builtin.h stays live in
+        // every JIT kernel: ~3.3x larger code objects and ~2x slower simulation
+        // kernels measured on gfx1151 (mujoco-warp humanoid at 1024 worlds).
+        stored_options.push_back("-DNDEBUG");
+    }
+
+    // Enable the floating-point verification checks (array.h/builtin.h FP_CHECK)
+    // when requested, matching the NVRTC path (--define-macro=WP_VERIFY_FP). The
+    // checks printf on non-finite values; their assert(0) is a no-op under NDEBUG.
+    if (verify_fp)
+        stored_options.push_back("-DWP_VERIFY_FP");
+
+    // -ffast-math leaves fp32 denormals on, unlike --use_fast_math on CUDA, so a guard such as
+    // `if (l > 0)` passes for a denormal `l` that the approximate rcp/rsq then treat as zero.
+    // It also lets the compiler reassociate, which --use_fast_math does not, so sums that must
+    // cancel, such as equal and opposite forces, no longer do. And it implies -ffinite-math-only,
+    // which --use_fast_math does not: isinf/isnan fold to false and comparisons with infinity
+    // are dropped, so a kernel that treats an infinite stiffness as a hard constraint takes the
+    // finite branch. The -fno-finite-math-only pushed above is overridden by order, so it is
+    // repeated after -ffast-math.
+    if (fast_math) {
+        stored_options.push_back("-ffast-math");
+        stored_options.push_back("-fno-finite-math-only");
+        stored_options.push_back("-fno-associative-math");
+        stored_options.push_back("-fgpu-flush-denormals-to-zero");
+    }
+
+    // clang's HIP default already contracts (fast-honor-pragmas), so fuse_fp=false has to say so
+    // explicitly to match --fmad=false on CUDA.
+    if (fuse_fp)
+        stored_options.push_back("-ffp-contract=fast");
+    else
+        stored_options.push_back("-ffp-contract=off");
+
+    if (lineinfo)
+        stored_options.push_back("-gline-tables-only");
+}
+
+// The system include directories the Python build passes to every HIPRTC compile (warp/_src/build.py):
+// the ROCm headers and the GCC headers (<stddef.h>, <float.h>, ...), which HIPRTC does not bundle.
+static void append_hiprtc_system_include_options(std::vector<std::string>& stored_options)
+{
+    const char* rocm_path = getenv("ROCM_PATH");
+    stored_options.push_back(std::string("-I") + ((rocm_path && rocm_path[0]) ? rocm_path : "/opt/rocm") + "/include");
+    // the newest GCC version directory (numeric, so 13 ranks above 9)
+    std::string gcc_include = "/usr/lib/gcc/x86_64-linux-gnu/13/include";
+    long newest_version = -1;
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator("/usr/lib/gcc/x86_64-linux-gnu", ec)) {
+        const std::string name = entry.path().filename().string();
+        char* end = nullptr;
+        const long version = strtol(name.c_str(), &end, 10);
+        if (end == name.c_str() || *end != '\0')
+            continue;
+        const std::string candidate = entry.path().string() + "/include";
+        if (version > newest_version && std::filesystem::is_directory(candidate, ec)) {
+            newest_version = version;
+            gcc_include = candidate;
+        }
+    }
+    stored_options.push_back("-I" + gcc_include);
+}
+#endif  // defined(__HIP_PLATFORM_AMD__)
 
 size_t wp_cuda_compile_program(
     const char* cuda_src,
@@ -5297,6 +5947,10 @@ size_t wp_cuda_compile_program(
     (void)ltoirs;
     (void)ltoir_sizes;
     (void)ltoir_input_types;
+    // HIPRTC has no precompiled headers. The request is ignored without a message, as the CUDA
+    // path ignores it on toolkits before 12.8: a warning on every compile would reach every
+    // caller that checks stderr, for a default setting the user did not choose.
+    (void)precompiled_headers;
     (void)pch_dir;
 
     if (!cuda_src || !program_name || !output_path) {
@@ -5304,9 +5958,6 @@ size_t wp_cuda_compile_program(
         return size_t(-1);
     }
 
-    if (precompiled_headers) {
-        fprintf(stderr, "Warp warning: HIPRTC does not support precompiled headers, ignoring request\n");
-    }
     if (num_ltoirs > 0) {
         fprintf(stderr, "Warp warning: HIPRTC LTO inputs are not supported, ignoring %zu inputs\n", num_ltoirs);
     }
@@ -5319,101 +5970,21 @@ size_t wp_cuda_compile_program(
     std::vector<std::string> stored_options;
     std::vector<const char*> opts;
 
-    // Reserve enough space to prevent vector reallocation which would invalidate c_str() pointers
-    stored_options.reserve(20 + num_cuda_include_dirs);
-
-    if (arch_suffix && arch_suffix[0]) {
+    if (arch_suffix && arch_suffix[0])
         stored_options.push_back(std::string("--gpu-architecture=") + arch_suffix);
-        opts.push_back(stored_options.back().c_str());
-    }
 
-    if (include_dir && include_dir[0]) {
+    if (include_dir && include_dir[0])
         stored_options.push_back(std::string("-I") + include_dir);
-        opts.push_back(stored_options.back().c_str());
-    }
 
     for (int i = 0; i < num_cuda_include_dirs; ++i) {
-        if (cuda_include_dirs && cuda_include_dirs[i]) {
+        if (cuda_include_dirs && cuda_include_dirs[i])
             stored_options.push_back(std::string("-I") + cuda_include_dirs[i]);
-            opts.push_back(stored_options.back().c_str());
-        }
     }
 
-    stored_options.push_back("--std=c++17");
-    opts.push_back(stored_options.back().c_str());
-
-    // HIP: prevent hipRTC optimizer from hanging on deeply-nested template
-    // instantiations (e.g. hipcub::DeviceReduce, Newton VBD solver kernels).
-    // Without these flags, hipRTC can stall for 30+ minutes on a single kernel.
-    // Matches the flags used in the AOT build path (build_dll.py hip_fp_flags).
-    stored_options.push_back("-fno-finite-math-only");
-    opts.push_back(stored_options.back().c_str());
-    stored_options.push_back("-fno-associative-math");
-    opts.push_back(stored_options.back().c_str());
-    stored_options.push_back("-fno-reciprocal-math");
-    opts.push_back(stored_options.back().c_str());
-    stored_options.push_back("-fno-strict-aliasing");
-    opts.push_back(stored_options.back().c_str());
-
-#if defined(__HIP_PLATFORM_AMD__)
-    // Disable RDNA3.5 "true16" 16-bit register mode. ROCm 7.2's AMDGPU backend
-    // misallocates the _hi16/_lo16 subregisters it produces for packed
-    // float16/bfloat16 code, failing at -O2/-O3 with "Illegal instruction:
-    // Operand has incorrect register class" on kernels that mix half-precision
-    // vector/matrix ops (e.g. test_vec_scalar_ops). Forcing 16-bit ops through
-    // 32-bit registers avoids the buggy allocation; the AOT build passes the
-    // same flag (build_dll.py).
-    stored_options.push_back("-Xclang");
-    opts.push_back(stored_options.back().c_str());
-    stored_options.push_back("-target-feature");
-    opts.push_back(stored_options.back().c_str());
-    stored_options.push_back("-Xclang");
-    opts.push_back(stored_options.back().c_str());
-    stored_options.push_back("-real-true16");
-    opts.push_back(stored_options.back().c_str());
-#endif  // defined(__HIP_PLATFORM_AMD__)
-
-    if (debug) {
-        stored_options.push_back("-O0");
-        opts.push_back(stored_options.back().c_str());
-        stored_options.push_back("-g");
-        opts.push_back(stored_options.back().c_str());
-    } else if (optimization_level >= 0) {
-        stored_options.push_back(std::string("-O") + std::to_string(optimization_level));
-        opts.push_back(stored_options.back().c_str());
-    }
-
-    if (!debug) {
-        // Match NVRTC (and the warp_rocm port): define NDEBUG in release mode.
-        // Without it, device-side assert() in array.h/builtin.h stays live in
-        // every JIT kernel: ~3.3x larger code objects and ~2x slower simulation
-        // kernels measured on gfx1151 (mujoco-warp humanoid at 1024 worlds).
-        stored_options.push_back("-DNDEBUG");
-        opts.push_back(stored_options.back().c_str());
-    }
-
-    // Enable the floating-point verification checks (array.h/builtin.h FP_CHECK)
-    // when requested, matching the NVRTC path (--define-macro=WP_VERIFY_FP). The
-    // checks printf on non-finite values; their assert(0) is a no-op under NDEBUG.
-    if (verify_fp) {
-        stored_options.push_back("-DWP_VERIFY_FP");
-        opts.push_back(stored_options.back().c_str());
-    }
-
-    if (fast_math) {
-        stored_options.push_back("-ffast-math");
-        opts.push_back(stored_options.back().c_str());
-    }
-
-    if (fuse_fp) {
-        stored_options.push_back("-ffp-contract=fast");
-        opts.push_back(stored_options.back().c_str());
-    }
-
-    if (lineinfo) {
-        stored_options.push_back("-gline-tables-only");
-        opts.push_back(stored_options.back().c_str());
-    }
+    append_hiprtc_compile_options(stored_options, debug, optimization_level, verify_fp, fast_math, fuse_fp, lineinfo);
+    // the option strings are complete now, so their c_str() pointers stay valid
+    for (const std::string& option : stored_options)
+        opts.push_back(option.c_str());
 
     if (verbose) {
         fprintf(stdout, "HIPRTC options:\n");
@@ -5477,9 +6048,15 @@ size_t wp_cuda_compile_program(
     check_nvrtc(nvrtcDestroyProgram(&prog));
     return res;
 #else
-    // use file extension to determine whether to output PTX or CUBIN
+    // use file extension to determine whether to output PTX, raw LTOIR, or CUBIN
     const char* output_ext = strrchr(output_path, '.');
     bool use_ptx = output_ext && strcmp(output_ext + 1, "ptx") == 0;
+    bool use_ltoir = output_ext && strcmp(output_ext + 1, "ltoir") == 0;
+
+    if (use_ltoir && num_ltoirs > 0) {
+        fprintf(stderr, "Warp error: raw LTOIR output cannot be combined with external link inputs\n");
+        return size_t(-1);
+    }
     const bool print_debug = (std::getenv("WARP_DEBUG") != nullptr);
 
     // check include dir path len (path + option)
@@ -5524,55 +6101,10 @@ size_t wp_cuda_compile_program(
     std::vector<const char*> opts;
     opts.push_back(arch_opt);
     opts.push_back(include_opt);
-    opts.push_back("--std=c++17");
-
-#if CUDA_VERSION >= 12080 && CUDA_VERSION < 13000
-    // CUDA 12 miscompiles optimized CUBIN texture sampling when texture handles
-    // vary across lanes. Confirmed on CUDA 12.9 for sm_101 and sm_120; sm_121 is
-    // included because it shares the sm_120 family. CUDA 12.8 is covered as a
-    // precaution only: it is a supported build toolkit but is not exercised in
-    // CI, so it has been tested neither way.
-    //
-    // This is the NVRTC target architecture, not the driver-reported one: Warp
-    // remaps Thor's sm_110 to sm_101 when building against CUDA 12.
-    const bool is_affected_texture_cubin_target = arch == 101 || arch == 120 || arch == 121;
-#else
-    // CUDA 13 CUBIN has not reproduced the miscompile on any target tested so far.
-    const bool is_affected_texture_cubin_target = false;
-#endif
-
-#if CUDA_VERSION >= 12080 && CUDA_VERSION < 12090
-    // Precaution, untested: CUDA 12.8 is not expected to honor optimization
-    // levels here, so even level 0 may trigger the miscompile.
-    const bool optimizations_may_trigger_texture_bug = true;
-#else
-    const bool optimizations_may_trigger_texture_bug = optimization_level > 0;
-#endif
-
-    if (!use_ptx && is_affected_texture_cubin_target && optimizations_may_trigger_texture_bug)
-        opts.push_back("--define-macro=WP_WORKAROUND_CUDA_TEXTURE_CUBIN");
-
-    // CUDA 12.9+ supports --Ofast-compile
-#if CUDA_VERSION >= 12090
-    // --Ofast-compile works inversely to normal -O optimization levels
-    switch (optimization_level) {
-    case 0:
-        opts.push_back("--Ofast-compile=max");
-        break;
-    case 1:
-        opts.push_back("--Ofast-compile=mid");
-        break;
-    case 2:
-        opts.push_back("--Ofast-compile=min");
-        break;
-    default:
-        opts.push_back("--Ofast-compile=0");
-        break;  // 3 and up
-    }
-#endif
 
     // Vector to store dynamically created option strings
     std::vector<std::string> stored_options;
+    stored_options.reserve(static_cast<size_t>(num_cuda_include_dirs) + 2);
 
     if (precompiled_headers) {
         // CUDA 12.8+ supports precompiled headers
@@ -5592,49 +6124,16 @@ size_t wp_cuda_compile_program(
 #endif
     }
 
-    if (debug) {
-        opts.push_back("--define-macro=_DEBUG");
-        opts.push_back("--generate-line-info");
-#ifndef _WIN32
-        opts.push_back("--device-debug");  // -G
-#endif
-    } else {
-        opts.push_back("--define-macro=NDEBUG");
-
-        if (lineinfo)
-            opts.push_back("--generate-line-info");
-    }
-
-    if (verify_fp)
-        opts.push_back("--define-macro=WP_VERIFY_FP");
-    else
-        opts.push_back("--undefine-macro=WP_VERIFY_FP");
-
-#if WP_ENABLE_MATHDX
-    opts.push_back("--define-macro=WP_ENABLE_MATHDX=1");
-#else
-    opts.push_back("--define-macro=WP_ENABLE_MATHDX=0");
-#endif
-
-    if (fast_math)
-        opts.push_back("--use_fast_math");
-
-    if (fuse_fp)
-        opts.push_back("--fmad=true");
-    else
-        opts.push_back("--fmad=false");
+    append_common_nvrtc_compile_options(
+        opts, use_ptx, arch, debug, optimization_level, verify_fp, fast_math, fuse_fp, lineinfo
+    );
 
     for (int i = 0; i < num_cuda_include_dirs; i++) {
         stored_options.push_back(std::string("--include-path=") + cuda_include_dirs[i]);
         opts.push_back(stored_options.back().c_str());
     }
 
-    opts.push_back("--device-as-default-execution-space");
-    opts.push_back("--extra-device-vectorization");
-    opts.push_back("--restrict");
-    opts.push_back("--diag-suppress=177,550");  // "was declared but never referenced", "was set but never used"
-
-    if (num_ltoirs > 0) {
+    if (num_ltoirs > 0 || use_ltoir) {
         opts.push_back("-dlto");
         opts.push_back("--relocatable-device-code=true");
     }
@@ -5696,7 +6195,13 @@ size_t wp_cuda_compile_program(
     nvrtcResult (*get_output_size)(nvrtcProgram, size_t*);
     nvrtcResult (*get_output_data)(nvrtcProgram, char*);
     const char* output_mode;
-    if (num_ltoirs > 0) {
+    if (use_ltoir) {
+        // Raw LTOIR artifact (e.g. a link object for an external device linker
+        // such as tileiras); plain NVRTC, no nvJitLink step.
+        get_output_size = nvrtcGetLTOIRSize;
+        get_output_data = nvrtcGetLTOIR;
+        output_mode = "wb";
+    } else if (num_ltoirs > 0) {
 #if WP_ENABLE_MATHDX
         get_output_size = nvrtcGetLTOIRSize;
         get_output_data = nvrtcGetLTOIR;
@@ -5732,7 +6237,6 @@ size_t wp_cuda_compile_program(
                     );
                     return size_t(-1);
                 }
-                nvJitLinkHandle handle = nullptr;
                 std::vector<const char*> lopts = { "-dlto", arch_opt_lto };
                 if (use_ptx) {
                     lopts.push_back("-ptx");
@@ -5743,75 +6247,71 @@ size_t wp_cuda_compile_program(
                         printf("%s\n", o);
                     }
                 }
-                if (!check_nvjitlink(handle, nvJitLinkCreate(&handle, lopts.size(), lopts.data()))) {
-                    res = nvrtcResult(-1);
-                }
-                // Links
                 if (std::getenv("WARP_DUMP_LTOIR")) {
                     write_file(output.data(), output.size(), "nvrtc_output.ltoir", "wb");
-                }
-                if (!check_nvjitlink(
-                        handle,
-                        nvJitLinkAddData(handle, NVJITLINK_INPUT_LTOIR, output.data(), output.size(), "nvrtc_output")
-                    ))  // NVRTC business
-                {
-                    res = nvrtcResult(-1);
-                }
-                for (size_t ltoidx = 0; ltoidx < num_ltoirs; ltoidx++) {
-                    nvJitLinkInputType input_type = static_cast<nvJitLinkInputType>(ltoir_input_types[ltoidx]);
-                    const char* ext = ".unknown";
-                    switch (input_type) {
-                    case NVJITLINK_INPUT_CUBIN:
-                        ext = ".cubin";
-                        break;
-                    case NVJITLINK_INPUT_LTOIR:
-                        ext = ".ltoir";
-                        break;
-                    case NVJITLINK_INPUT_FATBIN:
-                        ext = ".fatbin";
-                        break;
-                    default:
-                        break;
-                    }
-                    if (std::getenv("WARP_DUMP_LTOIR")) {
+                    for (size_t ltoidx = 0; ltoidx < num_ltoirs; ltoidx++) {
+                        const char* ext = ".unknown";
+                        switch (static_cast<nvJitLinkInputType>(ltoir_input_types[ltoidx])) {
+                        case NVJITLINK_INPUT_CUBIN:
+                            ext = ".cubin";
+                            break;
+                        case NVJITLINK_INPUT_LTOIR:
+                            ext = ".ltoir";
+                            break;
+                        case NVJITLINK_INPUT_FATBIN:
+                            ext = ".fatbin";
+                            break;
+                        default:
+                            break;
+                        }
                         write_file(
                             ltoirs[ltoidx], ltoir_sizes[ltoidx],
                             std::string("lto_online_") + std::to_string(ltoidx) + ext, "wb"
                         );
                     }
-                    if (!check_nvjitlink(
-                            handle,
-                            nvJitLinkAddData(handle, input_type, ltoirs[ltoidx], ltoir_sizes[ltoidx], "lto_online")
-                        ))  // External LTOIR
-                    {
-                        res = nvrtcResult(-1);
-                    }
                 }
-                if (!check_nvjitlink(handle, nvJitLinkComplete(handle))) {
+
+                // nvJitLink's default optimizing link can fail on device-debug
+                // LTO-IR for targets older than sm_100 with "Symbol name with
+                // unsupported characters" (GH-2249). Linking without
+                // optimization works but is much slower, so only fall back
+                // to it after a failure. The retry passes -g with -O0 so that
+                // nvJitLink generates debug information for the linked code
+                // instead of relying on what the -G input carries.
+                const bool retry_without_optimization = nvrtc_device_debug(debug);
+                nvJitLinkResult link_result = link_ltoirs(
+                    output, lopts, use_ptx, num_ltoirs, ltoirs, ltoir_sizes, ltoir_input_types,
+                    retry_without_optimization && !print_debug
+                );
+                if (retry_without_optimization && link_result == NVJITLINK_ERROR_NVVM_COMPILE) {
+                    fprintf(
+                        stderr,
+                        "Warp warning: nvJitLink failed to link device-debug code, retrying without "
+                        "optimization (-O0). This can take several minutes for large modules.\n"
+                    );
+                    lopts.push_back("-g");
+                    lopts.push_back("-O0");
+                    if (print_debug) {
+                        printf("nvJitLink retry options:\n");
+                        for (auto o : lopts) {
+                            printf("%s\n", o);
+                        }
+                    }
+                    link_result = link_ltoirs(
+                        output, lopts, use_ptx, num_ltoirs, ltoirs, ltoir_sizes, ltoir_input_types, false
+                    );
+                }
+                if (link_result != NVJITLINK_SUCCESS) {
                     res = nvrtcResult(-1);
-                } else {
-                    if (use_ptx) {
-                        size_t ptx_size = 0;
-                        check_nvjitlink(handle, nvJitLinkGetLinkedPtxSize(handle, &ptx_size));
-                        std::vector<char> ptx(ptx_size);
-                        check_nvjitlink(handle, nvJitLinkGetLinkedPtx(handle, ptx.data()));
-                        output = ptx;
-                    } else {
-                        size_t cubin_size = 0;
-                        check_nvjitlink(handle, nvJitLinkGetLinkedCubinSize(handle, &cubin_size));
-                        std::vector<char> cubin(cubin_size);
-                        check_nvjitlink(handle, nvJitLinkGetLinkedCubin(handle, cubin.data()));
-                        output = cubin;
-                    }
                 }
-                check_nvjitlink(handle, nvJitLinkDestroy(&handle));
 #else
                 fprintf(stderr, "Warp error: num_ltoirs > 0 but Warp was not built with MathDx support\n");
                 return size_t(-1);
 #endif
             }
 
-            if (!write_file(output.data(), output.size(), output_path, output_mode)) {
+            const size_t write_size = use_ptx ? ptx_size_without_nul(output.data(), output.size()) : output.size();
+            if (!write_file(output.data(), write_size, output_path, output_mode)) {
                 res = nvrtcResult(-1);
             }
         }
@@ -5940,7 +6440,12 @@ bool wp_cuda_compile_dot(
     int num_threads,
     int lda,
     int ldb,
-    int ldc
+    int ldc,
+    int alignment_A,
+    int alignment_B,
+    int alignment_C,
+    int enable_static_block_dim,
+    int suppress_errors
 )
 {
 
@@ -5991,10 +6496,31 @@ bool wp_cuda_compile_dot(
         ));
     }
 
+    // any non-positive value leaves cuBLASDx at its default (each value type's natural alignment)
+    if (alignment_A > 0 && alignment_B > 0 && alignment_C > 0) {
+        std::array<long long int, 3> align = { alignment_A, alignment_B, alignment_C };
+        CHECK_CUBLASDX(
+            cublasdxSetOperatorInt64s(h, cublasdxOperatorType::CUBLASDX_OPERATOR_ALIGNMENT, align.size(), align.data())
+        );
+    }
+
+    if (enable_static_block_dim) {
+        CHECK_CUBLASDX(cublasdxSetOperatorInt64(h, cublasdxOperatorType::CUBLASDX_OPERATOR_STATIC_BLOCK_DIM, 1));
+    }
+
     CHECK_CUBLASDX(cublasdxSetOptionStr(h, commondxOption::COMMONDX_OPTION_SYMBOL_NAME, symbol_name));
 
+    // generating the LTO is where cuBLASDx compiles the GEMM; a rejected configuration is
+    // expected when the caller probes an alignment it can fall back from, so do not report it then
     size_t lto_size = 0;
-    CHECK_CUBLASDX(cublasdxGetLTOIRSize(h, &lto_size));
+    commondxStatusType lto_status = cublasdxGetLTOIRSize(h, &lto_size);
+    if (lto_status != commondxStatusType::COMMONDX_SUCCESS) {
+        if (!suppress_errors) {
+            check_cublasdx(lto_status);
+        }
+        cublasdxDestroyDescriptor(h);
+        return false;
+    }
 
     std::vector<char> lto(lto_size);
     CHECK_CUBLASDX(cublasdxGetLTOIR(h, lto.size(), lto.data()));
@@ -6077,9 +6603,11 @@ bool wp_cuda_compile_solver(
     CHECK_CUSOLVER(cusolverdxSetOperatorInt64s(
         h, cusolverdxOperatorType::CUSOLVERDX_OPERATOR_ARRANGEMENT, arrangement.size(), arrangement.data()
     ));
-    CHECK_CUSOLVER(cusolverdxSetOperatorInt64(
-        h, cusolverdxOperatorType::CUSOLVERDX_OPERATOR_FILL_MODE, (cusolverdxFillMode)fill_mode
-    ));
+    if (fill_mode >= 0) {
+        CHECK_CUSOLVER(cusolverdxSetOperatorInt64(
+            h, cusolverdxOperatorType::CUSOLVERDX_OPERATOR_FILL_MODE, (cusolverdxFillMode)fill_mode
+        ));
+    }
     CHECK_CUSOLVER(
         cusolverdxSetOperatorInt64(h, cusolverdxOperatorType::CUSOLVERDX_OPERATOR_SM, (long long)(arch * 10))
     );
@@ -6114,46 +6642,312 @@ bool wp_cuda_compile_solver(
 
 #endif
 
-void* wp_cuda_load_module(void* context, const char* path)
+#if !defined(__HIP_PLATFORM_AMD__)
+static const char* apic_nvptx_error_string(nvPTXCompileResult result)
+{
+    switch (result) {
+    case NVPTXCOMPILE_SUCCESS:
+        return "success";
+    case NVPTXCOMPILE_ERROR_INVALID_COMPILER_HANDLE:
+        return "invalid compiler handle";
+    case NVPTXCOMPILE_ERROR_INVALID_INPUT:
+        return "invalid input";
+    case NVPTXCOMPILE_ERROR_COMPILATION_FAILURE:
+        return "compilation failure";
+    case NVPTXCOMPILE_ERROR_INTERNAL:
+        return "internal error";
+    case NVPTXCOMPILE_ERROR_OUT_OF_MEMORY:
+        return "out of memory";
+    case NVPTXCOMPILE_ERROR_COMPILER_INVOCATION_INCOMPLETE:
+        return "incomplete compiler invocation";
+    case NVPTXCOMPILE_ERROR_UNSUPPORTED_PTX_VERSION:
+        return "unsupported PTX version";
+    default:
+        return "unknown error";
+    }
+}
+#endif  // !defined(__HIP_PLATFORM_AMD__)
+
+static std::string apic_cuda_error_string(CUresult result)
+{
+    const char* name = nullptr;
+    const char* description = nullptr;
+    cuGetErrorName_f(result, &name);
+    cuGetErrorString_f(result, &description);
+    std::string message = name ? name : "CUDA_ERROR_UNKNOWN";
+    if (description) {
+        message += ": ";
+        message += description;
+    }
+    return message;
+}
+
+// Load PTX or CUBIN bytes without printing. APIC uses this primitive to try
+// packaged and cached candidates before reporting one combined diagnostic.
+#if defined(__HIP_PLATFORM_AMD__)
+// apic_internal.h declares APICModule::cuda_module as void* when __CUDACC__ is not defined, which is the case
+// under hipcc; the loader takes that type so the call sites compile unchanged.
+typedef void* APICCudaModuleHandle;
+#else
+typedef CUmodule APICCudaModuleHandle;
+#endif
+
+static bool apic_cuda_load_module_data(
+    void* context,
+    const uint8_t* data,
+    size_t size,
+    bool load_ptx,
+    APICCudaModuleHandle* module,
+    std::string& diagnostic
+)
+{
+    if (!data || size == 0 || !module) {
+        diagnostic = "module data is empty";
+        return false;
+    }
+
+    ContextGuard guard(context);
+    *module = nullptr;
+
+#if defined(__HIP_PLATFORM_AMD__)
+    // HIP loads code objects only; a PTX module recorded on a CUDA host cannot be loaded here.
+    if (load_ptx) {
+        diagnostic = "PTX modules cannot be loaded on HIP";
+        return false;
+    }
+    CUresult result = cuModuleLoadDataEx_f(reinterpret_cast<CUmodule*>(module), data, 0, nullptr, nullptr);
+    if (result != CUDA_SUCCESS) {
+        diagnostic = apic_cuda_error_string(result);
+        return false;
+    }
+    return true;
+#else
+    std::vector<uint8_t> terminated_input;
+    const void* input = data;
+    size_t input_size = size;
+    if (load_ptx && data[size - 1] != 0) {
+        terminated_input.assign(data, data + size);
+        terminated_input.push_back(0);
+        input = terminated_input.data();
+        input_size = terminated_input.size();
+    }
+
+    if (load_ptx) {
+        int driver_cuda_version = 0;
+        CUresult driver_version_result = cuDriverGetVersion_f(&driver_cuda_version);
+        if (driver_version_result == CUDA_SUCCESS && driver_cuda_version >= CUDA_VERSION) {
+            CUjit_option options[2];
+            void* option_values[2];
+            char error_log[8192] = "";
+            options[0] = CU_JIT_ERROR_LOG_BUFFER;
+            option_values[0] = error_log;
+            options[1] = CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES;
+            option_values[1] = reinterpret_cast<void*>(sizeof(error_log));
+            CUresult result = cuModuleLoadDataEx_f(module, input, 2, options, option_values);
+            if (result != CUDA_SUCCESS) {
+                diagnostic = apic_cuda_error_string(result);
+                if (error_log[0]) {
+                    diagnostic += "\n";
+                    diagnostic += error_log;
+                }
+                return false;
+            }
+            return true;
+        }
+
+        ContextInfo* context_info = get_context_info(static_cast<CUcontext>(context));
+        if (!context_info || !context_info->device_info) {
+            diagnostic = "could not determine the CUDA device architecture";
+            return false;
+        }
+
+        char arch_option[64];
+        snprintf(arch_option, sizeof(arch_option), "--gpu-name=sm_%d", context_info->device_info->arch);
+        const char* compiler_options[] = { arch_option };
+        nvPTXCompilerHandle compiler = nullptr;
+        nvPTXCompileResult result = nvPTXCompilerCreate(&compiler, input_size, reinterpret_cast<const char*>(input));
+        if (result == NVPTXCOMPILE_SUCCESS) {
+            result = nvPTXCompilerCompile(compiler, 1, compiler_options);
+        }
+        if (result != NVPTXCOMPILE_SUCCESS) {
+            diagnostic = std::string("nvPTXCompiler: ") + apic_nvptx_error_string(result);
+            if (compiler) {
+                size_t log_size = 0;
+                if (nvPTXCompilerGetErrorLogSize(compiler, &log_size) == NVPTXCOMPILE_SUCCESS && log_size > 1) {
+                    std::vector<char> log(log_size);
+                    if (nvPTXCompilerGetErrorLog(compiler, log.data()) == NVPTXCOMPILE_SUCCESS) {
+                        diagnostic += "\n";
+                        diagnostic += log.data();
+                    }
+                }
+                nvPTXCompilerDestroy(&compiler);
+            }
+            return false;
+        }
+
+        size_t cubin_size = 0;
+        result = nvPTXCompilerGetCompiledProgramSize(compiler, &cubin_size);
+        std::vector<uint8_t> cubin(cubin_size);
+        if (result == NVPTXCOMPILE_SUCCESS) {
+            result = nvPTXCompilerGetCompiledProgram(compiler, reinterpret_cast<char*>(cubin.data()));
+        }
+        nvPTXCompilerDestroy(&compiler);
+        if (result != NVPTXCOMPILE_SUCCESS) {
+            diagnostic = std::string("nvPTXCompiler output: ") + apic_nvptx_error_string(result);
+            return false;
+        }
+
+        CUresult load_result = cuModuleLoadDataEx_f(module, cubin.data(), 0, nullptr, nullptr);
+        if (load_result != CUDA_SUCCESS) {
+            diagnostic = apic_cuda_error_string(load_result);
+            return false;
+        }
+        return true;
+    }
+
+    CUresult result = cuModuleLoadDataEx_f(module, input, 0, nullptr, nullptr);
+    if (result != CUDA_SUCCESS) {
+        diagnostic = apic_cuda_error_string(result);
+        return false;
+    }
+    return true;
+#endif  // defined(__HIP_PLATFORM_AMD__)
+}
+
+// Compile generated Warp CUDA source to memory with the semantic options
+// captured in the .wrp. External includes, link inputs, PCH, and tracing are
+// intentionally excluded from the portable fallback contract.
+static bool apic_cuda_compile_program_to_memory(
+    const std::string& cuda_source,
+    const char* program_name,
+    int arch,
+    const char* arch_suffix,
+    const char* include_dir,
+    bool use_ptx,
+    const APICCudaCompileRecipe& recipe,
+    std::vector<uint8_t>& output,
+    std::string& diagnostic
+)
+{
+    if (!include_dir || !include_dir[0]) {
+        diagnostic = "the Warp native include directory was not provided";
+        return false;
+    }
+    if (strlen(include_dir) > 4096) {
+        diagnostic = "the Warp native include path is too long";
+        return false;
+    }
+
+#if defined(__HIP_PLATFORM_AMD__)
+    // HIP has no PTX and no sm_ numbering: compile a code object for the current device's gfx target with
+    // the options every HIP module compile uses.
+    (void)arch;
+    (void)arch_suffix;
+    (void)use_ptx;
+    ContextInfo* context_info = get_context_info(get_current_context());
+    if (!context_info || !context_info->device_info || !context_info->device_info->arch_str[0]) {
+        diagnostic = "could not determine the HIP device architecture";
+        return false;
+    }
+    std::vector<std::string> stored_options;
+    stored_options.push_back(std::string("--gpu-architecture=") + context_info->device_info->arch_str);
+    stored_options.push_back(std::string("-I") + include_dir);
+    append_hiprtc_system_include_options(stored_options);
+    append_hiprtc_compile_options(
+        stored_options, recipe.debug, recipe.optimization_level, recipe.verify_fp, recipe.fast_math, recipe.fuse_fp,
+        recipe.lineinfo
+    );
+    std::vector<const char*> options;
+    for (const std::string& option : stored_options)
+        options.push_back(option.c_str());
+#else
+    std::string arch_option = std::string("--gpu-architecture=") + (use_ptx ? "compute_" : "sm_") + std::to_string(arch)
+        + (arch_suffix ? arch_suffix : "");
+    std::string include_option = std::string("--include-path=") + include_dir;
+    std::vector<std::string> stored_options = { arch_option, include_option };
+    std::vector<const char*> options;
+    options.push_back(stored_options[0].c_str());
+    options.push_back(stored_options[1].c_str());
+    append_common_nvrtc_compile_options(
+        options, use_ptx, arch, recipe.debug, recipe.optimization_level, recipe.verify_fp, recipe.fast_math,
+        recipe.fuse_fp, recipe.lineinfo
+    );
+#endif  // defined(__HIP_PLATFORM_AMD__)
+
+    nvrtcProgram program = nullptr;
+    nvrtcResult result = nvrtcCreateProgram(
+        &program, cuda_source.c_str(), program_name ? program_name : "apic_module.cu", 0, nullptr, nullptr
+    );
+    if (result == NVRTC_SUCCESS) {
+        result = nvrtcCompileProgram(program, static_cast<int>(options.size()), options.data());
+    }
+    if (result != NVRTC_SUCCESS) {
+        diagnostic = std::string("NVRTC: ") + nvrtcGetErrorString(result);
+        if (program) {
+            size_t log_size = 0;
+            if (nvrtcGetProgramLogSize(program, &log_size) == NVRTC_SUCCESS && log_size > 1) {
+                std::vector<char> log(log_size);
+                if (nvrtcGetProgramLog(program, log.data()) == NVRTC_SUCCESS) {
+                    diagnostic += "\n";
+                    diagnostic += log.data();
+                }
+            }
+            nvrtcDestroyProgram(&program);
+        }
+        return false;
+    }
+
+    size_t output_size = 0;
+#if defined(__HIP_PLATFORM_AMD__)
+    // the code object (nvrtcGetPTX maps to hiprtcGetCode)
+    result = nvrtcGetPTXSize(program, &output_size);
+    if (result == NVRTC_SUCCESS) {
+        output.resize(output_size);
+        result = nvrtcGetPTX(program, reinterpret_cast<char*>(output.data()));
+    }
+#else
+    result = use_ptx ? nvrtcGetPTXSize(program, &output_size) : nvrtcGetCUBINSize(program, &output_size);
+    if (result == NVRTC_SUCCESS) {
+        output.resize(output_size);
+        result = use_ptx ? nvrtcGetPTX(program, reinterpret_cast<char*>(output.data()))
+                         : nvrtcGetCUBIN(program, reinterpret_cast<char*>(output.data()));
+    }
+#endif  // defined(__HIP_PLATFORM_AMD__)
+    nvrtcDestroyProgram(&program);
+    if (result != NVRTC_SUCCESS) {
+        output.clear();
+        diagnostic = std::string("NVRTC output: ") + nvrtcGetErrorString(result);
+        return false;
+    }
+    if (use_ptx) {
+        // The output is published to the guest cache as a .ptx file.
+        output.resize(ptx_size_without_nul(reinterpret_cast<const char*>(output.data()), output.size()));
+    }
+    return true;
+}
+
+// Whether a module binary's path or recorded filename names a PTX module. The
+// file extension decides, matching how Warp names its compiled modules.
+static bool cuda_module_path_is_ptx(const char* path)
+{
+    const char* ext = strrchr(path, '.');
+    return ext && strcmp(ext + 1, "ptx") == 0;
+}
+
+// Load a CUDA module from an in-memory image. A PTX image must end with a NUL
+// byte, which `size` includes. The driver copies the image, so it only needs
+// to stay valid for the call.
+static void* cuda_load_module_image(void* context, const char* image, size_t size, bool is_ptx)
 {
     ContextGuard guard(context);
-
-    // use file extension to determine whether to load PTX or CUBIN
-    const char* input_ext = strrchr(path, '.');
-    bool load_ptx = input_ext && strcmp(input_ext + 1, "ptx") == 0;
-
-    std::vector<char> input;
-
-    FILE* file = fopen(path, "rb");
-    if (file) {
-        fseek(file, 0, SEEK_END);
-        size_t length = ftell(file);
-        fseek(file, 0, SEEK_SET);
-
-        input.resize(length + 1);
-        if (fread(input.data(), 1, length, file) != length) {
-            fprintf(stderr, "Warp error: Failed to read input file '%s'\n", path);
-            fclose(file);
-            return NULL;
-        }
-        fclose(file);
-
-        input[length] = '\0';
-    } else {
-        fprintf(stderr, "Warp error: Failed to open input file '%s'\n", path);
-        return NULL;
-    }
 
     int driver_cuda_version = 0;
     CUmodule module = NULL;
 
-    if (load_ptx) {
+    if (is_ptx) {
 #if defined(__HIP_PLATFORM_AMD__)
-        if (!check_cu(cuModuleLoadDataEx_f(&module, input.data(), 0, NULL, NULL))) {
-            fprintf(
-                stderr,
-                "Warp error: Failed to load HIP code object from '%s'. PTX is not supported on HIP; use HSACO.\n", path
-            );
+        if (!check_cu(cuModuleLoadDataEx_f(&module, image, 0, NULL, NULL))) {
+            fprintf(stderr, "Warp error: Failed to load HIP code object. PTX is not supported on HIP; use HSACO.\n");
             return NULL;
         }
 #else
@@ -6172,7 +6966,7 @@ void* wp_cuda_load_module(void* context, const char* path)
             options[1] = CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES;
             option_vals[1] = (void*)(size_t)log_size;
 
-            if (!check_cu(cuModuleLoadDataEx_f(&module, input.data(), 2, options, option_vals))) {
+            if (!check_cu(cuModuleLoadDataEx_f(&module, image, 2, options, option_vals))) {
                 fprintf(stderr, "Warp error: Loading PTX module failed\n");
                 // print error log if not empty
                 if (*error_log)
@@ -6196,7 +6990,7 @@ void* wp_cuda_load_module(void* context, const char* path)
             const char* compiler_options[] = { arch_opt };
 
             nvPTXCompilerHandle compiler = NULL;
-            if (!check_nvptx(nvPTXCompilerCreate(&compiler, input.size(), input.data())))
+            if (!check_nvptx(nvPTXCompilerCreate(&compiler, size, image)))
                 return NULL;
 
             if (!check_nvptx(nvPTXCompilerCompile(
@@ -6222,7 +7016,7 @@ void* wp_cuda_load_module(void* context, const char* path)
 #endif
     } else {
         // load CUBIN
-        if (!check_cu(cuModuleLoadDataEx_f(&module, input.data(), 0, NULL, NULL))) {
+        if (!check_cu(cuModuleLoadDataEx_f(&module, image, 0, NULL, NULL))) {
             fprintf(stderr, "Warp CUDA error: Loading module failed\n");
             return NULL;
         }
@@ -6231,19 +7025,36 @@ void* wp_cuda_load_module(void* context, const char* path)
     return module;
 }
 
+void* wp_cuda_load_module(void* context, const char* path)
+{
+    std::vector<char> input;
+
+    FILE* file = fopen(path, "rb");
+    if (file) {
+        fseek(file, 0, SEEK_END);
+        size_t length = ftell(file);
+        fseek(file, 0, SEEK_SET);
+
+        input.resize(length + 1);
+        if (fread(input.data(), 1, length, file) != length) {
+            fprintf(stderr, "Warp error: Failed to read input file '%s'\n", path);
+            fclose(file);
+            return NULL;
+        }
+        fclose(file);
+
+        input[length] = '\0';
+    } else {
+        fprintf(stderr, "Warp error: Failed to open input file '%s'\n", path);
+        return NULL;
+    }
+
+    return cuda_load_module_image(context, input.data(), input.size(), cuda_module_path_is_ptx(path));
+}
+
 void wp_cuda_unload_module(void* context, void* module)
 {
-    // ensure there are no graph captures in progress
-    if (g_captures.empty()) {
-        ContextGuard guard(context);
-        check_cu(cuModuleUnload_f((CUmodule)module));
-    } else {
-        // defer until graph capture completes
-        ModuleInfo module_info;
-        module_info.context = context ? context : get_current_context();
-        module_info.module = module;
-        g_deferred_module_list.push_back(module_info);
-    }
+    release_or_defer(ReleaseKind::Module, context, (uint64_t)module);
 }
 
 
@@ -6270,18 +7081,19 @@ bool wp_cuda_configure_kernel_shared_memory(void* kernel, int size)
     // all this function must do: reject requests the device cannot satisfy,
     // matching the driver rejection CUDA produces.
     int static_smem_bytes = 0;
-    if (hipFuncGetAttribute(&static_smem_bytes, HIP_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, (hipFunction_t)kernel)
-        != hipSuccess)
+    if (!hip_call_ok(
+            hipFuncGetAttribute(&static_smem_bytes, HIP_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, (hipFunction_t)kernel)
+        ))
         return false;
 
     int device = -1;
-    if (hipGetDevice(&device) != hipSuccess)
+    if (!hip_call_ok(hipGetDevice(&device)))
         return false;
 
     // Same attribute the device's max_shared_memory_per_block is populated
     // from, so this check and the Python-side shortfall clause agree.
     int max_smem_bytes = 0;
-    if (hipDeviceGetAttribute(&max_smem_bytes, hipDeviceAttributeSharedMemPerBlockOptin, device) != hipSuccess)
+    if (!hip_call_ok(hipDeviceGetAttribute(&max_smem_bytes, hipDeviceAttributeSharedMemPerBlockOptin, device)))
         return false;
 
     return requested_smem_bytes <= max_smem_bytes - static_smem_bytes;
@@ -6310,7 +7122,7 @@ static int get_cuda_kernel_attribute(void* context, void* kernel, int attribute)
     // CUfunction_attribute resolves to a different type than it does in this HIP
     // translation unit, so a call from here compiles but does not link.
     int value = 0;
-    if (hipFuncGetAttribute(&value, (hipFunction_attribute)attribute, (hipFunction_t)kernel) != hipSuccess)
+    if (!hip_call_ok(hipFuncGetAttribute(&value, (hipFunction_attribute)attribute, (hipFunction_t)kernel)))
         return -1;
 #else
     int value = 0;
@@ -6397,10 +7209,10 @@ int wp_cuda_get_max_cluster_dim(void* context, void* kernel, int block_dim, int 
     // Descending probe via cuOccupancyMaxActiveClusters: return the largest
     // cluster_dim the driver reports as launchable. For plain kernels this
     // reveals the device's true cluster limit (8 on integrated Hopper+ SoCs
-    // like Thor sm_101 and DGX Spark sm_121, up to 16 on Hopper/Blackwell
-    // desktop parts). For kernels with __cluster_dims__ baked in, the driver
-    // only accepts the declared size, so we get the declared value back (or
-    // 1 if the device can't support it).
+    // like Thor sm_110, formerly sm_101, and DGX Spark sm_121, up to 16 on
+    // discrete Hopper/Blackwell GPUs). For kernels with __cluster_dims__
+    // baked in, the driver only accepts the declared size, so we get the
+    // declared value back (or 1 if the device can't support it).
     CUlaunchAttribute cluster_attr = {};
     cluster_attr.id = CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION;
     cluster_attr.value.clusterDim.y = 1;
@@ -6620,10 +7432,10 @@ size_t wp_cuda_launch_kernel(
             if (ndim > APIC_LAUNCH_MAX_DIMS)
                 ndim = APIC_LAUNCH_MAX_DIMS;
 
-            int shape[APIC_LAUNCH_MAX_DIMS] = {};
+            uint32_t shape[APIC_LAUNCH_MAX_DIMS] = {};
             uint64_t launch_size = dim;
             if (args && args[0]) {
-                const int* bounds_shape = static_cast<const int*>(args[0]);
+                const uint32_t* bounds_shape = static_cast<const uint32_t*>(args[0]);
                 for (int d = 0; d < ndim; d++)
                     shape[d] = bounds_shape[d];
 
@@ -6631,7 +7443,7 @@ size_t wp_cuda_launch_kernel(
                 const uint8_t* bounds_bytes = static_cast<const uint8_t*>(args[0]);
                 launch_size = *reinterpret_cast<const size_t*>(bounds_bytes + size_offset);
             } else {
-                shape[0] = (int)dim;
+                shape[0] = static_cast<uint32_t>(dim);
             }
 
             apic_record_kernel_launch(
@@ -6670,8 +7482,9 @@ bool wp_cuda_get_suggested_block_size(
     // translation unit, so a call from here compiles but does not link. Every
     // other use of that wrapper sits in a CUDA-only branch, which is why this is
     // the first place it bites.
-    if (hipFuncGetAttribute(&max_threads_per_block, HIP_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, (hipFunction_t)kernel)
-            == hipSuccess
+    if (hip_call_ok(
+            hipFuncGetAttribute(&max_threads_per_block, HIP_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, (hipFunction_t)kernel)
+        )
         && max_threads_per_block > 0) {
         block_size_limit = max_threads_per_block;
     }

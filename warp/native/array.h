@@ -286,6 +286,36 @@ template <typename T> inline CUDA_CALLABLE array_t<T> add(const array_t<T>& a, c
 }
 
 
+// Shape returned by the in-kernel `wp.zeros()` and `wp.empty()` builtins. Assigning it
+// to a declared fixedarray_t sets that array's shape in place, and zero-fills its own
+// storage when `Zero` is true, instead of building a temporary and copying it.
+template <int Size, typename T, bool Zero> struct fixedarray_init_t {
+    // Not default-constructible, so `adj = {}` on a fixedarray stays unambiguous.
+    CUDA_CALLABLE explicit fixedarray_init_t(int dim0, int dim1, int dim2, int dim3)
+        : dims { dim0, dim1, dim2, dim3 }
+    {
+    }
+
+    int dims[ARRAY_MAX_DIMS];
+};
+
+template <int Size, typename T>
+CUDA_CALLABLE inline fixedarray_init_t<Size, T, true>
+fixedarray_zeros(int dim0, int dim1 = 0, int dim2 = 0, int dim3 = 0)
+{
+    return fixedarray_init_t<Size, T, true>(dim0, dim1, dim2, dim3);
+}
+
+template <int Size, typename T>
+CUDA_CALLABLE inline fixedarray_init_t<Size, T, false>
+fixedarray_empty(int dim0, int dim1 = 0, int dim2 = 0, int dim3 = 0)
+{
+    return fixedarray_init_t<Size, T, false>(dim0, dim1, dim2, dim3);
+}
+
+// Constructor tag that leaves storage uninitialized.
+struct no_init_t { };
+
 // Stack‑allocated counterpart to `array_t<T>`.
 // Useful for small buffers that have their shape known at compile-time,
 // and that gain from having array semantics instead of vectors.
@@ -300,32 +330,31 @@ template <int Size, typename T> struct fixedarray_t : array_t<T> {
     {
     }
 
-    CUDA_CALLABLE fixedarray_t(int dim0, T* grad = nullptr)
-        : Base(storage, dim0, grad)
-        , storage()
+    // For primal declarations in generated code, which always assign before use,
+    // so zero-filling here would double the cost of the zero-fill in `wp.zeros()`.
+    CUDA_CALLABLE explicit fixedarray_t(no_init_t)
+        : Base(storage, Size)
     {
-        assert(Size == dim0);
     }
 
-    CUDA_CALLABLE fixedarray_t(int dim0, int dim1, T* grad = nullptr)
-        : Base(storage, dim0, dim1, grad)
-        , storage()
+    template <bool Zero> CUDA_CALLABLE fixedarray_t<Size, T>& operator=(const fixedarray_init_t<Size, T, Zero>& init)
     {
-        assert(Size == dim0 * dim1);
-    }
+        const int* d = init.dims;
+        if (d[1] == 0)
+            Base::operator=(Base(storage, d[0]));
+        else if (d[2] == 0)
+            Base::operator=(Base(storage, d[0], d[1]));
+        else if (d[3] == 0)
+            Base::operator=(Base(storage, d[0], d[1], d[2]));
+        else
+            Base::operator=(Base(storage, d[0], d[1], d[2], d[3]));
 
-    CUDA_CALLABLE fixedarray_t(int dim0, int dim1, int dim2, T* grad = nullptr)
-        : Base(storage, dim0, dim1, dim2, grad)
-        , storage()
-    {
-        assert(Size == dim0 * dim1 * dim2);
-    }
-
-    CUDA_CALLABLE fixedarray_t(int dim0, int dim1, int dim2, int dim3, T* grad = nullptr)
-        : Base(storage, dim0, dim1, dim2, dim3, grad)
-        , storage()
-    {
-        assert(Size == dim0 * dim1 * dim2 * dim3);
+        if constexpr (Zero) {
+            for (int i = 0; i < Size; ++i) {
+                storage[i] = T();
+            }
+        }
+        return *this;
     }
 
     CUDA_CALLABLE fixedarray_t<Size, T>& operator=(const fixedarray_t<Size, T>& other)
@@ -348,7 +377,11 @@ template <int Size, typename T> struct fixedarray_t : array_t<T> {
         return *this;
     }
 
-    T storage[Size];
+    // A union leaves the elements unconstructed, so declarations made with `no_init_t`
+    // don't zero element types that have a default constructor, such as vectors.
+    union {
+        T storage[Size];
+    };
 };
 
 
@@ -734,90 +767,6 @@ template <typename T> CUDA_CALLABLE inline T& index(const indexedarray_t<T>& iar
 }
 
 
-// Unlike the variadic slice overload, these default-construct their result.
-// See 7e5fb05b for the sm_89 NVCC miscompile behind that difference.
-template <typename T> CUDA_CALLABLE inline array_t<T> view(array_t<T>& src, int i)
-{
-    assert(src.ndim > 1);
-    assert(i >= -src.shape[0] && i < src.shape[0]);
-
-    if (i < 0) {
-        i += src.shape[0];
-    }
-
-    array_t<T> a;
-    size_t offset = byte_offset(src, i);
-    a.data = data_at_byte_offset(src, offset);
-    if (src.grad)
-        a.grad = grad_at_byte_offset(src, offset);
-    a.shape[0] = src.shape[1];
-    a.shape[1] = src.shape[2];
-    a.shape[2] = src.shape[3];
-    a.strides[0] = src.strides[1];
-    a.strides[1] = src.strides[2];
-    a.strides[2] = src.strides[3];
-    a.ndim = src.ndim - 1;
-
-    return a;
-}
-
-template <typename T> CUDA_CALLABLE inline array_t<T> view(array_t<T>& src, int i, int j)
-{
-    assert(src.ndim > 2);
-    assert(i >= -src.shape[0] && i < src.shape[0]);
-    assert(j >= -src.shape[1] && j < src.shape[1]);
-
-    if (i < 0) {
-        i += src.shape[0];
-    }
-    if (j < 0) {
-        j += src.shape[1];
-    }
-
-    array_t<T> a;
-    size_t offset = byte_offset(src, i, j);
-    a.data = data_at_byte_offset(src, offset);
-    if (src.grad)
-        a.grad = grad_at_byte_offset(src, offset);
-    a.shape[0] = src.shape[2];
-    a.shape[1] = src.shape[3];
-    a.strides[0] = src.strides[2];
-    a.strides[1] = src.strides[3];
-    a.ndim = src.ndim - 2;
-
-    return a;
-}
-
-template <typename T> CUDA_CALLABLE inline array_t<T> view(array_t<T>& src, int i, int j, int k)
-{
-    assert(src.ndim > 3);
-    assert(i >= -src.shape[0] && i < src.shape[0]);
-    assert(j >= -src.shape[1] && j < src.shape[1]);
-    assert(k >= -src.shape[2] && k < src.shape[2]);
-
-    if (i < 0) {
-        i += src.shape[0];
-    }
-    if (j < 0) {
-        j += src.shape[1];
-    }
-    if (k < 0) {
-        k += src.shape[2];
-    }
-
-    array_t<T> a;
-    size_t offset = byte_offset(src, i, j, k);
-    a.data = data_at_byte_offset(src, offset);
-    if (src.grad)
-        a.grad = grad_at_byte_offset(src, offset);
-    a.shape[0] = src.shape[3];
-    a.strides[0] = src.strides[3];
-    a.ndim = src.ndim - 3;
-
-    return a;
-}
-
-
 CUDA_CALLABLE inline slice_t view_arg_as_slice(int index) { return { index, index, 1 }; }
 
 CUDA_CALLABLE inline slice_t view_arg_as_slice(const slice_t& slice) { return slice; }
@@ -828,7 +777,8 @@ CUDA_CALLABLE inline bool view_arg_is_slice(const slice_t&) { return true; }
 
 
 template <typename T, size_t... Idxs>
-CUDA_CALLABLE inline size_t byte_offset_helper(array_t<T>& src, const slice_t (&slices)[sizeof...(Idxs)], index_sequence<Idxs...>)
+inline CUDA_CALLABLE size_t
+byte_offset_helper(array_t<T>& src, const slice_t (&slices)[sizeof...(Idxs)], index_sequence<Idxs...>)
 {
     return byte_offset(src, slices[Idxs].start...);
 }
@@ -1067,6 +1017,47 @@ inline CUDA_CALLABLE T atomic_sub(const A<T>& buf, int i, int j, int k, int l, T
     return atomic_add(&index(buf, i, j, k, l), -value);
 }
 
+// SlotType is the value type of the referenced component returned by access(),
+// such as a scalar vector component or a matrix row.
+template <typename T, typename SlotType, typename Accessor, typename... Ints>
+inline CUDA_CALLABLE SlotType
+array_atomic_add_slot(const array_t<T>& buf, SlotType value, Accessor access, Ints... indices)
+{
+    SlotType old = atomic_add(&access(index(buf, indices...)), value);
+    FP_VERIFY_FWD(old + value)
+    return old;
+}
+
+template <typename T, typename SlotType, typename Accessor, typename... Ints>
+inline CUDA_CALLABLE SlotType
+array_atomic_sub_slot(const array_t<T>& buf, SlotType value, Accessor access, Ints... indices)
+{
+    SlotType old = atomic_add(&access(index(buf, indices...)), -value);
+    FP_VERIFY_FWD(old - value)
+    return old;
+}
+
+template <typename T, typename SlotType, typename Accessor, typename... Ints>
+inline CUDA_CALLABLE SlotType
+array_atomic_and_slot(const array_t<T>& buf, SlotType value, Accessor access, Ints... indices)
+{
+    return atomic_and(&access(index(buf, indices...)), value);
+}
+
+template <typename T, typename SlotType, typename Accessor, typename... Ints>
+inline CUDA_CALLABLE SlotType
+array_atomic_or_slot(const array_t<T>& buf, SlotType value, Accessor access, Ints... indices)
+{
+    return atomic_or(&access(index(buf, indices...)), value);
+}
+
+template <typename T, typename SlotType, typename Accessor, typename... Ints>
+inline CUDA_CALLABLE SlotType
+array_atomic_xor_slot(const array_t<T>& buf, SlotType value, Accessor access, Ints... indices)
+{
+    return atomic_xor(&access(index(buf, indices...)), value);
+}
+
 template <template <typename> class A, typename T> inline CUDA_CALLABLE T atomic_min(const A<T>& buf, int i, T value)
 {
     return atomic_min(&index(buf, i), value);
@@ -1226,33 +1217,154 @@ inline CUDA_CALLABLE T* address(const A<T>& buf, int i, int j, int k, int l)
     return &index(buf, i, j, k, l);  // cppcheck-suppress returnDanglingLifetime
 }
 
+#if defined(__CUDA_ARCH__) && !defined(WP_NO_WIDE_ARRAY_ACCESS)
+template <size_t W> struct wide_word;
+template <> struct alignas(16) wide_word<16> {
+    uint32_t x, y, z, w;
+};
+template <> struct alignas(8) wide_word<8> {
+    uint32_t x, y;
+};
+
+// Largest power of two that divides sizeof(T), up to 16 bytes.
+template <typename T> CUDA_CALLABLE constexpr size_t element_access_width()
+{
+    return (sizeof(T) & (~sizeof(T) + 1)) < 16 ? (sizeof(T) & (~sizeof(T) + 1)) : 16;
+}
+#endif
+
+// Warp's vector, matrix and quaternion types are only aligned to their scalar type, so array elements
+// are loaded and stored as 16- or 8-byte words when the whole array is aligned to that width. Arrays can
+// legitimately be misaligned (PyTorch views, ptr= arrays, odd strides), so this is checked at runtime.
+// The check covers the strides as well as the element, so that all elements of an array take the same
+// path, and misaligned arrays keep the scalar accesses of the original code.
+//
+// The wide path accesses integer words rather than the element type. NVVM can otherwise merge it with
+// the scalar path into an unconditional wide access that faults on misaligned elements, as can a
+// per-element check with NVRTC 12.8 and 12.9 (NVBug 6967821). Checking __isGlobal() avoids the latter,
+// but makes NVRTC 12.9 and 13.2 reject some kernels, so it isn't used.
+//
+// The alignment check is only made for elements that are widened. NVVM doesn't always remove an unused
+// check, and for sm_100 and later, what remains can make it reload a local array's data pointer and
+// strides from memory for every access (fixedarray_t).
+//
+// WP_NO_WIDE_ARRAY_ACCESS (set by wp.config.enable_wide_array_access = False) disables the wide path.
+
+// Whether the element at address, and every other element reached through the first ndim strides, is
+// aligned to its access width.
+template <template <typename> class A, typename T>
+CUDA_CALLABLE inline bool element_is_wide_aligned(const T*, const A<T>&, int)
+{
+    return false;
+}
+template <typename T> CUDA_CALLABLE inline bool element_is_wide_aligned(const T* address, const array_t<T>& a, int ndim)
+{
+#if defined(__CUDA_ARCH__) && !defined(WP_NO_WIDE_ARRAY_ACCESS)
+    // Only the low bits matter, and 32-bit arithmetic keeps the strides out of the 64-bit index math.
+    uint32_t bits = static_cast<uint32_t>(reinterpret_cast<size_t>(address));
+    for (int d = 0; d < ndim; ++d)
+        bits |= static_cast<uint32_t>(a.strides[d]);
+    return bits % element_access_width<T>() == 0;
+#else
+    return false;
+#endif
+}
+template <typename T>
+CUDA_CALLABLE inline bool element_is_wide_aligned(const T* address, const indexedarray_t<T>& a, int ndim)
+{
+    return element_is_wide_aligned(address, a.arr, ndim);
+}
+
+// Whether every element reached through the first ndim strides is aligned to its access width. This
+// doesn't depend on the element, so it's the same for all threads.
+template <template <typename> class A, typename T> CUDA_CALLABLE inline bool array_is_wide_aligned(const A<T>&, int)
+{
+    return false;
+}
+template <typename T> CUDA_CALLABLE inline bool array_is_wide_aligned(const array_t<T>& a, int ndim)
+{
+    return element_is_wide_aligned(a.data, a, ndim);
+}
+template <typename T> CUDA_CALLABLE inline bool array_is_wide_aligned(const indexedarray_t<T>& a, int ndim)
+{
+    return element_is_wide_aligned(a.arr.data, a.arr, ndim);
+}
+
+// Smaller elements aren't widened: for misaligned arrays, the unused wide path would cost them more than
+// it saves aligned ones.
+template <typename T, typename A>
+inline CUDA_CALLABLE void element_store(T* address, const T& value, const A& buf, int ndim)
+{
+#if defined(__CUDA_ARCH__) && !defined(WP_NO_WIDE_ARRAY_ACCESS)
+    constexpr size_t width = element_access_width<T>();
+    if constexpr (sizeof(T) >= 16 && width >= 8 && width > alignof(T)) {
+        if (array_is_wide_aligned(buf, ndim)) {
+            using word = wide_word<width>;
+            word* dst = reinterpret_cast<word*>(address);
+            const unsigned char* src = reinterpret_cast<const unsigned char*>(&value);
+            for (size_t k = 0; k < sizeof(T) / width; ++k) {
+                word w;
+                memcpy(&w, src + k * width, width);
+                dst[k] = w;
+            }
+            return;
+        }
+    }
+#endif
+    *address = value;
+}
+
+// Loads are often served from cache, where a wide load mainly saves instructions. It only makes up for
+// its alignment check when a single 16-byte word replaces at least four accesses. For larger elements,
+// the unused wide path slows down the scalar loads of misaligned arrays.
+template <typename T, typename A> inline CUDA_CALLABLE T element_load(const T* address, const A& source, int ndim)
+{
+#if defined(__CUDA_ARCH__) && !defined(WP_NO_WIDE_ARRAY_ACCESS)
+    constexpr size_t width = element_access_width<T>();
+    if constexpr (sizeof(T) == 16 && width == 16 && alignof(T) <= 4) {
+        if (element_is_wide_aligned(address, source, ndim)) {
+            using word = wide_word<width>;
+            const word* src = reinterpret_cast<const word*>(address);
+            T value;
+            unsigned char* dst = reinterpret_cast<unsigned char*>(&value);
+            for (size_t k = 0; k < sizeof(T) / width; ++k) {
+                word w = src[k];
+                memcpy(dst + k * width, &w, width);
+            }
+            return value;
+        }
+    }
+#endif
+    return *address;
+}
+
 template <template <typename> class A, typename T>
 inline CUDA_CALLABLE void array_store(const A<T>& buf, int i, T value)
 {
     FP_VERIFY_FWD_1(value)
 
-    index(buf, i) = value;
+    element_store(&index(buf, i), value, buf, 1);
 }
 template <template <typename> class A, typename T>
 inline CUDA_CALLABLE void array_store(const A<T>& buf, int i, int j, T value)
 {
     FP_VERIFY_FWD_2(value)
 
-    index(buf, i, j) = value;
+    element_store(&index(buf, i, j), value, buf, 2);
 }
 template <template <typename> class A, typename T>
 inline CUDA_CALLABLE void array_store(const A<T>& buf, int i, int j, int k, T value)
 {
     FP_VERIFY_FWD_3(value)
 
-    index(buf, i, j, k) = value;
+    element_store(&index(buf, i, j, k), value, buf, 3);
 }
 template <template <typename> class A, typename T>
 inline CUDA_CALLABLE void array_store(const A<T>& buf, int i, int j, int k, int l, T value)
 {
     FP_VERIFY_FWD_4(value)
 
-    index(buf, i, j, k, l) = value;
+    element_store(&index(buf, i, j, k, l), value, buf, 4);
 }
 
 template <typename T> inline CUDA_CALLABLE void store(T* address, T value)
@@ -1265,6 +1377,15 @@ template <typename T> inline CUDA_CALLABLE void store(T* address, T value)
 template <typename T> inline CUDA_CALLABLE T load(T* address)
 {
     T value = *address;
+    FP_VERIFY_FWD(value)
+
+    return value;
+}
+
+// Loads the element of the array source at address, which was indexed with ndim indices.
+template <typename T, typename A> inline CUDA_CALLABLE T load(T* address, const A& source, int ndim)
+{
+    T value = element_load(address, source, ndim);
     FP_VERIFY_FWD(value)
 
     return value;
@@ -1318,23 +1439,27 @@ CUDA_CALLABLE inline void adj_atomic_add(uint64* buf, uint64 value) { }
 CUDA_CALLABLE inline void adj_atomic_add(bool* buf, bool value) { }
 
 // only generate gradients for T types
+//
+// The gradient goes to the explicit adjoint array when one is given, else to
+// the array's own gradient buffer: one accumulate call with the target selected
+// first. A call in each branch lets the compiler merge the two atomics, and the
+// merged atomic loses the memory-scope hint HIP's hardware float add needs, so
+// float32 gradients would fall back to the compare-and-swap loop.
 template <typename T>
 inline CUDA_CALLABLE void
 adj_address(const array_t<T>& buf, int i, const array_t<T>& adj_buf, int adj_i, const T& adj_output)
 {
-    if (adj_buf.data)
-        adj_atomic_add(&index(adj_buf, i), adj_output);
-    else if (buf.grad)
-        adj_atomic_add(&index_grad(buf, i), adj_output);
+    T* grad = adj_buf.data ? &index(adj_buf, i) : (buf.grad ? &index_grad(buf, i) : nullptr);
+    if (grad)
+        adj_atomic_add(grad, adj_output);
 }
 template <typename T>
 inline CUDA_CALLABLE void
 adj_address(const array_t<T>& buf, int i, int j, const array_t<T>& adj_buf, int adj_i, int adj_j, const T& adj_output)
 {
-    if (adj_buf.data)
-        adj_atomic_add(&index(adj_buf, i, j), adj_output);
-    else if (buf.grad)
-        adj_atomic_add(&index_grad(buf, i, j), adj_output);
+    T* grad = adj_buf.data ? &index(adj_buf, i, j) : (buf.grad ? &index_grad(buf, i, j) : nullptr);
+    if (grad)
+        adj_atomic_add(grad, adj_output);
 }
 template <typename T>
 inline CUDA_CALLABLE void adj_address(
@@ -1349,10 +1474,9 @@ inline CUDA_CALLABLE void adj_address(
     const T& adj_output
 )
 {
-    if (adj_buf.data)
-        adj_atomic_add(&index(adj_buf, i, j, k), adj_output);
-    else if (buf.grad)
-        adj_atomic_add(&index_grad(buf, i, j, k), adj_output);
+    T* grad = adj_buf.data ? &index(adj_buf, i, j, k) : (buf.grad ? &index_grad(buf, i, j, k) : nullptr);
+    if (grad)
+        adj_atomic_add(grad, adj_output);
 }
 template <typename T>
 inline CUDA_CALLABLE void adj_address(
@@ -1369,10 +1493,9 @@ inline CUDA_CALLABLE void adj_address(
     const T& adj_output
 )
 {
-    if (adj_buf.data)
-        adj_atomic_add(&index(adj_buf, i, j, k, l), adj_output);
-    else if (buf.grad)
-        adj_atomic_add(&index_grad(buf, i, j, k, l), adj_output);
+    T* grad = adj_buf.data ? &index(adj_buf, i, j, k, l) : (buf.grad ? &index_grad(buf, i, j, k, l) : nullptr);
+    if (grad)
+        adj_atomic_add(grad, adj_output);
 }
 
 template <typename T>
@@ -1400,17 +1523,8 @@ adj_array_store(const array_t<T>& buf, int i, T value, const array_t<T>& adj_buf
     FP_VERIFY_ADJ_1(value, adj_value)
 }
 
-// Slot-level variant of adj_array_store. Reads and (optionally) zeros a
-// specific slot within an array element, rather than treating the whole
-// element as the adjoint value. Used to give in-place composite-component
-// writes (``arr[i].y = rhs``, ``arr[i][r, c] = rhs``, ``arr[i].field = rhs``)
-// a correct O(1) backward pass that matches the O(1) single-slot forward
-// instead of the whole-element cost the full ``adj_array_store`` incurs.
-//
-// The ``access`` functor maps an element ``T&`` to the slot reference
-// within it — encode any composite-component access chain at codegen
-// time via a short lambda. Variadic ``Ints`` carries the array indices
-// so this template handles 1-D through N-D arrays uniformly.
+// Slot-level array-store adjoint for composite-component writes.
+// ``access`` maps an array element to the overwritten slot.
 template <typename T, typename Accessor, typename AdjSlot, typename... Ints>
 inline CUDA_CALLABLE void adj_array_store_slot(
     const array_t<T>& buf, const array_t<T>& adj_buf, AdjSlot& adj_value, Accessor access, Ints... indices
@@ -1429,6 +1543,58 @@ inline CUDA_CALLABLE void adj_array_store_slot(
     }
 
     FP_VERIFY_ADJ_SLOT(adj_value)
+}
+
+template <typename T, typename Accessor, typename AdjSlot, typename... Ints>
+inline CUDA_CALLABLE void adj_array_atomic_add_slot(
+    const array_t<T>& buf, const array_t<T>& adj_buf, AdjSlot& adj_value, Accessor access, Ints... indices
+)
+{
+    if (adj_buf.data) {
+        adj_value += access(index(adj_buf, indices...));
+    } else if (buf.grad) {
+        adj_value += access(index_grad(buf, indices...));
+    }
+
+    FP_VERIFY_ADJ_SLOT(adj_value)
+}
+
+template <typename T, typename Accessor, typename AdjSlot, typename... Ints>
+inline CUDA_CALLABLE void adj_array_atomic_sub_slot(
+    const array_t<T>& buf, const array_t<T>& adj_buf, AdjSlot& adj_value, Accessor access, Ints... indices
+)
+{
+    if (adj_buf.data) {
+        adj_value -= access(index(adj_buf, indices...));
+    } else if (buf.grad) {
+        adj_value -= access(index_grad(buf, indices...));
+    }
+
+    FP_VERIFY_ADJ_SLOT(adj_value)
+}
+
+template <typename T, typename Accessor, typename AdjSlot, typename... Ints>
+inline CUDA_CALLABLE void adj_array_atomic_and_slot(
+    const array_t<T>& buf, const array_t<T>& adj_buf, AdjSlot& adj_value, Accessor access, Ints... indices
+)
+{
+    // Bitwise integer atomics are intentionally non-differentiable.
+}
+
+template <typename T, typename Accessor, typename AdjSlot, typename... Ints>
+inline CUDA_CALLABLE void adj_array_atomic_or_slot(
+    const array_t<T>& buf, const array_t<T>& adj_buf, AdjSlot& adj_value, Accessor access, Ints... indices
+)
+{
+    // Bitwise integer atomics are intentionally non-differentiable.
+}
+
+template <typename T, typename Accessor, typename AdjSlot, typename... Ints>
+inline CUDA_CALLABLE void adj_array_atomic_xor_slot(
+    const array_t<T>& buf, const array_t<T>& adj_buf, AdjSlot& adj_value, Accessor access, Ints... indices
+)
+{
+    // Bitwise integer atomics are intentionally non-differentiable.
 }
 
 template <typename T>

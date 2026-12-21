@@ -18,7 +18,8 @@
     EXPAND_BUILDER_TYPE(double)                                                                                        \
     EXPAND_BUILDER_TYPE(nanovdb::Vec3f)                                                                                \
     EXPAND_BUILDER_TYPE(nanovdb::Vec3d)                                                                                \
-    EXPAND_BUILDER_TYPE(nanovdb::Vec4f)
+    EXPAND_BUILDER_TYPE(nanovdb::Vec4f)                                                                                \
+    EXPAND_BUILDER_TYPE(nanovdb::Vec4d)
 
 template <typename BuildT> struct BuildGridParams {
     nanovdb::Map map;
@@ -246,7 +247,9 @@ CUDA_CALLABLE inline uint32_t rebuild_find_lowest_on(uint64_t word)
         return 64u;
     }
 #if defined(__CUDA_ARCH__)
-    return uint32_t(__ffsll(word) - 1);
+    // Cast explicitly: uint64_t matches no __ffsll overload exactly, so the
+    // bare call relies on exactly one integer overload being visible.
+    return uint32_t(__ffsll(static_cast<unsigned long long>(word)) - 1);
 #else
     for (uint32_t i = 0; i < 64u; ++i) {
         if (word & (uint64_t(1) << i)) {
@@ -413,17 +416,15 @@ void allocate_rebuildable_grid_from_tiles(
     uint32_t* status
 );
 
+// Allocate a host grid sized for `capacities` with an empty topology. Rebuild it to set its topology. Its reserved
+// node storage stays uninitialized until a rebuild adds nodes.
 template <typename BuildT>
-void allocate_rebuildable_grid_from_tiles_host(
+void allocate_empty_rebuildable_grid_host(
     nanovdb::Grid<nanovdb::NanoTree<BuildT>>*& out_grid,
     size_t& out_grid_size,
-    const void* points,
-    size_t num_points,
-    bool points_in_world_space,
-    const int32_t* point_mask,
+    bool active_voxel_grid,
     const VolumeRebuildCapacities& capacities,
-    const BuildGridParams<BuildT>& params,
-    uint32_t* status
+    const BuildGridParams<BuildT>& params
 );
 
 template <typename BuildT>
@@ -453,18 +454,6 @@ void rebuild_grid_from_tiles_host(
 );
 
 void allocate_rebuildable_grid_from_active_voxels(
-    nanovdb::Grid<nanovdb::NanoTree<nanovdb::ValueOnIndex>>*& out_grid,
-    size_t& out_grid_size,
-    const void* points,
-    size_t num_points,
-    bool points_in_world_space,
-    const int32_t* point_mask,
-    const VolumeRebuildCapacities& capacities,
-    const BuildGridParams<nanovdb::ValueOnIndex>& params,
-    uint32_t* status
-);
-
-void allocate_rebuildable_grid_from_active_voxels_host(
     nanovdb::Grid<nanovdb::NanoTree<nanovdb::ValueOnIndex>>*& out_grid,
     size_t& out_grid_size,
     const void* points,

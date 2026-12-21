@@ -16,6 +16,8 @@ like :func:`wp.tile_cholesky <warp._src.lang.tile_cholesky>`,
 :func:`wp.tile_fft <warp._src.lang.tile_fft>`, and :func:`wp.tile_matmul <warp._src.lang.tile_matmul>`.
 See `Building with MathDx`_ for more details when building the Warp locally with support for
 these linear-algebra tile operations.
+For guidance on MathDx LTO compile costs and development-time fallback flags,
+see :doc:`../execution_and_performance/reducing_compilation_and_startup_time`.
 
 Execution Model
 ---------------
@@ -60,6 +62,7 @@ In the following example, we launch a grid of threads where each block is respon
     print(f"b = {b[:,0]}")
 
 .. testoutput::
+    :skipif: wp.get_cuda_device_count() == 0
 
     b = [   0.  256.  512.  768. 1024. 1280. 1536. 1792. 2048. 2304.]
     
@@ -295,8 +298,10 @@ forward-equivalent rewrite preserves gradients. Check the complete kernel with
 Compare the total against
 :attr:`Device.max_shared_memory_per_block <warp.Device.max_shared_memory_per_block>` for the
 target device, leaving room for the static shared memory Warp reserves per block: at least
-four bytes per thread, or ``4 * block_dim``. A kernel launches only when its dynamic request
-*plus* that static reservation fits within the device budget. So a request slightly below
+four bytes per thread, or ``4 * block_dim``. Some differentiated tile operations, such as
+the backward pass of :func:`wp.tile_ldlt() <warp._src.lang.tile_ldlt>`, add their own static
+reservations. A kernel launches only when its dynamic request
+*plus* the static reservations fit within the device budget. So a request slightly below
 ``max_shared_memory_per_block`` can still fail, and raising ``block_dim`` lowers the dynamic
 ceiling without changing the tiles themselves. Warp does not report an oversized budget at
 compile time; see `Shared memory overflow`_ for how the failure surfaces.
@@ -392,6 +397,43 @@ Example: General Matrix Multiply (GEMM)
         np.testing.assert_allclose(C_wp.numpy(), A @ B, rtol=1e-3)
 
         print("Example matrix multiplication passed")
+
+
+Reduced-Precision Matrix Multiply (TF32)
+----------------------------------------
+
+The ``precision`` keyword of :func:`tile_matmul <warp._src.lang.tile_matmul>` defaults to
+``"default"``, which computes in the tile data type. Passing ``precision="tf32"`` uses reduced
+TF32 input precision with ``float32`` accumulation. Tile storage remains ``float32``, and the
+backward pass uses the same precision for its matrix products. Tensor Core use depends on
+the GEMM configuration.
+
+.. testcode:: tile_matmul_tf32
+    :skipif: wp.get_cuda_device_count() == 0 or wp.get_cuda_device().get_cuda_compile_arch() < 80
+
+    import numpy as np
+    import warp as wp
+
+    @wp.kernel(module="unique")
+    def tile_gemm_tf32(A: wp.array2d[float], B: wp.array2d[float], C: wp.array2d[float]):
+        a = wp.tile_load(A, shape=(32, 32))
+        b = wp.tile_load(B, shape=(32, 32))
+        c = wp.tile_matmul(a, b, precision="tf32")
+        wp.tile_store(C, c)
+
+    A = wp.full((32, 32), 1.25, dtype=wp.float32, device="cuda:0")
+    B = wp.full((32, 32), 2.0, dtype=wp.float32, device="cuda:0")
+    C = wp.empty((32, 32), dtype=wp.float32, device="cuda:0")
+    wp.launch_tiled(tile_gemm_tf32, dim=1, inputs=[A, B, C], block_dim=64, device="cuda:0")
+    np.testing.assert_allclose(C.numpy(), 80.0)
+
+Accuracy depends on the inputs and application; performance depends on the GPU and workload.
+Check results and benchmark both precision settings for your application.
+
+TF32 requires the cuBLASDx GEMM and a CUDA compile target of compute capability 8.0 or higher.
+On the CPU, Warp computes in ``float32`` and logs a warning when the module is compiled.
+See :func:`tile_matmul <warp._src.lang.tile_matmul>` for other fallback cases and datatype
+requirements.
 
 
 Tile Operations
@@ -503,6 +545,8 @@ Maps/Reductions
 * :func:`tile_scan_max_inclusive <warp._src.lang.tile_scan_max_inclusive>`
 * :func:`tile_scan_min_inclusive <warp._src.lang.tile_scan_min_inclusive>`
 
+.. _tile-struct-element-types:
+
 Struct Element Types
 ^^^^^^^^^^^^^^^^^^^^
 
@@ -526,9 +570,62 @@ Field-wise additive accumulation combines only the fields whose scalar leaf type
 ``float32``, and ``float64``. Vector and matrix fields accumulate component-wise when their scalar
 component is one of these types. All other fields, including ``bool``, the narrow integers
 ``[u]int8`` and ``[u]int16``, and array fields, are carried through the struct value unchanged
-rather than accumulated. Array fields are carried as descriptors with unspecified merge behavior; see
-:ref:`limitations-arrays-in-structs`. Accumulation is differentiable for the accumulating fields,
-subject to the general CPU ``block_dim=1`` rule described under `CPU vs. GPU behavior differences`_.
+rather than accumulated. Accumulation is differentiable for the accumulating fields,
+subject to the CPU execution mode described under `CPU vs. GPU behavior differences`_.
+
+In the example below, :func:`tile_sum <warp.tile_sum>` reduces a tile of structs: the ``weight``
+field is summed across the tile, while the ``values`` array field is carried through as a descriptor
+(the array pointer is copied, its contents are left untouched):
+
+.. testcode::
+
+    TILE_N = 8
+
+
+    @wp.struct
+    class ParticleBatch:
+        weight: wp.float32
+        values: wp.array[wp.float32]
+
+
+    @wp.kernel
+    def combine_batches(batches: wp.array[ParticleBatch], combined: wp.array[ParticleBatch]):
+        # cooperatively reduce a tile of struct elements field-wise
+        t = wp.tile_load(batches, shape=TILE_N, storage="shared")
+        wp.tile_store(combined, wp.tile_sum(t))
+
+
+    # each batch references a *different* payload array
+    payloads = [wp.array(np.full(TILE_N, float(i), dtype=np.float32), dtype=wp.float32) for i in range(TILE_N)]
+
+    batches = []
+    for i in range(TILE_N):
+        b = ParticleBatch()
+        b.weight = float(i)
+        b.values = payloads[i]
+        batches.append(b)
+    batches = wp.array(batches, dtype=ParticleBatch)
+
+    combined = wp.zeros(1, dtype=ParticleBatch)
+    wp.launch_tiled(combine_batches, dim=[1], inputs=[batches], outputs=[combined], block_dim=TILE_N)
+
+    # the weight field is summed field-wise across the tile: 0 + 1 + ... + 7
+    print(f"weight = {combined.numpy()['weight'][0]}")
+
+.. testoutput::
+
+    weight = 28.0
+
+The ``weight`` field is summed field-wise, but the ``values`` array field is *not*. Each tile element
+holds a different array here, and the reduction carries exactly one of those descriptors through
+unchanged rather than reading, merging, or summing the array contents.
+
+**Which descriptor survives is unspecified.** Field-wise combination is built from the generated
+struct ``add(a, b)``, which begins from ``ret = a`` and leaves array fields untouched, so the
+descriptor from the left operand survives each pairwise step. For a full-tile reduction this is
+effectively the first participating element today, but that is an implementation detail callers must
+not rely on. To combine array payloads deterministically, accumulate their contents explicitly in a
+kernel rather than relying on struct-value accumulation.
 
 Arithmetic
 ^^^^^^^^^^
@@ -683,7 +780,9 @@ Linear Algebra
 * :func:`tile_transpose <warp._src.lang.tile_transpose>`
 * :func:`tile_fft <warp._src.lang.tile_fft>`
 * :func:`tile_ifft <warp._src.lang.tile_ifft>`
+* :func:`tile_lu <warp._src.lang.tile_lu>`
 * :func:`tile_cholesky <warp._src.lang.tile_cholesky>`
+* :func:`tile_ldlt <warp._src.lang.tile_ldlt>`
 * :func:`tile_cholesky_inplace <warp._src.lang.tile_cholesky_inplace>`
 * :func:`tile_cholesky_solve <warp._src.lang.tile_cholesky_solve>`
 * :func:`tile_cholesky_solve_inplace <warp._src.lang.tile_cholesky_solve_inplace>`
@@ -885,7 +984,9 @@ Similarly, we can `untile` tile objects back to their per-thread scalar equivale
 .. Note:: All threads in a block must execute tile operations, but code surrounding tile operations may contain arbitrary conditional logic.
 
 Extra consideration is needed when using tiles in SIMT kernels that are meant to run on both the GPU and the CPU.
-On the CPU, ``block_dim`` is set to 1, which can change the behavior of kernels using :func:`wp.tile() <warp._src.lang.tile>`. Consider the following example:
+On the CPU, ``block_dim`` resolves to 1 when :attr:`warp.config.enable_cpu_blocks` is ``False``, which can change the behavior of kernels using :func:`wp.tile() <warp._src.lang.tile>`.
+When CPU blocks are enabled, an omitted or non-positive ``block_dim`` defaults to 256, and explicit block dimensions are honored.
+The tile's trailing dimension follows this effective block size. Consider the following example:
 
 .. _tile_reduce_blockwise_example:
 
@@ -914,19 +1015,21 @@ On the CPU, ``block_dim`` is set to 1, which can change the behavior of kernels 
     print(output.numpy())
 
 .. testoutput::
+    :skipif: wp.get_device() == "cpu" or wp.get_cuda_device_count() == 0
 
     [ 6  0  0  0 22  0  0  0 38  0  0  0]
 
 Here, we launch ``N=12`` logical threads. The tile size is 4, so there are three blocks in total that are created with :func:`wp.tile() <warp._src.lang.tile>`.
 The tile reduction operation stores the block's sum in the first thread of the block, so we see 6, 22, and 38 stored at indices 0, 4, and 8.
-If we instead launch this kernel on the CPU, we get the following output:
+If we instead launch this kernel on the CPU with :attr:`warp.config.enable_cpu_blocks` disabled, we get the following output:
 
 .. code-block:: text
 
     [ 0  1  2  3  4  5  6  7  8  9 10 11]
 
-When launching on the CPU, ``block_dim`` is set to 1, so the tile generated with :func:`wp.tile() <warp._src.lang.tile>` has a size of 1, and the reduction of each tile simply returns the value of the tile.
-So if you are designing a kernel that is meant to get the same result running on the GPU or the CPU, it should be designed to be independent of the value of ``block_dim``.
+With CPU blocks disabled, ``block_dim`` is 1, so :func:`wp.tile() <warp._src.lang.tile>` creates a one-element tile from each scalar value, and each reduction returns that value.
+With CPU blocks enabled, the explicit ``block_dim=TILE_DIM`` is honored, and the CPU launch produces the same blockwise sums as the GPU launch.
+For kernels that must also support CPU execution with CPU blocks disabled, design the computation to be independent of ``block_dim``.
 For instance, if we want a full array reduction that works consistently across devices, we can use :func:`wp.tile_atomic_add() <warp._src.lang.tile_atomic_add>` to accumulate results from all blocks:
 
 .. testcode::
@@ -997,6 +1100,7 @@ a matrix tile reduction:
     print(y.numpy()[0])
 
 .. testoutput::
+    :skipif: wp.get_device() == "cpu" or wp.get_cuda_device_count() == 0
 
     [[496.   0.   0.]
      [  0. 496.   0.]
@@ -1008,7 +1112,7 @@ Example: Using tiles to accelerate array-wide reductions
 Prior to the addition of tile support in Warp, array-wide reductions were commonly performed in a single kernel
 using a built-in atomic function like :func:`wp.atomic_add() <warp._src.lang.atomic_add>`.
 This could be very inefficient when compared to optimized mechanisms like
-`cub::BlockReduce <https://nvidia.github.io/cccl/cub/api/classcub_1_1BlockReduce.html>`__.
+`cub::BlockReduce <https://nvidia.github.io/cccl/unstable/cub/api/classcub_1_1BlockReduce.html>`__.
 Consider the following sum-of-squares reduction on an array:
 
 .. code-block:: python
@@ -1082,10 +1186,10 @@ CPU Tile Semantics
 ------------------
 
 Tile operations are block-cooperative on the GPU: the ``block_dim`` threads of a block
-share tile storage and cooperate on reductions, scans, scatters, and stores. The CPU
-backend is currently single-threaded, so it executes tiled kernels with an effective ``block_dim``
-of ``1``, regardless of the value you pass to :func:`wp.launch() <warp.launch>` or
-:func:`wp.launch_tiled() <warp.launch_tiled>`. The consequences are:
+share tile storage and cooperate on reductions, scans, scatters, and stores. By default,
+the CPU backend preserves its historical effective ``block_dim`` of ``1``, regardless of
+the value passed to :func:`wp.launch() <warp.launch>` or
+:func:`wp.launch_tiled() <warp.launch_tiled>`. In that default mode:
 
 - :func:`wp.block_dim() <warp._src.lang.block_dim>` returns ``1``.
 - For :func:`wp.launch_tiled() <warp.launch_tiled>`, the trailing lane index added to
@@ -1095,6 +1199,23 @@ of ``1``, regardless of the value you pass to :func:`wp.launch() <warp.launch>` 
 - Tile state is not cooperatively populated by ``block_dim`` lanes on CPU. On the GPU,
   lanes ``0`` through ``block_dim - 1`` can each contribute values to the same block tile.
   On CPU the effective lane count is ``1``, so only lane ``0`` participates.
+
+Set :attr:`warp.config.enable_cpu_blocks` to ``True`` to default to 256 logical
+threads per CPU block and honor explicit block dimensions from 2 through 1024.
+An omitted or non-positive ``block_dim`` selects that default; pass
+``block_dim=1`` explicitly to retain a single lane. Warp executes the logical
+lanes as cooperative stackful fibers on one host thread, so ``wp.block_dim()``, the trailing
+lane index, barriers, and shared tile state follow the requested block shape. This
+path is initially intended for correctness testing and CPU/CUDA equivalence; it is
+not SIMD or multi-core acceleration. See :ref:`Configuration <Configuration>` for
+its resource limits and AddressSanitizer restriction.
+
+A **partial CPU block** has fewer currently participating lanes than its requested
+``block_dim``. This occurs initially when the final logical block contains only an
+in-bounds prefix and can also occur later when lanes return from the kernel. An
+**active lane** entered the block and has not returned before the cooperative
+operation in question. Finished and out-of-bounds lanes do not participate in later
+CPU barriers or tile operations.
 
 This does not make all tile code non-portable. Whole-tile cooperative
 operations on explicitly shaped tiles still produce the same result on CPU and GPU. A
@@ -1109,9 +1230,16 @@ cases detailed below.
 Patterns that do not produce identical CPU/GPU results
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Every divergence below traces to one fact: a CPU block has a single lane. A kernel's
-result differs across devices only when it depends on a block having *more than one* lane.
-That dependence enters in three ways. The CPU and GPU outputs are shown as comments.
+With the default CPU setting, every divergence below traces to one fact: the
+effective CPU block has a single lane. A kernel's result differs across devices
+only when it depends on a block having *more than one* lane. That dependence
+enters in three ways. The CPU and GPU outputs are shown as comments. Enabling CPU
+blocks with the same explicit dimension exercises the cooperative behavior, but
+portable applications should not assume that the experimental option is enabled.
+
+Separately from the lane count, ``precision="tf32"`` in
+:func:`tile_matmul <warp._src.lang.tile_matmul>` can also produce different CPU and GPU results,
+because only the CUDA cuBLASDx path honors it; see `Reduced-Precision Matrix Multiply (TF32)`_.
 
 **Problem 1: arithmetic that uses** ``block_dim`` **or the lane index.** On CPU,
 :func:`wp.block_dim() <warp._src.lang.block_dim>` returns ``1`` and the lane index (the
@@ -1587,6 +1715,7 @@ and then moves on. The next load cannot begin until the current store completes:
 
 .. testoutput::
     :options: +ELLIPSIS
+    :skipif: wp.get_cuda_device_count() == 0
 
     Sequential: ... ms
     Pipelined:  ... ms
@@ -1628,9 +1757,10 @@ In the case of FFT operations, using more threads per block may help (see the
 Building with MathDx
 --------------------
 
-Most tile operations described in `Linear Algebra`_ require Warp to be built with the MathDx library.
-Starting with Warp 1.5.0, PyPI distributions will come with out-of-the-box support for tile operations
-leveraging MathDx APIs.
+Most tile operations described in `Linear Algebra`_ use the MathDx library when Warp is built with it.
+Without MathDx, they use Warp's built-in implementations, which can be slower and, for FFTs, support fewer sizes.
+Since Warp 1.5.0, the PyPI wheels for Linux and Windows x86-64 include MathDx.
+The Windows on Arm wheel includes MathDx starting with Warp 1.20.0.
 
 When building Warp locally using ``build_lib.py``, the script will attempt to automatically download ``libmathdx``
 from the `cuBLASDx Downloads Page <https://developer.nvidia.com/cublasdx-downloads>`__.
@@ -1683,8 +1813,9 @@ the two programming models.
 Tile operations (:func:`wp.tile_load() <warp._src.lang.tile_load>`,
 :func:`wp.tile_store() <warp._src.lang.tile_store>`,
 :func:`wp.tile_matmul() <warp._src.lang.tile_matmul>`, etc.) work with either launch
-function. On CPU, Warp always forces ``block_dim=1``; see the next question for
-CPU-specific caveats.
+function. CPU launches default to ``block_dim=1`` unless experimental CPU blocks
+are enabled, in which case the default becomes 256; see the next question for
+CPU-specific behavior and the experimental opt-in.
 
 .. _tiles-cpu-gpu-behavior-differences:
 
@@ -1693,9 +1824,13 @@ CPU vs. GPU behavior differences
 
 *Why does my kernel using tiles behave differently depending on whether I run it on a CPU or GPU?*
 
-On CPU, Warp forces ``block_dim=1``, which collapses the logical block to a single lane.
-See :ref:`CPU Tile Semantics <cpu_tile_semantics>` for the affected patterns
-and the workarounds that produce identical results on both devices.
+By default, Warp resolves CPU launches to ``block_dim=1``, which collapses the
+logical block to a single lane. The experimental
+:attr:`warp.config.enable_cpu_blocks` option instead defaults to 256 logical
+threads per CPU block and honors explicit dimensions through 1024. Pass
+``block_dim=1`` explicitly to retain a single lane with the option enabled.
+See :ref:`CPU Tile Semantics <cpu_tile_semantics>` for
+the affected patterns, resource limits, and portable workarounds.
 
 Tile operations in divergent branches
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

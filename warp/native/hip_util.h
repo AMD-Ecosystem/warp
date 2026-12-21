@@ -302,12 +302,18 @@ using CUmemoryPool = hipMemPool_t;
 #ifndef CUDA_ERROR_INVALID_VALUE
 #define CUDA_ERROR_INVALID_VALUE hipErrorInvalidValue
 #endif  // CUDA_ERROR_INVALID_VALUE
+#ifndef CUDA_ERROR_STREAM_CAPTURE_IMPLICIT
+#define CUDA_ERROR_STREAM_CAPTURE_IMPLICIT hipErrorStreamCaptureImplicit
+#endif  // CUDA_ERROR_STREAM_CAPTURE_IMPLICIT
 #ifndef CU_STREAM_CAPTURE_STATUS_NONE
 #define CU_STREAM_CAPTURE_STATUS_NONE hipStreamCaptureStatusNone
 #endif  // CU_STREAM_CAPTURE_STATUS_NONE
 #ifndef CU_STREAM_CAPTURE_STATUS_ACTIVE
 #define CU_STREAM_CAPTURE_STATUS_ACTIVE hipStreamCaptureStatusActive
 #endif  // CU_STREAM_CAPTURE_STATUS_ACTIVE
+#ifndef CU_STREAM_LEGACY
+#define CU_STREAM_LEGACY ((CUstream)hipStreamLegacy)
+#endif  // CU_STREAM_LEGACY
 #ifndef cudaGraphExecMemcpyNodeSetParams1D
 #define cudaGraphExecMemcpyNodeSetParams1D hipGraphExecMemcpyNodeSetParams1D
 #endif  // cudaGraphExecMemcpyNodeSetParams1D

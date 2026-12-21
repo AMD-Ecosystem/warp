@@ -35,7 +35,11 @@ from warp._src.module_registry import register_module_source as _register_module
 # stubs. ``# fmt: off`` stops the formatter from wrapping the longer lines.
 # fmt: off
 _register_module_source("warp.autograd", "warp._src.autograd")
-_register_module_source("warp.marching_cubes", "warp._src.marching_cubes")
+_register_module_source("warp.geometry", "warp._src.geometry.delaunay")
+_register_module_source("warp.geometry.intersect", "warp._src.geometry.intersect")
+_register_module_source("warp.geometry.marching_cubes", "warp._src.geometry.marching_cubes")
+_register_module_source("warp.geometry.sparse_marching_cubes", "warp._src.geometry.sparse_marching_cubes")
+_register_module_source("warp.geometry.surface_nets", "warp._src.geometry.surface_nets")
 _register_module_source("warp.math", "warp._src.math")
 _register_module_source("warp.sparse", "warp._src.sparse")
 _register_module_source("warp.utils", "warp._src.utils")
@@ -78,6 +82,8 @@ _register_module_source("warp.fem.quadrature.pic_quadrature", "warp._src.fem.qua
 _register_module_source("warp.fem.quadrature.quadrature", "warp._src.fem.quadrature.quadrature")
 _register_module_source("warp.fem.space.basis_function_space", "warp._src.fem.space.basis_function_space")
 _register_module_source("warp.fem.space.basis_space", "warp._src.fem.space.basis_space")
+_register_module_source("warp.fem.space.constrained_basis_space", "warp._src.fem.space.constrained_basis_space")
+_register_module_source("warp.fem.space.constraints", "warp._src.fem.space.constraints")
 _register_module_source("warp.fem.space.dof_mapper", "warp._src.fem.space.dof_mapper")
 _register_module_source("warp.fem.space.function_space", "warp._src.fem.space.function_space")
 _register_module_source("warp.fem.space.grid_2d_function_space", "warp._src.fem.space.grid_2d_function_space")
@@ -293,6 +299,7 @@ from warp._src.context import is_cuda_available as is_cuda_available
 
 from warp._src.build import clear_kernel_cache as clear_kernel_cache
 from warp._src.build import clear_lto_cache as clear_lto_cache
+from warp._src.context import get_cpu_kernel_cache_key as get_cpu_kernel_cache_key
 
 from warp._src.context import print_diagnostics as print_diagnostics
 
@@ -305,7 +312,7 @@ from warp._src.codegen import WarpCodegenIndexError as WarpCodegenIndexError
 from warp._src.codegen import WarpCodegenKeyError as WarpCodegenKeyError
 from warp._src.codegen import WarpCodegenTypeError as WarpCodegenTypeError
 from warp._src.codegen import WarpCodegenValueError as WarpCodegenValueError
-
+from warp._src.deterministic import WarpDeterminismError as WarpDeterminismError
 from warp._src.context import func as func
 from warp._src.context import func_grad as func_grad
 from warp._src.context import func_replay as func_replay
@@ -326,6 +333,7 @@ from warp._src.context import Kernel as Kernel
 from warp._src.context import Function as Function
 from warp._src.context import Launch as Launch
 from warp._src.context import Module as Module
+from warp._src.context import ModuleBuildOptions as ModuleBuildOptions
 
 from warp._src.context import launch as launch
 from warp._src.context import launch_tiled as launch_tiled
@@ -337,6 +345,9 @@ from warp._src.context import synchronize as synchronize
 # category: Automatic Differentiation
 
 from warp._src.tape import Tape as Tape
+
+from warp._src.jet import JetSpace as JetSpace
+from warp._src.jet import JetSpace2 as JetSpace2
 
 
 # category: Device Management
@@ -354,6 +365,7 @@ from warp._src.context import get_cuda_device as get_cuda_device
 from warp._src.context import get_cuda_supported_archs as get_cuda_supported_archs
 from warp._src.context import get_cuda_toolkit_version as get_cuda_toolkit_version
 from warp._src.context import get_cuda_driver_version as get_cuda_driver_version
+from warp._src.context import get_libmathdx_version as get_libmathdx_version
 
 from warp._src.context import map_cuda_device as map_cuda_device
 from warp._src.context import unmap_cuda_device as unmap_cuda_device
@@ -445,6 +457,7 @@ from warp._src.context import capture_end as capture_end
 from warp._src.context import capture_launch as capture_launch
 from warp._src.context import capture_save as capture_save
 from warp._src.context import capture_load as capture_load
+from warp._src.context import capture_load_from_bytes as capture_load_from_bytes
 from warp._src.context import capture_if as capture_if
 from warp._src.context import capture_while as capture_while
 from warp._src.context import capture_debug_dot_print as capture_debug_dot_print
@@ -593,28 +606,52 @@ from warp.config import DeterministicMode as DeterministicMode
 # category: Misc
 
 from warp._src.math import *
-from warp._src.marching_cubes import MarchingCubes as MarchingCubes
+
 from warp._src.context import RegisteredGLBuffer as RegisteredGLBuffer
 
 
+from typing import TYPE_CHECKING as _TYPE_CHECKING
+
+if _TYPE_CHECKING:
+    from warp._src.geometry.marching_cubes import IsoSurfaceMarchingCubes as _IsoSurfaceMarchingCubes
+
+    MarchingCubes = _IsoSurfaceMarchingCubes
+
+    # Deprecated alias of `warp.experimental.build`, kept visible to type checkers
+    # until its removal in Warp 1.24. At runtime it resolves through __getattr__.
+    from . import build_experimental as build_experimental
+
+
 def __getattr__(name):
-    if name == "HashGridQueryH":
-        dtype = float16
-    elif name == "HashGridQueryD":
-        dtype = float64
-    else:
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    # Deprecated module `warp.build_experimental`, imported lazily so that a plain
+    # `import warp` neither loads it nor warns. The module itself warns when one of
+    # its forwarded names is used.
+    if name == "build_experimental":
+        import warp.build_experimental  # noqa: PLC0415
 
-    from warp._src.logger import log_warning  # noqa: PLC0415
-    from warp._src.types import hash_grid_query_type  # noqa: PLC0415
+        return warp.build_experimental
 
-    log_warning(
-        f"warp.{name} is deprecated and will be removed in a future release. "
-        "Use warp.HashGridQuery in public type references; query objects are returned by warp.hash_grid_query().",
-        category=DeprecationWarning,
-        stacklevel=2,
-    )
-    return hash_grid_query_type(dtype)
+    # Deprecated alias of `warp.geometry.IsoSurfaceMarchingCubes`, resolved lazily
+    # so that `wp.MarchingCubes` *is* the new class rather than a subclass of it.
+    # The isosurface API itself lives in `warp.geometry`, imported explicitly.
+    # export_stubs() omits this function's body from the generated warp/__init__.pyi
+    # (see skip_runtime_dunder_getattr there), so the TYPE_CHECKING alias above --
+    # which the stub keeps verbatim -- is what gives Pyright a concrete type for
+    # `wp.MarchingCubes` instead of falling back to treating all of `warp.*` as
+    # Unknown because of a module-level __getattr__ in the stub.
+    if name == "MarchingCubes":
+        from warp._src.geometry.marching_cubes import IsoSurfaceMarchingCubes  # noqa: PLC0415
+        from warp._src.logger import log_warning  # noqa: PLC0415
+
+        log_warning(
+            "wp.MarchingCubes is deprecated and will be removed in a future version of Warp. "
+            "Use wp.geometry.IsoSurfaceMarchingCubes instead.",
+            category=DeprecationWarning,
+            stacklevel=2,
+        )
+        return IsoSurfaceMarchingCubes
+
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 __version__ = config.version

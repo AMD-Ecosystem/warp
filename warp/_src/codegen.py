@@ -20,7 +20,7 @@ import threading
 import types
 import weakref
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from copy import copy as shallowcopy
 from dataclasses import dataclass
 from typing import Any, ClassVar, Literal, NamedTuple, get_args, get_origin
@@ -28,15 +28,23 @@ from typing import Any, ClassVar, Literal, NamedTuple, get_args, get_origin
 import numpy as np
 
 import warp.config
-from warp._src.deterministic import DeterministicCodegen
+from warp._src.deterministic import DeterministicCodegen, WarpDeterminismError
 from warp._src.logger import log_debug, log_warning
 from warp._src.types import *
+from warp._src.types import (
+    _ARRAY_ANNOTATION_MAP,
+    _ArrayAnnotationBase,
+    _resolve_array_family,
+    _validate_array_subclass_descriptor,
+)
 
 # used as a globally accessible copy
 # of current compile options (block_dim) etc
 options = {}
 
-_SCALAR_TID_MAX_EXTENT = 2**31
+# wp.tid() coordinates are signed 32-bit integers. An extent of 2**31 is
+# valid because its largest coordinate is 2**31 - 1.
+_TID_MAX_EXTENT = 2**31
 
 # Extraction products shared across Adjoints of one code object, populated
 # lazily by Adjoint.__init__ (see _SharedFunctionSource).
@@ -362,9 +370,95 @@ class StructInstance:
         return tuple(npvalue)
 
 
-def _is_tid_call(node) -> bool:
-    """Return True if ``node`` is an AST call to ``wp.tid()``."""
-    return isinstance(node, ast.Call) and hasattr(node.func, "attr") and node.func.attr == "tid"
+def _substitute_nodes(root, replacements, ancestors):
+    """Return a copy of ``root`` with ``replacements`` (node -> new node) applied.
+
+    Only ``ancestors`` (the nodes on the paths to replaced nodes) are copied;
+    every other subtree is aliased from the original, so substituting into a
+    shared tree is cheap and never mutates it. Keying by node identity requires
+    a proper tree, as produced by ``ast.parse``.
+    """
+
+    def rebuild(node):
+        new = replacements.get(node)
+        if new is not None:
+            return new
+        if node not in ancestors:
+            return node
+        fields = {}
+        for name, value in ast.iter_fields(node):
+            if isinstance(value, list):
+                # A loop, not a comprehension: comprehensions add a frame per level before Python 3.12.
+                items = []
+                for item in value:
+                    items.append(rebuild(item) if isinstance(item, ast.AST) else item)
+                fields[name] = items
+            elif isinstance(value, ast.AST):
+                fields[name] = rebuild(value)
+            else:
+                fields[name] = value
+        clone = type(node)(**fields)
+        for attr in node._attributes:
+            if hasattr(node, attr):
+                setattr(clone, attr, getattr(node, attr))
+        return clone
+
+    return rebuild(root)
+
+
+_IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+
+
+def is_valid_cpp_identifier(value: str) -> bool:
+    """Return True if ``value`` is a non-empty C++ identifier."""
+    return _IDENTIFIER_RE.fullmatch(value) is not None
+
+
+def _is_tid_call(
+    node,
+    adj=None,
+    local_variables=frozenset(),
+    tid_aliases=frozenset(),
+    callable_arg_values=None,
+) -> bool:
+    """Return whether ``node`` semantically calls ``wp.tid()``.
+
+    Args:
+        node: AST node to inspect.
+        adj: Adjoint whose scope is used to resolve the call. If omitted, only
+            direct ``wp.tid()`` and ``warp.tid()`` syntax is recognized.
+        local_variables: Names assigned in the function scope.
+        tid_aliases: Local names known to reference ``wp.tid()``.
+        callable_arg_values: Specialized function targets keyed by callable
+            parameter name.
+    """
+    if not isinstance(node, ast.Call):
+        return False
+
+    if adj is None:
+        if not isinstance(node.func, ast.Attribute) or node.func.attr != "tid":
+            return False
+
+        receiver = node.func.value
+        return isinstance(receiver, ast.Name) and receiver.id in ("wp", "warp")
+
+    if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
+        receiver = adj.resolve_external_reference(node.func.value.id)
+        if receiver is warp:
+            func = warp._src.context.builtin_functions.get(node.func.attr)
+        else:
+            func = getattr(receiver, node.func.attr, None)
+    elif isinstance(node.func, ast.Name) and node.func.id in local_variables:
+        return node.func.id in tid_aliases
+    else:
+        func = resolve_reference_call_func(adj, node, callable_arg_values)
+
+    return func is warp._src.context.builtin_functions["tid"]
+
+
+def is_external_constant_params_arg(arg) -> bool:
+    """Return True if ``arg`` can be bound from the constant params symbol."""
+    return isinstance(arg.type, Struct)
 
 
 def iter_ast_nodes_of_types(root: ast.AST, *types: type):
@@ -389,6 +483,17 @@ def iter_ast_nodes_of_types(root: ast.AST, *types: type):
                 todo.append(value)
 
 
+def _uses_tid_call(adj) -> bool:
+    """Return whether ``adj`` calls ``wp.tid()`` directly or through an alias."""
+    local_variables = adj.syntax().assigned_name_ids
+    tid_aliases = resolve_reference_tid_aliases(adj, local_variables)
+    callable_arg_values = getattr(adj, "callable_arg_values", None) or {}
+    return any(
+        _is_tid_call(node, adj, local_variables, tid_aliases, callable_arg_values)
+        for node in iter_ast_nodes_of_types(adj.tree, ast.Call)
+    )
+
+
 def _is_texture_type(var_type: type) -> bool:
     """Check if var_type is a Texture subclass (Texture2D, Texture3D, etc.)."""
     from warp._src.texture import Texture  # noqa: PLC0415
@@ -399,9 +504,17 @@ def _is_texture_type(var_type: type) -> bool:
         return False
 
 
+def _aggregate_vars(var_type):
+    if warp._src.types.is_native_type(var_type):
+        return var_type._wp_native_vars_
+    return var_type.vars
+
+
 def _make_struct_field_constructor(field: str, var_type: type):
     if isinstance(var_type, Struct):
         return lambda ctype: var_type.instance_type(ctype=getattr(ctype, field))
+    elif warp._src.types.is_native_type(var_type):
+        return lambda ctype: getattr(ctype, field)
     elif matches_array_class(var_type, warp._src.types.array):
         return lambda ctype: None
     elif matches_array_class(var_type, warp._src.types.indexedarray):
@@ -419,7 +532,43 @@ def _make_struct_field_constructor(field: str, var_type: type):
         return lambda ctype: var_type()
 
 
+def _validate_array_parameter_annotation(annotation, context):
+    """Keep application subclasses out of source-level array annotations."""
+    cls = type(annotation)
+    if issubclass(cls, _ArrayAnnotationBase):
+        return
+    try:
+        family = _resolve_array_family(annotation)
+    except TypeError as error:
+        raise TypeError(f"{context}: {error}") from error
+    if family is fixedarray and cls is not fixedarray:
+        raise TypeError(
+            f"{context} uses a fixedarray subclass instance as an annotation; "
+            "use a built-in wp.fixedarray type descriptor instead"
+        )
+    if family in _ARRAY_ANNOTATION_MAP and cls is not family:
+        raise TypeError(
+            f"{context} uses an array subclass instance as an annotation; "
+            f"use the native parent annotation wp.{family.__name__}[dtype] instead"
+        )
+
+
 def _make_struct_field_setter(cls, field: str, var_type: type):
+    def check_array_family(value, family, description):
+        try:
+            actual_family = _resolve_array_family(value)
+        except TypeError as error:
+            raise TypeError(f"Struct field '{field}': {error}") from error
+        if actual_family is not family:
+            raise TypeError(f"Struct field '{field}' expects {description}, got {type(value).__name__}")
+
+    def get_array_descriptor(value, family):
+        try:
+            descriptor = value.__ctype__()
+            return _validate_array_subclass_descriptor(value, descriptor, family, var_type.ndim)
+        except Exception as error:
+            raise TypeError(f"Struct field '{field}': {error}") from error
+
     def check_array_ndim(value):
         if var_type.ndim is not Any and value.ndim != var_type.ndim:
             raise TypeError(
@@ -433,14 +582,15 @@ def _make_struct_field_setter(cls, field: str, var_type: type):
             setattr(inst._ctype, field, array_t())
         else:
             # wp.array
-            if not isinstance(value, array):
-                raise TypeError(f"Struct field '{field}' expects a Warp array, got {type(value).__name__}")
+            if type(value) is not array:
+                check_array_family(value, array, "a Warp array")
             if not types_equal(value.dtype, var_type.dtype):
                 raise TypeError(
                     f"Struct field '{field}' expects dtype {type_repr(var_type.dtype)}, got {type_repr(value.dtype)}"
                 )
             check_array_ndim(value)
-            setattr(inst._ctype, field, value.__ctype__())
+            descriptor = value.__ctype__() if type(value) is array else get_array_descriptor(value, array)
+            setattr(inst._ctype, field, descriptor)
 
         # Keep gradient buffers alive while the struct's native array
         # descriptor may reference them. Clear any previous keepalive when
@@ -458,14 +608,15 @@ def _make_struct_field_setter(cls, field: str, var_type: type):
         if value is None:
             setattr(inst._ctype, field, var_type.__ctype__())
         else:
-            if not isinstance(value, indexedarray):
-                raise TypeError(f"Struct field '{field}' expects a Warp indexed array, got {type(value).__name__}")
+            if type(value) is not indexedarray:
+                check_array_family(value, indexedarray, "a Warp indexed array")
             if not types_equal(value.dtype, var_type.dtype):
                 raise TypeError(
                     f"Struct field '{field}' expects dtype {type_repr(var_type.dtype)}, got {type_repr(value.dtype)}"
                 )
             check_array_ndim(value)
-            setattr(inst._ctype, field, value.__ctype__())
+            descriptor = value.__ctype__() if type(value) is indexedarray else get_array_descriptor(value, indexedarray)
+            setattr(inst._ctype, field, descriptor)
 
         # workaround to prevent gradient buffers being garbage collected
         # (indexedarray_t embeds an array_t)
@@ -483,14 +634,15 @@ def _make_struct_field_setter(cls, field: str, var_type: type):
         if value is None:
             setattr(inst._ctype, field, var_type.__ctype__())
         else:
-            if not isinstance(value, fabricarray):
-                raise TypeError(f"Struct field '{field}' expects a Warp Fabric array, got {type(value).__name__}")
+            if type(value) is not fabricarray:
+                check_array_family(value, fabricarray, "a Warp Fabric array")
             if not types_equal(value.dtype, var_type.dtype):
                 raise TypeError(
                     f"Struct field '{field}' expects dtype {type_repr(var_type.dtype)}, got {type_repr(value.dtype)}"
                 )
             check_array_ndim(value)
-            setattr(inst._ctype, field, value.__ctype__())
+            descriptor = value.__ctype__() if type(value) is fabricarray else get_array_descriptor(value, fabricarray)
+            setattr(inst._ctype, field, descriptor)
 
         cls.__setattr__(inst, field, value)
 
@@ -499,21 +651,31 @@ def _make_struct_field_setter(cls, field: str, var_type: type):
         if value is None:
             setattr(inst._ctype, field, var_type.__ctype__())
         else:
-            if not isinstance(value, indexedfabricarray):
-                raise TypeError(
-                    f"Struct field '{field}' expects a Warp indexed Fabric array, got {type(value).__name__}"
-                )
+            if type(value) is not indexedfabricarray:
+                check_array_family(value, indexedfabricarray, "a Warp indexed Fabric array")
             if not types_equal(value.dtype, var_type.dtype):
                 raise TypeError(
                     f"Struct field '{field}' expects dtype {type_repr(var_type.dtype)}, got {type_repr(value.dtype)}"
                 )
             check_array_ndim(value)
-            setattr(inst._ctype, field, value.__ctype__())
+            descriptor = (
+                value.__ctype__()
+                if type(value) is indexedfabricarray
+                else get_array_descriptor(value, indexedfabricarray)
+            )
+            setattr(inst._ctype, field, descriptor)
 
         cls.__setattr__(inst, field, value)
 
     def set_struct_value(inst, value):
         getattr(inst, field).assign(value)
+
+    def set_native_value(inst, value):
+        if value is None:
+            value = var_type()
+        if not isinstance(value, var_type):
+            raise TypeError(f"Struct field '{field}' expects {var_type.__name__}, got {type(value).__name__}")
+        setattr(inst._ctype, field, value)
 
     def set_vector_value(inst, value):
         # vector/matrix type, e.g. vec3
@@ -589,6 +751,8 @@ def _make_struct_field_setter(cls, field: str, var_type: type):
         return set_indexedfabricarray_value
     elif isinstance(var_type, Struct):
         return set_struct_value
+    elif warp._src.types.is_native_type(var_type):
+        return set_native_value
     elif _is_texture_type(var_type):
         return set_texture_value
     elif issubclass(var_type, ctypes.Array):
@@ -611,6 +775,7 @@ class Struct:
 
         annotations = get_annotations(self.cls)
         for label, type_ in annotations.items():
+            _validate_array_parameter_annotation(type_, f"Struct field '{label}'")
             self.vars[label] = Var(label, type_)
 
         fields = []
@@ -625,6 +790,8 @@ class Struct:
                 fields.append((label, indexedfabricarray_t))
             elif isinstance(var.type, Struct):
                 fields.append((label, var.type.ctype))
+            elif warp._src.types.is_native_type(var.type):
+                fields.append((label, var.type))
             elif issubclass(var.type, ctypes.Array):
                 fields.append((label, var.type))
             elif _is_texture_type(var.type):
@@ -750,6 +917,8 @@ class Struct:
             elif isinstance(var.type, Struct):
                 # nested struct
                 formats.append(var.type.numpy_dtype())
+            elif warp._src.types.is_native_type(var.type):
+                formats.append(np.dtype(var.type))
             elif issubclass(var.type, ctypes.Array):
                 scalar_typestr = type_typestr(var.type._wp_scalar_type_)
                 if len(var.type._shape_) == 1:
@@ -792,6 +961,9 @@ class Struct:
             elif isinstance(var.type, Struct):
                 # nested struct
                 value = var.type.from_ptr(ptr + offset)
+                setattr(instance, name, value)
+            elif warp._src.types.is_native_type(var.type):
+                value = ctypes.cast(ptr + offset, ctypes.POINTER(var.type)).contents
                 setattr(instance, name, value)
             elif issubclass(var.type, ctypes.Array):
                 # vector/matrix
@@ -897,7 +1069,10 @@ class _LValueOrigin:
 
     @staticmethod
     def _emit_indices(step: _LValueStep) -> str:
-        assert isinstance(step.payload, tuple)
+        if not isinstance(step.payload, tuple):
+            raise WarpCodegenError(
+                f"An indexed lvalue step must contain a tuple payload, got {type(step.payload).__name__}"
+            )
         return ", ".join(x.emit() for x in step.payload)
 
     @classmethod
@@ -1000,9 +1175,16 @@ class Var:
         # used to associate a view array Var with its parent array Var
         self.parent = None
 
+        # True for kernel and function parameters, whose type comes from the annotation rather
+        # than from the operation that produced the value
+        self.is_parameter = False
+
         # For Reference(T) vars, records the lvalue provenance used to derive
         # the adjoint storage pointer on demand.
         self.ref_origin: _LValueOrigin | None = None
+        self.array_slot: _ArraySlot | None = None
+        # Array and index count of an array element reference, so that loading it can use the array.
+        self.element_source: tuple[Var, int] | None = None
 
         # Used to associate the variable with the Python statement that resulted in it being created.
         self.relative_lineno = relative_lineno
@@ -1016,6 +1198,8 @@ class Var:
             return compute_type_str(f"wp::{t._wp_generic_type_str_}", t._wp_type_params_)
         elif isinstance(t, Struct):
             return t.native_name
+        elif warp._src.types.is_native_type(t):
+            return t._wp_native_type_.native_name
         elif hasattr(t, "_wp_native_name_"):
             return f"wp::{t._wp_native_name_}"
         elif t.__name__ in ("bool", "int", "float"):
@@ -1035,10 +1219,10 @@ class Var:
             classstr = f"wp::{concrete_array_type(t).__name__}"
             return f"{classstr}_t<{dtypestr}>"
         elif get_origin(t) is tuple:
-            dtypestr = ", ".join(Var.dtype_to_ctype(x) for x in get_args(t))
+            dtypestr = ", ".join(Var.type_to_ctype(x) for x in get_args(t))
             return f"wp::tuple_t<{dtypestr}>"
         elif is_tuple(t):
-            dtypestr = ", ".join(Var.dtype_to_ctype(x) for x in t.types)
+            dtypestr = ", ".join(Var.type_to_ctype(x) for x in t.types)
             classstr = f"wp::{type(t).__name__}"
             return f"{classstr}<{dtypestr}>"
         elif is_tile(t):
@@ -1114,6 +1298,13 @@ class Block:
         self.body_forward = []
         self.body_replay = []
         self.body_reverse = []
+        # Track the calls that actually execute during backward so validation
+        # catches unsafe mutations without rejecting forward-only calls protected
+        # by custom callbacks. Each edge is (function, call_adjoint). Keeping edges
+        # with their statements also handles loop conditions, whose reverse
+        # statements are discarded while their replay statements still execute.
+        self.replay_calls = set()
+        self.reverse_calls = set()
 
         # list of vars declared in this block
         self.vars = []
@@ -1136,13 +1327,31 @@ def apply_defaults(
     bound_args.arguments = dict(new_arguments)
 
 
+def _plain_parameter_count(signature: inspect.Signature) -> int | None:
+    """Return the number of parameters if all are positional-or-keyword without a default, else ``None``."""
+    params = signature.parameters.values()
+    if all(p.kind is p.POSITIONAL_OR_KEYWORD and p.default is p.empty for p in params):
+        return len(params)
+    return None
+
+
 def func_match_args(func, arg_types, kwarg_types, allow_erasure=False):
+    signature = func.signature
+    if type(arg_types) is tuple and kwarg_types == {} and func.defaults == {}:
+        # binding positional arguments to such parameters succeeds exactly when the counts are equal,
+        # so skip Signature.bind(), which is costly on this hot path
+        count = func.__dict__.get("_plain_parameter_count")
+        if count is None or count[0] is not signature:
+            count = func._plain_parameter_count = (signature, _plain_parameter_count(signature))
+        if count[1] is not None:
+            return len(arg_types) == count[1] and _match_bound_arg_types(func, arg_types, allow_erasure)
+
     try:
         # Try to bind the given arguments to the function's signature.
         # This is not checking whether the argument types are matching,
         # rather it's just assigning each argument to the corresponding
         # function parameter.
-        bound_arg_types = func.signature.bind(*arg_types, **kwarg_types)
+        bound_arg_types = signature.bind(*arg_types, **kwarg_types)
     except TypeError:
         return False
 
@@ -1153,8 +1362,10 @@ def func_match_args(func, arg_types, kwarg_types, allow_erasure=False):
         if k not in bound_arg_types.arguments
     }
     apply_defaults(bound_arg_types, default_arg_types)
-    bound_arg_types = tuple(bound_arg_types.arguments.values())
+    return _match_bound_arg_types(func, tuple(bound_arg_types.arguments.values()), allow_erasure)
 
+
+def _match_bound_arg_types(func, bound_arg_types, allow_erasure):
     # Check the given argument types against the ones defined on the function.
     for bound_arg_type, func_arg_type in zip(bound_arg_types, func.input_types.values(), strict=True):
         # Let the `value_func` callback infer the type.
@@ -1211,11 +1422,18 @@ def is_regular_builtin_callable_target(func):
     they need special codegen behavior that cannot be represented by replacing a
     callable parameter with a direct function call.
 
+    User functions registered as extra overloads of a built-in, such as the jet
+    overloads added by :class:`warp.JetSpace`, do not disqualify it: a call
+    through the parameter resolves among all overloads like a direct call to the
+    built-in, and a matching user overload is emitted as a regular user function
+    call.
+
     Args:
         func: Function object to check.
 
     Returns:
-        ``True`` if every overload of ``func`` is supported as a function target.
+        ``True`` if every built-in overload of ``func`` is supported as a function
+        target.
     """
 
     if not isinstance(func, warp._src.context.Function) or not func.is_builtin():
@@ -1223,9 +1441,11 @@ def is_regular_builtin_callable_target(func):
 
     overloads = getattr(func, "overloads", None) or (func,)
     for overload in overloads:
+        if not overload.is_builtin():
+            continue
+
         if (
-            not overload.is_builtin()
-            or overload.variadic
+            overload.variadic
             or overload.dispatch_func is not None
             or overload.lto_dispatch_func is not None
             or overload.skip_replay
@@ -1457,7 +1677,11 @@ def resolve_reference_call_func(adj, call_node, callable_arg_values=None):
     if callable_arg_values is None:
         callable_arg_values = {}
 
-    func, _ = adj.resolve_static_expression(call_node.func, eval_types=False)
+    func, path = adj.resolve_static_expression(call_node.func, eval_types=False)
+    if path and not isinstance(func, warp._src.context.Function):
+        attr = path[-1]
+        if func is warp:
+            func = warp._src.context.builtin_functions.get(attr)
     if func is None and isinstance(call_node.func, ast.Name):
         func = callable_arg_values.get(call_node.func.id)
 
@@ -1467,6 +1691,62 @@ def resolve_reference_call_func(adj, call_node, callable_arg_values=None):
         func = func.func
 
     return func
+
+
+def resolve_reference_call_func_once(adj, call_node, key, call_funcs, callable_arg_values):
+    """Resolve the function called by ``call_node``, once per callee name ``key`` in ``call_funcs``."""
+    if key in call_funcs:
+        return call_funcs[key]
+    func = resolve_reference_call_func(adj, call_node, callable_arg_values)
+    if key is not None:
+        call_funcs[key] = func
+    return func
+
+
+def resolve_reference_tid_aliases(adj, local_variables) -> frozenset[str]:
+    """Return local names that can resolve to ``wp.tid()`` during reference scans."""
+
+    tid_func = warp._src.context.builtin_functions["tid"]
+    tid_aliases = set()
+    aliases_by_source = {}
+
+    # Pair assignment targets with matching values, including nested tuple/list
+    # unpacking, so each local binding can be analyzed independently.
+    def iter_bindings(target, value):
+        if isinstance(target, ast.Name):
+            yield target.id, value
+        elif isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (ast.Tuple, ast.List)):
+            for target_item, value_item in zip(target.elts, value.elts, strict=False):
+                yield from iter_bindings(target_item, value_item)
+
+    # Seed direct ``wp.tid()`` aliases and record local-to-local edges in reverse
+    # so resolved sources can propagate to their dependent names.
+    for node in adj.syntax().reference_nodes:
+        if not isinstance(node, ast.Assign):
+            continue
+
+        for target in node.targets:
+            for name, value_node in iter_bindings(target, node.value):
+                if isinstance(value_node, ast.Name) and value_node.id in local_variables:
+                    aliases_by_source.setdefault(value_node.id, set()).add(name)
+                else:
+                    func, path = adj.resolve_static_expression(value_node, eval_types=False)
+                    if path and func is warp:
+                        func = warp._src.context.builtin_functions.get(path[-1])
+
+                    if func is tid_func:
+                        tid_aliases.add(name)
+
+    # Compute the transitive closure (for example, ``f = wp.tid; g = f; h = g``).
+    pending = list(tid_aliases)
+    while pending:
+        source = pending.pop()
+        for name in aliases_by_source.get(source, ()):
+            if name not in tid_aliases:
+                tid_aliases.add(name)
+                pending.append(name)
+
+    return frozenset(tid_aliases)
 
 
 def iter_call_callable_arg_targets(adj, func, call_node, callable_arg_values=None):
@@ -1488,6 +1768,21 @@ def iter_call_callable_arg_targets(adj, func, call_node, callable_arg_values=Non
         return
 
     arg_types, kwarg_types, resolved = resolve_call_arg_types(adj, call_node, callable_arg_values)
+
+    # Binding is costly; skip it unless an overload can take a function. Templates can when
+    # instantiated, and a custom get_overload() may dispatch anywhere. Checked after resolving
+    # the arguments, since resolving them may register overloads.
+    if (
+        type(func).get_overload is warp._src.context.Function.get_overload
+        and not func.user_templates
+        and not any(
+            warp._src.types.is_warp_function_annotation(arg_type)
+            for candidate in (func, *func.user_overloads.values())
+            for arg_type in candidate.input_types.values()
+        )
+    ):
+        return
+
     if resolved:
         overload = func.get_overload(arg_types, kwarg_types)
         func_candidates = (overload or func,)
@@ -1580,13 +1875,11 @@ def specialize_callable_func(func, callable_arg_values):
 def get_arg_type(arg: Var | Any) -> type:
     arg = strip_reference(arg)
 
-    # `Any` marks an unspecialized generic parameter. Return it unchanged so
-    # downstream signature logic can treat it as generic. Before Python 3.11
-    # `Any` is a `typing._SpecialForm` instance rather than a `type`, so the
-    # `isinstance(arg, type)` check below would otherwise fall through to
-    # `type(arg)` and yield `typing._SpecialForm`.
-    if arg is Any:
-        return Any
+    if isinstance(arg, Var):
+        if get_origin(arg.type) is tuple:
+            return get_args(arg.type)
+
+        return get_arg_type(arg.type)
 
     if isinstance(arg, str):
         return str
@@ -1609,12 +1902,6 @@ def get_arg_type(arg: Var | Any) -> type:
         ),
     ):
         return arg
-
-    if isinstance(arg, Var):
-        if get_origin(arg.type) is tuple:
-            return get_args(arg.type)
-
-        return get_arg_type(arg.type)
 
     if isinstance(arg, Sequence):
         return tuple(get_arg_type(x) for x in arg)
@@ -1679,37 +1966,117 @@ def synchronized(rlock: threading.RLock | None = None):
     return decorator
 
 
-class SlotAccessPlan(NamedTuple):
-    """Result of classifying an array-rooted composite-component write LHS.
+class _ArraySlot(NamedTuple):
+    """An evaluated array location, shared by stores and atomic updates.
 
-    Built by ``Adjoint._classify_slot_access`` without emitting any IR. The
-    AST nodes in ``array_indices_ast`` and the AST nodes interleaved in
-    ``access_parts`` are evaluated by the caller only after the access is
-    accepted, so a declined write never pollutes the IR.
+    Indices are values, never AST nodes: resolving a target evaluates each
+    index once. ``access`` selects a component of the indexed array element.
+    Only target expressions carry a slot; copying a value detaches it.
     """
 
-    root_var: Var
-    array_indices_ast: list  # list[ast.expr]: outer array subscripts, left-to-right
-    access_parts: list  # list[str | ast.expr]: str text segments + index AST nodes
-    slot_type: object  # informational leaf type; already validated against rhs_type
+    root: Var
+    indices: tuple[Var, ...]
+    access: str
+    type: object
+
+
+class _NonUnrolledConstantRange(NamedTuple):
+    """A constant ``range()`` lowered as a loop instead of being unrolled."""
+
+    start: int
+    stop: int
+    step: int
+
+    @property
+    def last(self):
+        """Return the last value visited by the range."""
+        return range(self.start, self.stop, self.step)[-1]
+
+    def forward_exit_condition(self, iterator):
+        """Return the C++ condition that terminates forward iteration."""
+        comparison = ">=" if self.step > 0 else "<="
+        return f"{iterator} {comparison} {self.stop}"
+
+    def reverse_exit_condition(self, iterator):
+        """Return the C++ condition that terminates reverse iteration."""
+        comparison = "<" if self.step > 0 else ">"
+        return f"{iterator} {comparison} {self.start}"
+
+
+def _dotted_name(node) -> str | None:
+    """Return ``"a.b.c"`` for a ``Name``-rooted attribute chain, else ``None``."""
+    parts = []
+    while type(node) is ast.Attribute:
+        parts.append(node.attr)
+        node = node.value
+    if type(node) is not ast.Name:
+        return None
+    parts.append(node.id)
+    return ".".join(reversed(parts))
+
+
+class _TreeSyntax:
+    """Syntax-only facts about a function tree: pure functions of the tree, so shareable across adjoints."""
+
+    __slots__ = (
+        "assigned_name_ids",
+        "assignment_call_dims",
+        "assignment_call_name_ids",
+        "reference_keys",
+        "reference_nodes",
+    )
+
+    def __init__(self, tree):
+        self.reference_nodes = tuple(iter_ast_nodes_of_types(tree, ast.Name, ast.Attribute, ast.Call, ast.Assign))
+        # per node, the dotted name it resolves (a call's callee); scans resolve each one once, so
+        # resolution must depend on nothing else from the node
+        self.reference_keys = tuple(
+            _dotted_name(node.func if type(node) is ast.Call else node) if type(node) is not ast.Assign else None
+            for node in self.reference_nodes
+        )
+        names = set()
+        # Unpacking arity of direct assignment calls, for ``wp.tid()`` dimension inference, and
+        # their bare callee names, so ``get_references()`` only resolves tid aliases when needed.
+        call_dims = {}
+        call_name_ids = set()
+        for node in self.reference_nodes:
+            if not isinstance(node, ast.Assign):
+                continue
+            pending = list(node.targets)
+            while pending:
+                target = pending.pop()
+                if isinstance(target, ast.Name):
+                    names.add(target.id)
+                elif isinstance(target, (ast.Tuple, ast.List)):
+                    pending.extend(target.elts)
+            if isinstance(node.value, ast.Call):
+                target = node.targets[0]
+                call_dims[node.value] = len(target.elts) if isinstance(target, ast.Tuple) else 1
+                if isinstance(node.value.func, ast.Name):
+                    call_name_ids.add(node.value.func.id)
+        self.assigned_name_ids = frozenset(names)
+        self.assignment_call_dims = call_dims
+        self.assignment_call_name_ids = frozenset(call_name_ids)
 
 
 class _SharedFunctionSource:
     """Extraction products shared by every Adjoint built from one code object.
 
-    Source, tree, and reference nodes are pure functions of the code object;
+    Source, tree, and syntax are pure functions of the code object;
     only reference *resolution* is rebind-sensitive and stays per-adjoint.
-    Sharing requires an unmutated tree, so transformers, explicit ``source=``,
-    and ``wp.static`` (which rewrites the tree) exclude an adjoint.
+    ``wp.static`` substitution never mutates this tree: it produces a
+    per-adjoint view (see ``replace_static_expressions``). Sharing requires
+    an unmutated tree, so transformers and explicit ``source=`` exclude an
+    adjoint.
     """
 
-    __slots__ = ("fun_lineno", "reference_nodes", "source", "tree")
+    __slots__ = ("fun_lineno", "source", "syntax", "tree")
 
     def __init__(self, source, fun_lineno, tree):
         self.source = source
         self.fun_lineno = fun_lineno
         self.tree = tree
-        self.reference_nodes = None
+        self.syntax = None
 
 
 def _shared_source_for_code(code):
@@ -1731,6 +2098,39 @@ def _store_shared_source(code, entry):
             del _shared_function_sources[_key]
 
     _shared_function_sources[key] = (weakref.ref(code, _remove), entry)
+
+
+class AdjointUnsupportedError(TypeError):
+    """Raised by an ``lto_dispatch_func`` that cannot build adjoint LTOs for the call it was given.
+
+    The error only reaches the user if the adjoint of the calling code is emitted, see
+    :meth:`Adjoint.lto_dispatch`.
+    """
+
+
+class LtoDispatchOptions(Mapping):
+    """Options for an ``lto_dispatch_func`` that note whether it was told to skip adjoint LTOs.
+
+    Not every dispatch has adjoint LTOs to build. Reading ``enable_backward``, or iterating
+    over the options, counts as asking.
+    """
+
+    def __init__(self, options: dict[str, Any]):
+        self._options = options
+        self.skipped_backward = False
+        """Whether the dispatch asked for ``enable_backward`` and the answer was ``False``."""
+
+    def __getitem__(self, key: str) -> Any:
+        if key == "enable_backward" and not self._options[key]:
+            self.skipped_backward = True
+        return self._options[key]
+
+    def __iter__(self) -> Iterator[str]:
+        self.skipped_backward = not self._options["enable_backward"]
+        return iter(self._options)
+
+    def __len__(self) -> int:
+        return len(self._options)
 
 
 class Adjoint:
@@ -1779,9 +2179,7 @@ class Adjoint:
                 adj._shared_source = shared
             else:
                 adj.source, adj.fun_lineno, adj.tree = adj.extract_function_source(func)
-                # The substring check conservatively matches the replace_static_expressions
-                # gate below; any wp.static kernel rewrites its tree and must not share it.
-                if code is not None and not transformers and "static" not in adj.source:
+                if code is not None and not transformers:
                     adj._shared_source = _SharedFunctionSource(adj.source, adj.fun_lineno, adj.tree)
                     _store_shared_source(code, adj._shared_source)
         else:
@@ -1789,7 +2187,8 @@ class Adjoint:
             adj.source = textwrap.dedent(source)
             adj.tree = ast.parse(adj.source)
 
-        assert adj.source is not None, f"Failed to extract source code for function {func.__name__}"
+        if adj.source is None:
+            raise WarpCodegenError(f"Expected source code for function '{func.__name__}', got None")
 
         # Indicates where the function definition starts (excludes decorators)
         adj.fun_def_lineno = None
@@ -1841,10 +2240,15 @@ class Adjoint:
         for name, type in adj.arg_types.items():
             # skip return hint
             if name == "return":
+                if issubclass(builtins.type(type), fixedarray):
+                    _validate_array_parameter_annotation(type, f"Return annotation of '{adj.fun_name}'")
                 continue
+
+            _validate_array_parameter_annotation(type, f"Argument '{name}' of '{adj.fun_name}'")
 
             # add variable for argument
             arg = Var(name, type, requires_grad=False)
+            arg.is_parameter = True
             adj.args.append(arg)
 
             if is_reference(type):
@@ -1881,14 +2285,14 @@ class Adjoint:
         # paths do not need to coordinate deterministic internals directly.
         adj.deterministic = DeterministicCodegen(adj)
 
-        # Cache of reference-candidate AST nodes, materialized once by ``reference_nodes()``.
-        # Reset to None if ``adj.tree`` is ever mutated after the cache is populated.
-        adj._reference_nodes = None
+        # Derived from ``adj.tree``; reset if the tree is mutated after it is populated.
+        adj._syntax = None
 
-    # allocate extra space for a function call that requires its
+    # allocate extra space for a builtin call that requires its
     # own shared memory space, we treat shared memory as a stack
-    # where each function pushes and pops space off, the extra
-    # quantity is the 'roofline' amount required for the entire kernel
+    # where each call pushes and pops space off, the extra
+    # quantity is the 'roofline' amount required for the entire kernel;
+    # user-function calls are added by get_total_required_shared()
     def alloc_shared_extra(adj, num_bytes):
         adj.max_required_extra_shared_memory = max(adj.max_required_extra_shared_memory, num_bytes)
 
@@ -1910,8 +2314,20 @@ class Adjoint:
     # returns the total number of bytes for a function
     # based on it's own requirements + worst case
     # requirements of any dependent functions
-    def get_total_required_shared(adj):
-        return adj.get_own_required_shared() + adj.max_required_extra_shared_memory
+    def get_total_required_shared(adj, memo=None):
+        # callee frames are read here rather than at the call site: a tile returned by a callee shares its
+        # type with the caller's variable, so the caller can still move it to shared storage afterwards
+        if memo is None:
+            # per traversal by default, so a callee is walked once and no total outlives a storage change;
+            # pass one memo to several calls only when no storage can change between them
+            memo = {}
+        total = memo.get(adj)
+        if total is None:
+            extra = adj.max_required_extra_shared_memory
+            for callee in adj.called_user_functions:
+                extra = max(extra, callee.adj.get_total_required_shared(memo))
+            total = memo[adj] = adj.get_own_required_shared() + extra
+        return total
 
     # backward counterpart of get_total_required_shared();
     # callee frames come from ModuleBuilder._propagate_backward_shared_memory
@@ -2077,6 +2493,10 @@ class Adjoint:
         adj.symbols = {}  # map from symbols to adjoint variables
         adj.variables = []  # list of local variables (in order)
         adj.deferred_static_expressions = []
+        # A constant range above max_unroll can justify a linear/contiguous
+        # CPU source specialization. LLVM's loop vectorizer runs independently
+        # at O2/O3; this flag does not restrict which loops it may vectorize.
+        adj.has_non_unrolled_constant_loop = False
 
         adj.return_var = None  # return type for function or kernel
         adj.loop_symbols = []  # symbols at the start of each loop
@@ -2104,10 +2524,15 @@ class Adjoint:
         adj.called_user_functions = {}
 
         # Exact launch metadata derived from calls reached by this build.
+        adj.uses_tid = False
         adj.uses_scalar_tid = False
 
         # wp.ref[T] callees lacking a manual adjoint; rejected post-build, once used_by_backward_kernel is final
         adj.unvalidated_ref_calls = []
+
+        # Slot overwrites that cannot generate an adjoint. Backward use may
+        # only become known after a shared helper has already been built.
+        adj.slot_augassign_error: str | None = None
 
         # Function-specialized functions replace selected argument Vars with
         # Function objects so calls like `op(x)` resolve statically.
@@ -2126,19 +2551,13 @@ class Adjoint:
             # code to the CUDA/C++ file to avoid a broken function from affecting
             # the compilation of valid ones.
             adj._validate_return_type()
+            adj.deterministic.end_build()
 
         except Exception as original_exc:
             try:
-                lineno = adj.lineno + adj.fun_lineno
-                line = adj.source_lines[adj.lineno]
-                msg = f'Error while parsing function "{adj.fun_name}" at {adj.filename}:{lineno}:\n{line}\n'
-
-                # Combine the new message with the original exception's arguments
-                new_args = (";".join([msg] + [str(a) for a in original_exc.args]),)
-
                 # Enhance the original exception with parser context before re-raising.
                 # 'from None' is used to suppress Python's chained exceptions for a cleaner error output.
-                raise type(original_exc)(*new_args).with_traceback(original_exc.__traceback__) from None
+                raise adj.with_location(original_exc).with_traceback(original_exc.__traceback__) from None
             finally:
                 adj.builder = None
 
@@ -2146,9 +2565,7 @@ class Adjoint:
             for a in adj.args:
                 if isinstance(a.type, Struct):
                     builder.build_struct_recursive(a.type)
-                elif warp._src.types.matches_array_class(a.type, warp._src.types.array) and isinstance(
-                    a.type.dtype, Struct
-                ):
+                elif warp._src.types.is_array(a.type) and isinstance(a.type.dtype, Struct):
                     builder.build_struct_recursive(a.type.dtype)
 
             # release builder reference for GC
@@ -2213,7 +2630,7 @@ class Adjoint:
         return s
 
     # generates a list of formatted args
-    def format_args(adj, prefix, args):
+    def format_args(adj, prefix, args, *, call_mode="forward"):
         arg_strs = []
 
         for a in args:
@@ -2222,7 +2639,10 @@ class Adjoint:
             elif isinstance(a, warp._src.context.Function):
                 # functions don't have a var_ prefix so strip it off here
                 if prefix == "var":
-                    arg_strs.append(f"{a.namespace}{a.native_func}")
+                    if call_mode == "forward":
+                        arg_strs.append(f"{a.namespace}{a.native_func}")
+                    else:
+                        arg_strs.append(adj.replay_function(a, reverse=call_mode == "reverse"))
                 else:
                     arg_strs.append(f"{a.namespace}{prefix}_{a.native_func}")
             elif is_reference(a.type):
@@ -2234,9 +2654,19 @@ class Adjoint:
 
         return arg_strs
 
+    def replay_function(adj, func, native_name=None, *, reverse=False):
+        """Select the emitted replay target and record any automatic forward call."""
+        name = native_name or func.native_func
+        if func.custom_replay_func is not None or func.replay_snippet is not None:
+            return f"{func.namespace}replay_{name}"
+        if not func.is_builtin() or getattr(func, "_external_builtin_contract", None) is not None:
+            calls = adj.blocks[-1].reverse_calls if reverse else adj.blocks[-1].replay_calls
+            calls.add((func, False))
+        return f"{func.namespace}{name}"
+
     # generates argument string for a forward function call
-    def format_forward_call_args(adj, args, use_initializer_list):
-        arg_str = ", ".join(adj.format_args("var", args))
+    def format_forward_call_args(adj, args, use_initializer_list, *, replay=False):
+        arg_str = ", ".join(adj.format_args("var", args, call_mode="replay" if replay else "forward"))
         if use_initializer_list:
             return f"{{{arg_str}}}"
         return arg_str
@@ -2254,7 +2684,9 @@ class Adjoint:
     ):
         if extra_args is None:
             extra_args = []
-        formatted_var = adj.format_args("var", args_var)
+        # Native adjoints can invoke their primal callable to recompute outputs.
+        # Use its replay implementation while retaining adj_<original> below.
+        formatted_var = adj.format_args("var", args_var, call_mode="reverse")
         formatted_extra = adj.format_args("var", extra_args)
         formatted_out = []
         if has_output_args and (require_original_output_arg or len(args_out) > 1):
@@ -2393,13 +2825,55 @@ class Adjoint:
         if line_directive := adj.get_line_directive(statement, adj.lineno):
             adj.blocks[-1].body_reverse.append(line_directive)
 
+    def array_slot_adjoint(adj, root: Var) -> str:
+        """Resolve gradient storage for a component update without rebinding descriptors.
+
+        A missing enclosing gradient falls back to the primal array's ``grad``
+        pointer in the native slot adjoint, matching whole-array stores.
+        """
+        origin = adj.reference_origin_for_var(root)
+        if origin is None:
+            return root.emit_adj()
+        array_type = strip_reference(root.type)
+        adjoint_expression = origin.root.emit_adj()
+        if origin.root_is_ref_parameter:
+            adjoint_expression = f"*({adjoint_expression})"
+        if not origin.steps:
+            return adjoint_expression
+
+        current_type = strip_reference(origin.root.type)
+        statements = [f"auto slot_adj_0 = {adjoint_expression};"]
+        for index, step in enumerate(origin.steps):
+            source = f"slot_adj_{index}"
+            if step.kind in ("array", "view"):
+                # Fabric views return plain arrays, but their source descriptors
+                # do not carry gradient storage. Use the native slot fallback.
+                if not warp._src.types.matches_array_class(current_type, warp._src.types.array):
+                    return root.emit_adj()
+                statements.append(f"if (!{source}.data) return {{}};")
+                if step.kind == "array":
+                    current_type = current_type.dtype
+            elif step.kind == "field":
+                current_type = strip_reference(_aggregate_vars(current_type)[step.payload].type)
+            else:
+                return root.emit_adj()
+            # Integer-indexed views require an lvalue descriptor. Materialize
+            # each step locally so chained views remain valid C++ expressions.
+            statements.append(f"auto slot_adj_{index + 1} = {origin._emit_step_lvalue(source, step)};")
+        statements.append(f"return slot_adj_{len(origin.steps)};")
+        return f"([&]() -> {Var.type_to_ctype(array_type)} {{ {' '.join(statements)} }}())"
+
     def add_constant(adj, n):
         output = adj.add_var(type=get_arg_type(n), constant=n)
         return output
 
     def load(adj, var):
         if is_reference(var.type):
-            var = adj.add_builtin_call("load", [var])
+            if var.element_source is None:
+                var = adj.add_builtin_call("load", [var])
+            else:
+                array, ndim = var.element_source
+                var = adj.add_builtin_call("load", [var, array, adj.add_constant(ndim)])
         return var
 
     def add_comp(adj, op_strings, left, comps):
@@ -2646,6 +3120,59 @@ class Adjoint:
 
         return func, bound_args, bound_arg_nodes
 
+    def emits_adjoint(adj) -> bool:
+        """Return whether the adjoint of this function is generated.
+
+        A custom gradient replaces the generated adjoint of its function, and a function that
+        calls ``wp.grad()`` has none. Whether a kernel with the backward pass enabled or
+        ``wp.grad()`` reaches the function is only final once
+        :class:`~warp._src.context.ModuleBuilder` has built the whole module.
+
+        This does not describe a kernel, whose adjoint follows its ``enable_backward`` option.
+        """
+        if adj.skip_reverse_codegen or adj.custom_reverse_mode:
+            return False
+        return (adj.used_by_backward_kernel or adj.force_adjoint_codegen) and not adj.uses_grad_call
+
+    def with_location(adj, error: Exception) -> Exception:
+        """Return a copy of ``error`` whose message starts with the line of this code being built."""
+        lineno = adj.lineno + adj.fun_lineno
+        line = adj.source_lines[adj.lineno]
+        msg = f'Error while parsing function "{adj.fun_name}" at {adj.filename}:{lineno}:\n{line}\n'
+        return type(error)(";".join([msg] + [str(a) for a in error.args]))
+
+    def lto_dispatch_options(adj) -> LtoDispatchOptions:
+        """Return the options for a builtin's ``lto_dispatch_func`` called while building this code.
+
+        These are the builder options with ``enable_backward`` replaced by whether this code's
+        adjoint can be emitted, which decides whether the dispatch builds adjoint LTOs. The module
+        option alone misses a kernel's own ``enable_backward``.
+        """
+        # builds without a module builder only infer types and metadata, and their code is not compiled
+        enable_backward = adj.builder is not None and adj.builder.lto_enable_backward(adj)
+        return LtoDispatchOptions(adj.builder_options | {"enable_backward": enable_backward})
+
+    def lto_dispatch(adj, func, return_type, output_list, bound_args):
+        """Return the result of a builtin's ``lto_dispatch_func`` for a call in this code.
+
+        A dispatch that cannot build the adjoint LTOs it is asked for raises
+        :class:`AdjointUnsupportedError`. That only matters if the adjoint of this code is emitted,
+        so the builder gets the error and the dispatch runs again without adjoint LTOs.
+        """
+        options = adj.lto_dispatch_options()
+        args = (func.input_types, return_type, output_list, bound_args)
+        try:
+            dispatched = func.lto_dispatch_func(*args, options=options, builder=adj.builder)
+        except AdjointUnsupportedError as refusal:
+            adj.builder.adjoint_unsupported(adj, TypeError(*refusal.args))
+            options = LtoDispatchOptions(adj.builder_options | {"enable_backward": False})
+            dispatched = func.lto_dispatch_func(*args, options=options, builder=adj.builder)
+
+        # only a dispatch that asked can have left out adjoint LTOs
+        if adj.builder is not None and options.skipped_backward:
+            adj.builder.adjoints_without_adjoint_ltos.add(adj)
+        return dispatched
+
     def add_call(
         adj,
         func,
@@ -2668,6 +3195,8 @@ class Adjoint:
             kwarg_nodes=kwarg_nodes,
         )
 
+        func_is_builtin = func.is_builtin()
+
         def return_value(output):
             if return_resolved:
                 return output, func, bound_args
@@ -2683,7 +3212,7 @@ class Adjoint:
         # returned here, and a const-qualified C++ variable cannot be passed
         # by non-const reference to functions that write through it.
         if (
-            func.is_builtin()
+            func_is_builtin
             and func.value_type in (float64, int64, uint64)
             and func.native_func == func.value_type.__name__
             and len(bound_args) == 1
@@ -2695,17 +3224,27 @@ class Adjoint:
                 if type(raw) in warp._src.types.scalar_types:
                     raw = raw.value
                 if isinstance(raw, builtins.int) or (isinstance(raw, builtins.float) and not math.isnan(raw)):
-                    # Repurpose the original arg variable: change its type to
-                    # the 64-bit target and clear its constant so it emits as
-                    # an uninitialized variable of the correct type, avoiding
-                    # compiler warnings from narrowing a 64-bit literal.
-                    arg.type = func.value_type
-                    arg.constant = None
-                    adj.add_forward(f"var_{arg} = {constant_str(func.value_type(raw))};")
-                    return return_value(arg)
+                    # A literal argument's Var belongs to this call alone, so
+                    # repurpose it as the 64-bit output: it then never emits a
+                    # narrowing constant initializer. Any other constant Var
+                    # (a named or global constant, an unrolled loop index) is
+                    # shared through the symbol table, and retyping it would
+                    # change every other use, e.g. `BINS - 1` after
+                    # `wp.float64(BINS)`; give the result its own Var instead.
+                    arg_node = next(iter(bound_arg_nodes.values()), None)
+                    owned_literal = isinstance(arg_node, ast.Constant) or (
+                        isinstance(arg_node, ast.UnaryOp)
+                        and isinstance(arg_node.op, ast.USub)
+                        and isinstance(arg_node.operand, ast.Constant)
+                    )
+                    output = arg if owned_literal else adj.add_var(func.value_type)
+                    output.type = func.value_type
+                    output.constant = None
+                    adj.add_forward(f"var_{output} = {constant_str(func.value_type(raw))};")
+                    return return_value(output)
 
         # if it is a user-function then build it recursively
-        if not func.is_builtin():
+        if not func_is_builtin:
             # record the call-graph edge for the post-build propagation passes
             adj.called_user_functions.setdefault(func, None)
             # If the function called is a user function,
@@ -2720,14 +3259,6 @@ class Adjoint:
 
             elif func not in adj.builder.functions:
                 adj.builder.build_function(func)
-                # add custom grad, replay functions to the list of functions
-                # to be built later (invalid code could be generated if we built them now)
-                # so that they are not missed when only the forward function is imported
-                # from another module
-                if func.custom_grad_func:
-                    adj.builder.deferred_functions.append(func.custom_grad_func)
-                if func.custom_replay_func:
-                    adj.builder.deferred_functions.append(func.custom_replay_func)
 
             adj.deterministic.include_function_call(func, bound_args)
 
@@ -2769,6 +3300,7 @@ class Adjoint:
 
         # Deterministic mode: intercept atomic builtins and emit scatter or
         # two-pass code instead of the normal atomic call.
+        adj.deterministic.track_array_access(func, bound_args)
         det_output = adj.deterministic.emit_atomic_call(
             func, bound_args, return_type, output, output_list, return_value_used=return_value_used
         )
@@ -2785,8 +3317,8 @@ class Adjoint:
         extra_shared_memory = 0
         func_arg_names = tuple(bound_args.keys())
         if func.lto_dispatch_func is not None:
-            func_args, template_args, _ltoirs, extra_shared_memory = func.lto_dispatch_func(
-                func.input_types, return_type, output_list, bound_args, options=adj.builder_options, builder=adj.builder
+            func_args, template_args, _ltoirs, extra_shared_memory = adj.lto_dispatch(
+                func, return_type, output_list, bound_args
             )
         elif func.dispatch_func is not None:
             func_args, template_args = func.dispatch_func(func.input_types, return_type, bound_args)
@@ -2794,7 +3326,7 @@ class Adjoint:
             func_arg_names = tuple(
                 name
                 for name in bound_args
-                if func.is_builtin() or not warp._src.types.is_warp_function_annotation(func.input_types.get(name))
+                if func_is_builtin or not warp._src.types.is_warp_function_annotation(func.input_types.get(name))
             )
             func_args = tuple(bound_args[name] for name in func_arg_names)
             # Function parameters are specialization inputs, not C++ arguments.
@@ -2804,14 +3336,22 @@ class Adjoint:
         func_name = compute_type_str(func.native_func, template_args)
         use_initializer_list = func.initializer_list_func(bound_args, return_type)
 
-        # For user functions, check which parameters are wp.ref[T] / Reference(T)
-        # so we can pass pointer-shaped IR through without creating copies.
-        parameter_types = func.input_types if not func.is_builtin() else {}
+        # User functions take pointer-shaped references. External native functions
+        # bind the same addressable storage through ordinary C++ reference parameters.
+        external_builtin = getattr(func, "_external_builtin_contract", None) is not None
+        parameter_types = func.input_types if not func_is_builtin or external_builtin else {}
         func_has_ref_params = any(is_reference(t) for t in parameter_types.values())
+
+        # Non-differentiable external calls still run during replay. Record mutable
+        # references independently of reverse-call generation so backward use is
+        # rejected after the full call graph is known.
+        if external_builtin and func_has_ref_params:
+            adj.unvalidated_ref_calls.append(func)
 
         fwd_args = []
         reverse_adj_args = []
         reverse_prelude = []
+        callable_args = ()
         for i, func_arg in enumerate(func_args):
             arg_name = func_arg_names[i] if i < len(func_arg_names) else None
             parameter_type = parameter_types.get(arg_name)
@@ -2825,17 +3365,29 @@ class Adjoint:
                     expected_type=parameter_type,
                     purpose=f"wp.ref[{type_repr(parameter_type.value_type)}] parameter",
                 )
-                reverse_arg_var = Var(
-                    adj.emit_ref_adjoint_pointer(func_arg_var, prelude=reverse_prelude),
-                    parameter_type,
-                    prefix=False,
-                )
+                if external_builtin:
+                    func_arg_var = Var(f"*({func_arg_var.emit()})", parameter_type.value_type, prefix=False)
+                    reverse_arg_var = func_arg_var
+                else:
+                    reverse_arg_var = Var(
+                        adj.emit_ref_adjoint_pointer(func_arg_var, prelude=reverse_prelude),
+                        parameter_type,
+                        prefix=False,
+                    )
             elif not isinstance(func_arg, (Reference, warp._src.context.Function)):
                 func_arg_var = adj.load(func_arg)
                 reverse_arg_var = strip_reference(func_arg)
             else:
                 func_arg_var = func_arg
                 reverse_arg_var = strip_reference(func_arg)
+
+            if isinstance(func_arg_var, warp._src.context.Function):
+                callable_args += (func_arg_var,)
+                adj.validate_external_adjoint(func_arg_var)
+                if getattr(func_arg_var, "_external_builtin_contract", None) is not None and any(
+                    is_reference(typ) for typ in func_arg_var.input_types.values()
+                ):
+                    adj.unvalidated_ref_calls.append(func_arg_var)
 
             # if the argument is a function (and not a builtin), then build it recursively
             if isinstance(func_arg_var, warp._src.context.Function) and not func_arg_var.is_builtin():
@@ -2860,48 +3412,89 @@ class Adjoint:
         det_args = adj.deterministic.call_args(func, bound_args)
         replay_det_args = adj.deterministic.replay_call_args(func, bound_args, det_args)
 
-        if return_type is None:
-            # handles expression (zero output) functions, e.g.: void do_something();
-            forward_call = f"{func.namespace}{func_name}({adj.format_forward_call_args(fwd_args + det_args, use_initializer_list)});"
+        # Select the same replay target for void, scalar, and multiple outputs.
+        # Function-valued arguments follow that selection too, including when
+        # the enclosing native implementation invokes them during its adjoint.
+        call_outputs = output_list if len(output_list) > 1 else []
+        assignment = f"var_{output} = " if len(output_list) == 1 else ""
+        forward_args = adj.format_forward_call_args(fwd_args + det_args + call_outputs, use_initializer_list)
+        forward_call = f"{assignment}{func.namespace}{func_name}({forward_args});"
+        if func.skip_replay:
             replay_call = forward_call
-            if func.custom_replay_func is not None or func.replay_snippet is not None:
-                replay_call = f"{func.namespace}replay_{func_name}({adj.format_forward_call_args(fwd_args + replay_det_args, use_initializer_list)});"
-
-        elif not isinstance(return_type, Sequence) or len(return_type) == 1:
-            # handle simple function (one output)
-            forward_call = f"var_{output} = {func.namespace}{func_name}({adj.format_forward_call_args(fwd_args + det_args, use_initializer_list)});"
+        elif (
+            not callable_args
+            and replay_det_args == det_args
+            and func.custom_replay_func is None
+            and func.replay_snippet is None
+        ):
+            # Most calls replay verbatim. Reuse their formatted arguments and
+            # record only calls whose bodies need backward-safety validation.
             replay_call = forward_call
-            if func.custom_replay_func is not None:
-                replay_call = f"var_{output} = {func.namespace}replay_{func_name}({adj.format_forward_call_args(fwd_args + replay_det_args, use_initializer_list)});"
-
+            if not func_is_builtin or external_builtin:
+                adj.blocks[-1].replay_calls.add((func, False))
         else:
-            # handle multiple value functions
-            forward_call = f"{func.namespace}{func_name}({adj.format_forward_call_args(fwd_args + det_args + output, use_initializer_list)});"
-            replay_call = forward_call
+            replay_name = adj.replay_function(func, func_name)
+            replay_args = adj.format_forward_call_args(
+                fwd_args + replay_det_args + call_outputs, use_initializer_list, replay=True
+            )
+            replay_call = f"{assignment}{replay_name}({replay_args});"
 
         forward_call, replay_call = adj.deterministic.wrap_unintercepted_side_effect_atomic(
             func, forward_call, replay_call, return_value_used=return_value_used
         )
-
-        if func.skip_replay:
-            adj.add_forward(forward_call, replay="// " + replay_call)
-        else:
-            adj.add_forward(forward_call, replay=replay_call)
+        adj.add_forward(forward_call, replay="// " + replay_call if func.skip_replay else replay_call)
 
         # Skip reverse call generation for functions that use warp.grad() - they don't have
         # meaningful adjoints (the gradient of a gradient call is not supported).
-        skip_reverse = not func.is_builtin() and func.adj.uses_grad_call
+        skip_reverse = not func_is_builtin and func.adj.uses_grad_call
         # Higher-order built-ins pass callable args to native adjoint helpers.
         # Only generate the reverse call when those callables have adjoints.
-        has_nondifferentiable_callable_arg = any(
-            isinstance(arg, warp._src.context.Function) and not arg.is_differentiable for arg in func_args
-        )
+        has_nondifferentiable_callable_arg = callable_args and any(not arg.is_differentiable for arg in callable_args)
+        if external_builtin and func.is_differentiable:
+            adj.validate_external_adjoint(
+                func, (arg.type for arg in (*func_args, *output_list) if isinstance(arg, Var))
+            )
 
-        if func.is_differentiable and func_args and not skip_reverse and not has_nondifferentiable_callable_arg:
+        requests_reverse = (
+            func.is_differentiable and func_args and not skip_reverse and not has_nondifferentiable_callable_arg
+        )
+        # Ordinary Warp calls need no native-boundary analysis. Native snippets
+        # also need the deeper check for native values nested in Warp structs.
+        supports_native_adjoint = requests_reverse and (
+            (
+                func.native_snippet is None
+                and not any(
+                    isinstance(arg, Var) and adj.type_contains_native_value(arg.type)
+                    for arg in (*func_args, *output_list)
+                )
+            )
+            or adj.supports_native_adjoint(
+                func,
+                (arg.type for arg in func_args if isinstance(arg, Var)),
+                (out.type for out in output_list),
+            )
+        )
+        if (
+            requests_reverse
+            and not supports_native_adjoint
+            and not func_is_builtin
+            and (
+                any(not adj.type_contains_native_value(out.type) for out in output_list)
+                or any(adj.type_has_ordinary_array(arg.type) for arg in func_args if isinstance(arg, Var))
+            )
+        ):
+            # Ordinary return values and potential array writes must not lose
+            # derivatives at an unsupported boundary. Native-only results are
+            # inactive, but do not establish that array arguments are read-only.
+            # Validate this requested edge only if backward execution reaches
+            # it; calls used forward inside custom callbacks remain legal.
+            adj.blocks[-1].reverse_calls.add((func, True))
+
+        if requests_reverse and supports_native_adjoint:
             # Ref-param functions are not automatically differentiable and a silent skip would
             # produce wrong gradients, but used_by_backward_kernel is not known yet (callers may
             # still be built); ModuleBuilder rejects the recorded calls once it is final
-            if func_has_ref_params and not adj.has_manual_ref_adjoint(func):
+            if func_has_ref_params and not external_builtin and not adj.has_manual_ref_adjoint(func):
                 adj.unvalidated_ref_calls.append(func)
             adj_args = tuple(reverse_adj_args)
             reverse_has_output_args = (
@@ -2918,24 +3511,26 @@ class Adjoint:
                 require_original_output_arg=func.require_original_output_arg,
             )
             if arg_str is not None:
-                if func.lto_dispatch_func is not None:
+                if func.lto_dispatch_func is not None or func.adjoint_uses_template_args:
                     adj_func_name = compute_type_str(func.native_func, template_args)
                 else:
                     adj_func_name = func.native_func
                 reverse_call = f"{func.namespace}adj_{adj_func_name}({arg_str});"
-                if adj.deterministic.enabled and func.is_builtin() and func.key == "address":
+                if adj.deterministic.enabled and func_is_builtin and func.key == "address":
                     reverse_call = adj.deterministic.adjoint_address_call(fwd_args, output_list, reverse_call)
                 adj.add_reverse(reverse_call)
+                if not func_is_builtin:
+                    adj.blocks[-1].reverse_calls.add((func, True))
+                for target in callable_args:
+                    if not target.is_builtin():
+                        adj.blocks[-1].reverse_calls.add((target, True))
                 for statement in reversed(reverse_prelude):
                     adj.add_reverse(statement)
 
-        # update our smem roofline requirements based on any
-        # shared memory required by the dependent function call
-        if not func.is_builtin():
-            adj.alloc_shared_extra(func.adj.get_total_required_shared() + extra_shared_memory)
-        else:
-            adj.alloc_shared_extra(extra_shared_memory)
-        # user-function callee frames are folded in post-build by ModuleBuilder._propagate_backward_shared_memory
+        # update our smem roofline requirements based on any shared memory required by the builtin;
+        # user-function callee frames are added by get_total_required_shared() in the forward pass
+        # and folded in post-build by ModuleBuilder._propagate_backward_shared_memory in the backward pass
+        adj.alloc_shared_extra(extra_shared_memory)
         # x2: the builtin's adjoint needs LTO workspace too; matches the previous blanket backward sizing
         adj.alloc_shared_extra_backward(extra_shared_memory * 2)
 
@@ -2944,6 +3539,77 @@ class Adjoint:
     def add_builtin_call(adj, func_name, args, min_outputs=None, return_value_used=True):
         func = warp._src.context.builtin_functions[func_name]
         return adj.add_call(func, args, {}, {}, min_outputs=min_outputs, return_value_used=return_value_used)
+
+    @staticmethod
+    def supports_native_adjoint(func, input_types, output_types):
+        """Keep native context inactive without suppressing generated Warp derivatives."""
+        if not warp._src.types._native_value_types:
+            return True
+        input_types = tuple(input_types)
+        output_types = tuple(output_types)
+        if func.custom_grad_func is not None or func.adj_native_snippet is not None:
+            return True
+        # Warp structs can hold differentiable fields beside native context.
+        # That context still needs an explicit derivative in native snippets.
+        if func.native_snippet is not None and any(
+            Adjoint.type_contains_native_context(typ) for typ in (*input_types, *output_types)
+        ):
+            return False
+        native_output = any(Adjoint.type_contains_native_value(typ) for typ in output_types)
+        if not native_output and not any(Adjoint.type_contains_native_value(typ) for typ in input_types):
+            return True
+        if native_output and (
+            func.is_builtin() or any(not Adjoint.type_contains_native_value(typ) for typ in output_types)
+        ):
+            return False
+        if not func.is_builtin():
+            # Native-only returns stay inactive, but a Warp body may also write
+            # ordinary arrays whose derivatives must not be suppressed.
+            return True
+        # Generated struct adjoints already omit native fields while retaining
+        # ordinary differentiable fields. Other builtins need a native contract.
+        return any(isinstance(typ, Struct) and func is typ.value_constructor for typ in output_types)
+
+    @staticmethod
+    def type_contains_native_context(var_type):
+        """Include native fields inside otherwise differentiable Warp aggregates."""
+        var_type = strip_reference(var_type)
+        if is_array(var_type):
+            return Adjoint.type_contains_native_context(var_type.dtype)
+        if isinstance(var_type, Struct):
+            return any(Adjoint.type_contains_native_context(var.type) for var in var_type.vars.values())
+        if isinstance(var_type, tuple_t):
+            return any(Adjoint.type_contains_native_context(typ) for typ in var_type.types)
+        return warp._src.types.is_native_type(var_type)
+
+    @staticmethod
+    def type_has_ordinary_array(var_type):
+        """Find potential ordinary array outputs, including nested Warp fields."""
+        var_type = strip_reference(var_type)
+        if is_array(var_type):
+            return not Adjoint.type_contains_native_value(var_type)
+        if isinstance(var_type, Struct):
+            return any(Adjoint.type_has_ordinary_array(var.type) for var in var_type.vars.values())
+        if isinstance(var_type, tuple_t):
+            return any(Adjoint.type_has_ordinary_array(typ) for typ in var_type.types)
+        return False
+
+    @staticmethod
+    def validate_external_adjoint(func, argument_types=()):
+        """Reject native-value signatures without an external adjoint contract."""
+        if (
+            getattr(func, "_external_builtin_contract", None) is not None
+            and func.is_differentiable
+            and any(
+                Adjoint.type_contains_native_value(typ)
+                for typ in (*func.input_types.values(), func.value_type, *argument_types)
+            )
+        ):
+            raise WarpCodegenError(
+                f"External function '{func.key}' uses native value types without adjoint storage; "
+                "register it as non-differentiable and use a @wp.func_grad wrapper "
+                "to differentiate its Warp arguments."
+            )
 
     def add_grad_call(adj, func, args, kwargs):
         """Generate code for calling the gradient of a function via warp.grad().
@@ -2981,6 +3647,8 @@ class Adjoint:
         if not func.is_builtin():
             # Force adjoint code generation for the function.
             func.adj.force_adjoint_codegen = True
+            if adj.builder is not None:
+                adj.builder.wp_grad_targets.add(func)
 
             # Build the function if not already built
             if adj.builder is None:
@@ -3017,26 +3685,37 @@ class Adjoint:
         # Determine if we need to include the forward output in the adjoint call.
         # Builtins with require_original_output_arg=True or multiple outputs need it.
         # User functions don't include it (unless multiple outputs).
-        include_fwd_output = func.require_original_output_arg or len(return_types) > 1
+        adj.validate_external_adjoint(func, (*bound_arg_types.values(), *return_types))
+        if any(adj.type_contains_native_value(typ) for typ in return_types):
+            raise WarpCodegenError(
+                f"Cannot compute gradient of '{func.key}': native value outputs do not have a gradient seed."
+            )
+
+        if not adj.supports_native_adjoint(func, bound_arg_types.values(), return_types):
+            raise WarpCodegenError(
+                f"Cannot compute gradient of '{func.key}': native context requires a Warp function body "
+                "or an explicit custom gradient."
+            )
+
+        include_fwd_output = (
+            func.require_original_output_arg or len(return_types) > 1
+        ) and func.custom_grad_func is None
 
         # Call the forward function first to get the output value(s)
         # (needed for adjoint functions that require the original output)
         fwd_output_vars = []
         if include_fwd_output:
-            if len(return_types) == 1:
-                # Single return value
-                fwd_out = adj.add_var(return_types[0])
-                fwd_args_str = ", ".join(arg.emit() for arg in fwd_args_loaded)
-                adj.add_forward(f"{fwd_out.emit()} = {func.namespace}{func.native_func}({fwd_args_str});")
-                fwd_output_vars.append(fwd_out)
-            else:
-                # Multiple return values
-                for ret_type in return_types:
-                    fwd_out = adj.add_var(ret_type)
-                    fwd_output_vars.append(fwd_out)
-                fwd_args_str = ", ".join(arg.emit() for arg in fwd_args_loaded)
-                out_args_str = ", ".join(v.emit() for v in fwd_output_vars)
-                adj.add_forward(f"{func.namespace}{func.native_func}({fwd_args_str}, {out_args_str});")
+            if not func.is_builtin():
+                adj.called_user_functions.setdefault(func, None)
+            fwd_output_vars = [adj.add_var(typ) for typ in return_types]
+            call_outputs = fwd_output_vars if len(return_types) > 1 else []
+            assignment = f"{fwd_output_vars[0].emit()} = " if len(return_types) == 1 else ""
+            arg_str = ", ".join(arg.emit() for arg in (*fwd_args_loaded, *call_outputs))
+            replay_name = adj.replay_function(func)
+            adj.add_forward(
+                f"{assignment}{func.namespace}{func.native_func}({arg_str});",
+                replay=f"{assignment}{replay_name}({arg_str});",
+            )
 
         # Create local variables for adjoint inputs initialized to 0
         adj_input_vars = []
@@ -3049,8 +3728,7 @@ class Adjoint:
         adj_ret_vars = []
         for ret_type in return_types:
             local_var = adj.add_var(ret_type)
-            ctype = Var.type_to_ctype(ret_type)
-            adj.add_forward(f"{local_var.emit()} = {ctype}(1);")
+            adj.add_forward(f"{local_var.emit()} = {local_var.ctype()}(1);")
             adj_ret_vars.append(local_var)
 
         # Build arguments for calling the adjoint function.
@@ -3095,11 +3773,13 @@ class Adjoint:
             adj.add_forward("return;", f"goto label{adj.label_count};")
         elif len(var) == 1:
             adj.add_forward(f"return {var[0].emit()};", f"goto label{adj.label_count};")
-            adj.add_reverse("adj_" + str(var[0]) + " += adj_ret;")
+            if not adj.type_contains_native_value(var[0].type):
+                adj.add_reverse("adj_" + str(var[0]) + " += adj_ret;")
         else:
             for i, v in enumerate(var):
                 adj.add_forward(f"ret_{i} = {v.emit()};")
-                adj.add_reverse(f"adj_{v} += adj_ret_{i};")
+                if not adj.type_contains_native_value(v.type):
+                    adj.add_reverse(f"adj_{v} += adj_ret_{i};")
             adj.add_forward("return;", f"goto label{adj.label_count};")
 
         adj.add_reverse(f"label{adj.label_count}:;")
@@ -3122,8 +3802,13 @@ class Adjoint:
         adj.add_reverse(f"if ({cond.emit()}) {{")
 
     def begin_else(adj, cond):
-        cond = adj.load(cond)
-        adj.add_forward(f"if (!{cond.emit()}) {{")
+        # Reference guards can emit loads between branches; keep them as paired ifs.
+        if is_reference(cond.type):
+            cond = adj.load(cond)
+            adj.add_forward(f"if (!{cond.emit()}) {{")
+        else:
+            # A real else avoids excess reconvergence and register copies in CUDA loops.
+            adj.add_forward("else {")
         adj.add_reverse("}")
 
         adj.indent()
@@ -3136,23 +3821,35 @@ class Adjoint:
         adj.add_reverse(f"if (!{cond.emit()}) {{")
 
     # define a for-loop
-    def begin_for(adj, iter):
+    def begin_for(adj, iter, constant_range=None):
+        if constant_range is not None:
+            adj.add_forward(f"{iter.emit()} = {constant_range.start};")
+
         cond_block = adj.begin_block("for")
         adj.loop_blocks.append(cond_block)
         adj.add_forward(f"start_{cond_block.label}:;")
         adj.indent()
 
         # evaluate cond
-        adj.add_forward(f"if (iter_cmp({iter.emit()}) == 0) goto end_{cond_block.label};")
+        if constant_range is None:
+            adj.add_forward(f"if (iter_cmp({iter.emit()}) == 0) goto end_{cond_block.label};")
+        else:
+            exit_condition = constant_range.forward_exit_condition(iter.emit())
+            adj.add_forward(f"if ({exit_condition}) goto end_{cond_block.label};")
 
         # evaluate iter
-        val = adj.add_builtin_call("iter_next", [iter])
+        if constant_range is None:
+            val = adj.add_builtin_call("iter_next", [iter])
+        else:
+            val = adj.add_var(int32)
+            adj.add_forward(f"{val.emit()} = {iter.emit()};")
+            adj.add_forward(f"{iter.emit()} += {constant_range.step};")
 
         adj.begin_block()
 
         return val
 
-    def end_for(adj, iter):
+    def end_for(adj, iter, constant_range=None, value=None):
         body_block = adj.end_block()
         cond_block = adj.end_block()
         adj.loop_blocks.pop()
@@ -3176,11 +3873,18 @@ class Adjoint:
 
         reverse = []
 
-        # reverse iterator
-        reverse.append(adj.indentation + f"{iter.emit()} = wp::iter_reverse({iter.emit()});")
-
-        for i in cond_block.body_forward:
-            reverse.append(i)
+        if constant_range is None:
+            # reverse iterator
+            reverse.append(adj.indentation + f"{iter.emit()} = wp::iter_reverse({iter.emit()});")
+            for i in cond_block.body_forward:
+                reverse.append(i)
+        else:
+            reverse.append(adj.indentation + f"{iter.emit()} = {constant_range.last};")
+            reverse.append(adj.indentation + f"start_{cond_block.label}:;")
+            exit_condition = constant_range.reverse_exit_condition(iter.emit())
+            reverse.append(adj.indentation + f"\tif ({exit_condition}) goto end_{cond_block.label};")
+            reverse.append(adj.indentation + f"\t{value.emit()} = {iter.emit()};")
+            reverse.append(adj.indentation + f"\t{iter.emit()} -= {constant_range.step};")
 
         # zero adjoints
         for i in body_block.vars:
@@ -3206,6 +3910,12 @@ class Adjoint:
         reverse.append(adj.indentation + f"end_{cond_block.label}:;")
 
         adj.blocks[-1].body_reverse.extend(reversed(reverse))
+        adj.blocks[-1].reverse_calls.update(body_block.replay_calls | body_block.reverse_calls)
+
+        # An enclosing loop must also zero this loop's adjoints at each of its reverse iterations:
+        # a later sibling loop that reassigns one of these vars reads its adjoint via adj_assign.
+        adj.blocks[-1].vars.extend(cond_block.vars)
+        adj.blocks[-1].vars.extend(body_block.vars)
 
     # define a while loop
     def begin_while(adj, cond):
@@ -3213,12 +3923,12 @@ class Adjoint:
         # so we can control replay
         cond_block = adj.begin_block("while")
         adj.loop_blocks.append(cond_block)
-        cond_block.body_forward.append(f"start_{cond_block.label}:;")
+        adj.add_forward(f"start_{cond_block.label}:;")
 
         c = adj.eval(cond)
         c = adj.load(c)
 
-        cond_block.body_forward.append(f"if (({c.emit()}) == false) goto end_{cond_block.label};")
+        adj.add_forward(f"if (({c.emit()}) == false) goto end_{cond_block.label};")
 
         # being block around loop
         adj.begin_block()
@@ -3246,8 +3956,8 @@ class Adjoint:
         # reverse pass
         reverse = []
 
-        # cond
-        for i in cond_block.body_forward:
+        # Re-evaluate the condition using its replay calls, including callbacks.
+        for i in cond_block.body_replay:
             reverse.append(i)
 
         # zero adjoints of local vars
@@ -3275,6 +3985,8 @@ class Adjoint:
 
         # output
         adj.blocks[-1].body_reverse.extend(reversed(reverse))
+        adj.blocks[-1].reverse_calls.update(body_block.replay_calls | body_block.reverse_calls)
+        adj.blocks[-1].reverse_calls.update(cond_block.replay_calls)
 
     def emit_FunctionDef(adj, node):
         adj.fun_def_lineno = node.lineno
@@ -3299,10 +4011,10 @@ class Adjoint:
                         is_func_native = True
         if is_func_native and "return" in adj.arg_types:
             ret_type = adj.arg_types["return"]
-            if not (type_is_value(ret_type) or is_array(ret_type)):
+            if not (type_is_value(ret_type) or warp._src.types.is_native_type(ret_type) or is_array(ret_type)):
                 raise WarpCodegenError(
                     f"Native function '{adj.fun_name}' has unsupported return type `{ret_type}`. "
-                    f"Expected a Warp scalar, vector, matrix, quaternion, array, or fixedarray type."
+                    "Expected a Warp value, native value, array, or fixedarray type."
                 )
             var = Var(label="return_type", type=ret_type)
             adj.return_var = (var,)
@@ -3323,6 +4035,12 @@ class Adjoint:
                 for stmt in node.orelse:
                     adj.eval(stmt)
             return None
+
+        if not is_reference(cond.type) and any(var is cond for var in adj.symbols.values()):
+            # A dynamic loop can overwrite a named value guard. Snapshot it so branch
+            # execution, merging, and reverse guards share the same decision. Unnamed
+            # guards cannot be overwritten, and extra copies can slow CUDA compilation.
+            cond = adj.add_builtin_call("copy", [cond])
 
         # save the symbol map from before the conditional
         symbols_prev = adj.symbols.copy()
@@ -3461,7 +4179,7 @@ class Adjoint:
 
     def emit_Name(adj, node):
         # a static expression that resolved to a Warp function is rewritten to an `__warp_func__`
-        # Name node carrying the function on `warp_func` (see StaticExpressionReplacer). Return it
+        # Name node carrying the function on `warp_func` (see replace_static_expressions). Return it
         # directly so it can be bound to a local, e.g. `func = wp.static(...)`.
         if hasattr(node, "warp_func"):
             return node.warp_func
@@ -3536,7 +4254,19 @@ class Adjoint:
         # possibly holding differentiable values (for which gradients must be accumulated)
         return type_scalar_type(var_type) in float_types or isinstance(var_type, Struct)
 
-    def emit_Attribute(adj, node, aggregate=None):
+    @staticmethod
+    def type_contains_native_value(var_type):
+        # Read the live registry so later addon registrations activate these checks.
+        if not warp._src.types._native_value_types:
+            return False
+        var_type = strip_reference(var_type)
+        if warp._src.types.is_native_type(var_type):
+            return True
+        if is_array(var_type):
+            return Adjoint.type_contains_native_value(var_type.dtype)
+        return False
+
+    def emit_Attribute(adj, node, aggregate=None, *, as_target=False):
         if hasattr(node, "is_adjoint"):
             node.value.is_adjoint = True
 
@@ -3546,7 +4276,28 @@ class Adjoint:
         try:
             if isinstance(aggregate, Var) and aggregate.constant is not None:
                 # this case may occur when the attribute is a constant, e.g.: `IntEnum.A.value`
-                return aggregate
+                if warp._src.types.is_native_type(type(aggregate.constant)):
+                    try:
+                        return adj.add_constant(getattr(aggregate.constant, node.attr))
+                    except AttributeError as e:
+                        raise WarpCodegenAttributeError(
+                            f"Native type '{type(aggregate.constant).__name__}' has no field '{node.attr}'"
+                        ) from e
+
+                if isinstance(aggregate.constant, StructInstance):
+                    # read the field at compile time, keeping its declared type
+                    field_type = _aggregate_vars(aggregate.type)[node.attr].type
+                    value = getattr(aggregate.constant, node.attr)
+                    if field_type is warp._src.types.handle:
+                        field_type = warp._src.types.uint64
+                    if field_type in warp._src.types.scalar_and_bool_types:
+                        # unwrap Warp scalars first so that e.g. wp.float64(inf) is not wrapped twice
+                        value = field_type(getattr(value, "value", value))
+                    return adj.add_constant(value)
+
+                # vector, quaternion, and transform constants use the regular component access below
+                if not isinstance(aggregate.constant, ctypes.Array):
+                    return aggregate
 
             if isinstance(aggregate, types.ModuleType) or isinstance(aggregate, type):
                 out = getattr(aggregate, node.attr)
@@ -3562,11 +4313,27 @@ class Adjoint:
             if hasattr(node, "is_adjoint"):
                 # create a Var that points to the struct attribute, i.e.: directly generates `struct.attr` when used
                 attr_name = aggregate.label + "." + node.attr
-                attr_type = aggregate.type.vars[node.attr].type
+                attr_type = _aggregate_vars(aggregate.type)[node.attr].type
 
-                return Var(attr_name, attr_type)
+                attr = Var(attr_name, attr_type)
+                if isinstance(aggregate, Var):
+                    attr_var = aggregate.type.vars[node.attr]
+                    if origin := adj.reference_origin_for_var(aggregate):
+                        attr.ref_origin = origin.extend_field(node.attr)
+                    adj.deterministic.propagate_attribute_reference(attr, aggregate, attr_var, attr_type)
+                    adj.apply_struct_array_field_metadata(attr, aggregate, (attr_var.label,))
+                return attr
 
             aggregate_type = strip_reference(aggregate.type)
+
+            if as_target and (slot := adj.select_array_slot(aggregate, attr=node.attr)) is not None:
+                origin = adj.reference_origin_for_var(aggregate)
+                if origin is not None:
+                    if type_is_vector(aggregate_type) or type_is_quaternion(aggregate_type):
+                        origin = origin.extend_index(adj.vector_component_index(node.attr, aggregate_type))
+                    else:
+                        origin = origin.extend_field(node.attr)
+                return adj.array_slot_reference(slot, origin)
 
             # reading a vector or quaternion component
             if type_is_vector(aggregate_type) or type_is_quaternion(aggregate_type):
@@ -3592,7 +4359,7 @@ class Adjoint:
                 return out
 
             else:
-                attr_var = aggregate_type.vars[node.attr]
+                attr_var = _aggregate_vars(aggregate_type)[node.attr]
 
                 # represent pointer types as uint64
                 if isinstance(attr_var.type, pointer_t):
@@ -3623,7 +4390,16 @@ class Adjoint:
                     adj.add_forward(f"{attr.emit()} = {cast}&({aggregate.emit()}.{attr_var.label});")
 
                 adj.deterministic.propagate_attribute_reference(attr, aggregate, attr_var, attr_type)
+                adj.apply_struct_array_field_metadata(attr, aggregate, (attr_var.label,))
 
+                # Native members are primal context, including when reached
+                # through a Warp struct. Their placeholder adjoints stay inactive.
+                if warp._src.types.is_native_type(aggregate_type) or adj.type_contains_native_value(attr_type):
+                    return attr
+                # Skip placeholder adjoints for descriptor fields to preserve the
+                # shape and pointer used for gradient writes to the adjoint array.
+                if is_array(aggregate_type):
+                    return attr
                 if adj.is_differentiable_value_type(strip_reference(attr_type)):
                     adj.add_reverse(f"{aggregate.emit_adj()}.{attr_var.label} += {adj_cast}{attr.emit_adj()};")
                 else:
@@ -3803,24 +4579,52 @@ class Adjoint:
 
         return warp._src.types.is_int(obj), obj
 
-    # detects whether a loop contains a break (or continue) statement
-    def contains_break(adj, body):
-        for s in body:
-            if isinstance(s, ast.Break):
+    def contains_loop_control(adj, body, control_type):
+        """Check for a transfer targeting this loop, excluding nested loops."""
+        for statement in body:
+            if isinstance(statement, control_type):
                 return True
-            elif isinstance(s, ast.Continue):
+            if isinstance(statement, ast.If) and (
+                adj.contains_loop_control(statement.body, control_type)
+                or adj.contains_loop_control(statement.orelse, control_type)
+            ):
                 return True
-            elif isinstance(s, ast.If):
-                if adj.contains_break(s.body):
-                    return True
-                if adj.contains_break(s.orelse):
-                    return True
-            else:
-                # note that nested for or while loops containing a break statement
-                # do not affect the current loop
-                pass
-
         return False
+
+    def lower_unrolled_continues(adj, body, active_name):
+        """Guard the remainder of an unrolled iteration after each continue.
+
+        Ordinary conditionals preserve SSA versions for reverse-mode AD, including
+        writes before a continue. Each remaining statement is emitted only once.
+        Nested loops handle their own transfers. Copy modified nodes because the
+        original AST is shared by subsequent builds and specializations.
+        """
+        result = []
+        for index, statement in enumerate(body):
+            if isinstance(statement, ast.Continue):
+                assignment = ast.Assign(
+                    targets=[ast.Name(id=active_name, ctx=ast.Store())], value=ast.Constant(value=False)
+                )
+                result.append(ast.copy_location(assignment, statement))
+                return result, True
+
+            may_continue = False
+            if isinstance(statement, ast.If):
+                conditional = shallowcopy(statement)
+                conditional.body, body_continues = adj.lower_unrolled_continues(statement.body, active_name)
+                conditional.orelse, else_continues = adj.lower_unrolled_continues(statement.orelse, active_name)
+                may_continue = body_continues or else_continues
+                result.append(conditional)
+            else:
+                result.append(statement)
+
+            if may_continue:
+                tail, _ = adj.lower_unrolled_continues(body[index + 1 :], active_name)
+                if tail:
+                    guard = ast.If(test=ast.Name(id=active_name, ctx=ast.Load()), body=tail, orelse=[])
+                    result.append(ast.copy_location(guard, body[index + 1]))
+                return result, True
+        return result, False
 
     # returns a constant range() if unrollable, otherwise None
     def get_unroll_range(adj, loop):
@@ -3846,27 +4650,12 @@ class Adjoint:
         if all(arg_is_numeric):
             # All argument are numeric constants
 
-            # range(end)
-            if len(loop.iter.args) == 1:
-                start = 0
-                end = arg_values[0]
-                step = 1
-
-            # range(start, end)
-            elif len(loop.iter.args) == 2:
-                start = arg_values[0]
-                end = arg_values[1]
-                step = 1
-
-            # range(start, end, step)
-            elif len(loop.iter.args) == 3:
-                start = arg_values[0]
-                end = arg_values[1]
-                step = arg_values[2]
+            # len() gives the exact trip count, including for steps that don't divide the span
+            # and for empty ranges
+            constant_range = range(*arg_values)
+            max_iters = len(constant_range)
 
             # test if we're above max unroll count
-            max_iters = abs(end - start) // abs(step)
-
             max_unroll = adj.builder_options.get("max_unroll", 16)
 
             ok_to_unroll = True
@@ -3890,21 +4679,29 @@ class Adjoint:
                     log_debug(
                         f"Notice: Forcing unroll of loop with {max_iters} iterations because it contains wp.static expressions."
                     )
-                return range(start, end, step)
+                return constant_range
 
             # Apply max_unroll check only for regular loops (no static expressions)
             if max_iters > max_unroll:
+                adj.has_non_unrolled_constant_loop = True
                 log_debug(
                     f"Warning: fixed-size loop count of {max_iters} is larger than the module 'max_unroll' limit of {max_unroll}, will generate dynamic loop."
                 )
                 ok_to_unroll = False
 
-            elif adj.contains_break(loop.body):
-                log_debug("Warning: 'break' or 'continue' found in loop body, will generate dynamic loop.")
+            elif adj.contains_loop_control(loop.body, ast.Break):
+                log_debug("Warning: 'break' found in loop body, will generate dynamic loop.")
                 ok_to_unroll = False
 
             if ok_to_unroll:
-                return range(start, end, step)
+                return constant_range
+
+            if not adj.contains_loop_control(loop.body, (ast.Break, ast.Continue)):
+                return _NonUnrolledConstantRange(
+                    constant_range.start,
+                    constant_range.stop,
+                    constant_range.step,
+                )
 
         # Unroll is not possible, range needs to be valuated dynamically
         range_call = adj.add_builtin_call(
@@ -3925,29 +4722,49 @@ class Adjoint:
 
         if isinstance(unroll_range, range):
             const_iter_sym = node.target.id
-            # prevent constant conflicts in `materialize_redefinitions()`
-            adj.record_constant_iter_symbol(const_iter_sym)
+            # prevent constant conflicts in `materialize_redefinitions()`; an empty range never
+            # binds its target, so recording it would hide mutations of a same-named constant
+            if unroll_range:
+                adj.record_constant_iter_symbol(const_iter_sym)
 
-            # unroll static for-loop
-            for i in unroll_range:
-                const_iter = adj.add_constant(i)
-                adj.symbols[const_iter_sym] = const_iter
+            body = node.body
+            active_name = None
+            if unroll_range and adj.contains_loop_control(body, ast.Continue):
+                names = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)} | adj.symbols.keys()
+                active_name = f"_wp_continue_{adj.label_count}"
+                while active_name in names:
+                    adj.label_count += 1
+                    active_name = f"_wp_continue_{adj.label_count}"
+                adj.label_count += 1
+                body, _ = adj.lower_unrolled_continues(body, active_name)
 
-                # eval body
-                for s in node.body:
-                    adj.eval(s)
+            try:
+                # Unroll with a fresh continuation condition for each iteration.
+                for i in unroll_range:
+                    adj.symbols[const_iter_sym] = adj.add_constant(i)
+                    if active_name is not None:
+                        adj.symbols[active_name] = adj.add_constant(True)
+                    for statement in body:
+                        adj.eval(statement)
+            finally:
+                if active_name is not None:
+                    adj.symbols.pop(active_name, None)
 
         # otherwise generate a dynamic loop
         else:
             # evaluate the Iterable -- only if not previously evaluated when trying to unroll
-            if unroll_range is not None:
+            if isinstance(unroll_range, _NonUnrolledConstantRange):
+                iter = adj.add_var(int32)
+            elif unroll_range is not None:
                 # Range has already been evaluated when trying to unroll, do not re-evaluate
                 iter = unroll_range
             else:
                 iter = adj.eval(node.iter)
 
             adj._promote_mutated_iter_constants(node.body)
-            adj.symbols[node.target.id] = adj.begin_for(iter)
+            constant_range = unroll_range if isinstance(unroll_range, _NonUnrolledConstantRange) else None
+            loop_value = adj.begin_for(iter, constant_range)
+            adj.symbols[node.target.id] = loop_value
 
             # for loops should be side-effect free, here we store a copy
             adj.loop_symbols.append(adj.symbols.copy())
@@ -3959,7 +4776,7 @@ class Adjoint:
             adj.materialize_redefinitions(adj.loop_symbols[-1])
             adj.loop_symbols.pop()
 
-            adj.end_for(iter)
+            adj.end_for(iter, constant_range, loop_value)
 
     def emit_Break(adj, node):
         adj.materialize_redefinitions(adj.loop_symbols[-1])
@@ -4170,6 +4987,57 @@ class Adjoint:
         adj.add_forward(f"{result.emit()} = {addr_expr};")
         return result
 
+    def emit_native_type_constructor(adj, native_type, node):
+        """Emit default or explicitly enabled aggregate construction."""
+        info = native_type._wp_native_type_
+        if not node.args and not node.keywords:
+            output = adj.add_var(native_type)
+            adj.add_forward(f"{output.emit()} = {info.native_name}();")
+            return output
+
+        if info.initializer != "aggregate":
+            raise WarpCodegenError(
+                f"Native type '{info.native_name}' only supports default construction; "
+                "register it with initializer='aggregate' to expose field construction"
+            )
+
+        fields = dict(info.fields)
+        values = {}
+        if len(node.args) > len(fields):
+            raise WarpCodegenError(
+                f"Native type '{info.native_name}' expects {len(fields)} constructor arguments, got {len(node.args)}"
+            )
+        for name, arg_node in zip(fields, node.args, strict=False):
+            values[name] = adj.resolve_arg(arg_node)
+        for keyword in node.keywords:
+            if keyword.arg is None:
+                raise WarpCodegenError("Native type constructors do not support **kwargs")
+            if keyword.arg not in fields:
+                raise WarpCodegenError(f"Native type '{info.native_name}' has no exposed field '{keyword.arg}'")
+            if keyword.arg in values:
+                raise WarpCodegenError(f"Native type constructor got multiple values for field '{keyword.arg}'")
+            values[keyword.arg] = adj.resolve_arg(keyword.value)
+        missing = [name for name in fields if name not in values]
+        if missing:
+            raise WarpCodegenError(
+                f"Native type '{info.native_name}' aggregate construction requires all exposed fields; "
+                f"missing {', '.join(missing)}"
+            )
+
+        args = []
+        for name, expected_type in fields.items():
+            value = adj.load(values[name])
+            actual_type = warp._src.types.type_to_warp(strip_reference(value.type))
+            if not types_equal(actual_type, expected_type):
+                raise WarpCodegenTypeError(
+                    f"Native field '{name}' expects {type_repr(expected_type)}, got {type_repr(actual_type)}"
+                )
+            args.append(value.emit())
+
+        output = adj.add_var(native_type)
+        adj.add_forward(f"{output.emit()} = {info.native_name}{{{', '.join(args)}}};")
+        return output
+
     def emit_Call(adj, node, return_value_used=True):
         # try and lookup function in globals by
         # resolving path (e.g.: module.submodule.attr)
@@ -4180,6 +5048,9 @@ class Adjoint:
             func, path = adj.resolve_static_expression(node.func)
         if func is None:
             func = adj.eval(node.func)
+
+        if warp._src.types.is_native_type(func):
+            return adj.emit_native_type_constructor(func, node)
 
         # wp.address_of() is a codegen-only special form; intercept it here
         # regardless of how it was resolved (via module path or direct ref).
@@ -4265,6 +5136,9 @@ class Adjoint:
                 else:
                     func = caller.default_constructor
 
+            if func is None and warp._src.types.is_native_type(caller):
+                return adj.emit_native_type_constructor(caller, node)
+
             # lambda function
             if func is None and getattr(caller, "__name__", None) == "<lambda>":
                 raise NotImplementedError("Lambda expressions are not yet supported")
@@ -4284,8 +5158,10 @@ class Adjoint:
         if hasattr(node, "expects"):
             min_outputs = node.expects
 
-        if func is warp._src.context.builtin_functions["tid"] and (min_outputs is None or min_outputs <= 1):
-            adj.uses_scalar_tid = True
+        if func is warp._src.context.builtin_functions["tid"]:
+            adj.uses_tid = True
+            if min_outputs is None or min_outputs <= 1:
+                adj.uses_scalar_tid = True
 
         # Evaluate positional arguments.
         args = []
@@ -4448,16 +5324,35 @@ class Adjoint:
         else:
             return tuple(adj.eval(x) for x in nodes)
 
-    def emit_indexing(adj, target, indices):
+    def emit_indexing(adj, target, indices, *, as_target=False):
         target_type = strip_reference(target.type)
         indices = adj.eval_indices(target_type, indices)
 
         if is_array(target_type):
+            # Intermediate subscripts may form views on the way to a slot.
+            if as_target and not all(
+                adj._is_integer_index_var(index) or is_slice(strip_reference(index.type)) for index in indices
+            ):
+                raise WarpCodegenTypeError("Array slot write indices must be integers or slices")
             if len(indices) == target_type.ndim and all(
                 warp._src.types.type_is_int(strip_reference(x.type)) for x in indices
             ):
+                indices = tuple(adj.load(x) for x in indices)
+                if (
+                    as_target
+                    and warp._src.types.matches_array_class(target_type, warp._src.types.array)
+                    and (type_is_composite(target_type.dtype) or isinstance(target_type.dtype, Struct))
+                ):
+                    origin = adj.reference_origin_for_var(target)
+                    return adj.array_slot_reference(
+                        _ArraySlot(target, indices, "", target_type.dtype),
+                        origin.extend_array(indices) if origin is not None else None,
+                    )
                 # handles array loads (where each dimension has an index specified)
-                out = adj.add_builtin_call("address", [target, *indices])
+                array = adj.load(target)
+                out = adj.add_builtin_call("address", [array, *indices])
+                out.element_source = (array, len(indices))
+                adj.deterministic.track_array_reference(out, target)
                 if origin := adj.reference_origin_for_var(target):
                     out.ref_origin = origin.extend_array(indices)
 
@@ -4465,10 +5360,10 @@ class Adjoint:
                     target.mark_read()
 
             else:
-                view_indices = tuple(indices)
+                indices = tuple(adj.load(index) for index in indices)
                 # handles array views (fewer indices than dimensions)
                 out = adj.add_builtin_call("view", [target, *indices])
-                adj.deterministic.track_view(out, target, view_indices)
+                adj.deterministic.track_view(out, target, indices)
                 if origin := adj.reference_origin_for_var(target):
                     out.ref_origin = origin.extend_view(indices)
 
@@ -4504,6 +5399,11 @@ class Adjoint:
                 )
 
         else:
+            if as_target and (slot := adj.select_array_slot(target, indices=indices)) is not None:
+                origin = adj.reference_origin_for_var(target)
+                if origin is not None:
+                    origin = origin.extend_index(indices if type_is_matrix(target_type) else indices[0])
+                return adj.array_slot_reference(slot, origin)
             # handles non-array type indexing, e.g: vec3, mat33, etc
             out = adj.add_builtin_call("extract", [target, *indices])
             if origin := adj.reference_origin_for_var(target):
@@ -4540,7 +5440,7 @@ class Adjoint:
 
         return indices
 
-    def recurse_subscript(adj, node, indices):
+    def recurse_subscript(adj, node, indices, *, as_target=False):
         if isinstance(node, ast.Name):
             target = adj.eval(node)
             return target, indices
@@ -4556,18 +5456,18 @@ class Adjoint:
 
             indices = [ij, *indices]  # prepend
 
-            target, indices = adj.recurse_subscript(node.value, indices)
+            target, indices = adj.recurse_subscript(node.value, indices, as_target=as_target)
 
             target_type = strip_reference(target.type)
             if is_array(target_type):
                 flat_indices = [i for ij in indices for i in ij]
                 if len(flat_indices) > target_type.ndim:
-                    target = adj.emit_indexing(target, flat_indices[: target_type.ndim])
+                    target = adj.emit_indexing(target, flat_indices[: target_type.ndim], as_target=as_target)
                     indices = adj.strip_indices(indices, target_type.ndim)
 
             return target, indices
 
-        target = adj.eval(node)
+        target = adj.eval_store_target(node) if as_target else adj.eval(node)
         return target, indices
 
     def _tile_type_probe_copy_type(adj, arg_type):
@@ -4886,8 +5786,8 @@ class Adjoint:
         return any(adj._tile_group_produces_view(group) for group in groups)
 
     # returns the object being indexed, and the list of indices
-    def eval_subscript(adj, node):
-        target, indices = adj.recurse_subscript(node, [])
+    def eval_subscript(adj, node, *, as_target=False):
+        target, indices = adj.recurse_subscript(node, [], as_target=as_target)
 
         # Chained tile subscripts (a[X][Y]...) apply each bracket group to the
         # result of the previous one, innermost group first, for arbitrary depth.
@@ -4918,15 +5818,26 @@ class Adjoint:
         if hasattr(node.value, "attr") and node.value.attr == "adjoint":
             # handle adjoint of a variable, i.e. wp.adjoint[var]
             node.slice.is_adjoint = True
-            var = adj.eval(node.slice)
-            var_name = var.label
-            var = Var(f"adj_{var_name}", type=var.type, constant=None, prefix=False)
-            adj.deterministic.mark_adjoint_target(var, var_name)
-            return var
+            return adj.make_adjoint_target_var(adj.eval(node.slice))
 
         target, indices = adj.eval_subscript(node)
 
         return adj.emit_indexing(target, indices)
+
+    def eval_store_target(adj, node: ast.expr) -> Any:
+        """Resolve a location without generating read adjoints for its address.
+
+        Only the attribute/subscript spine is a target. Calls and index
+        expressions are evaluated normally, including their side effects and
+        gradients. The same traversal handles named arrays, views, struct
+        descriptors, and call results; there is no speculative AST fast path.
+        """
+        if isinstance(node, ast.Attribute):
+            return adj.emit_Attribute(node, aggregate=adj.eval_store_target(node.value), as_target=True)
+        if isinstance(node, ast.Subscript) and not (hasattr(node.value, "attr") and node.value.attr == "adjoint"):
+            target, indices = adj.eval_subscript(node, as_target=True)
+            return adj.emit_indexing(target, indices, as_target=True)
+        return adj.eval(node)
 
     def emit_Slice(adj, node):
         start = SLICE_BEGIN if node.lower is None else adj.eval(node.lower)
@@ -4952,6 +5863,144 @@ class Adjoint:
             )
 
         adj.add_forward(f"*{ref_var.emit()} = {value.emit()};")
+
+    def _struct_array_field_paths(
+        adj,
+        struct_type: Any,
+        prefix: tuple[str, ...] = (),
+    ) -> Iterator[tuple[tuple[str, ...], Any]]:
+        """Yield array-typed field paths inside ``struct_type``."""
+        if not isinstance(struct_type, Struct):
+            return
+
+        for field_name, field_var in struct_type.vars.items():
+            field_path = (*prefix, field_name)
+            field_type = strip_reference(field_var.type)
+            if is_array(field_type):
+                yield field_path, field_type
+            elif isinstance(field_type, Struct):
+                yield from adj._struct_array_field_paths(field_type, field_path)
+
+    def propagate_struct_array_alias_metadata(adj, destination_var: Any, source_var: Any) -> Any:
+        """Carry array-field storage provenance through struct aliases."""
+        if not isinstance(destination_var, Var) or not isinstance(source_var, Var):
+            return destination_var
+
+        destination_type = strip_reference(destination_var.type)
+        source_type = strip_reference(source_var.type)
+        if not isinstance(destination_type, Struct) or not isinstance(source_type, Struct):
+            return destination_var
+
+        inherited_targets = getattr(source_var, "array_field_deterministic_targets", {})
+        base_root_label = getattr(source_var, "deterministic_ref_root_label", None)
+        base_attr_path = tuple(getattr(source_var, "deterministic_ref_attr_path", ()))
+        if base_root_label is None and any(source_var is arg for arg in adj.args):
+            base_root_label = source_var.label
+
+        deterministic_targets = {}
+        for field_path, array_type in adj._struct_array_field_paths(destination_type):
+            if field_path in inherited_targets:
+                deterministic_targets[field_path] = inherited_targets[field_path]
+            elif base_root_label is not None:
+                deterministic_targets[field_path] = (base_root_label, (*base_attr_path, *field_path), array_type)
+
+        if deterministic_targets:
+            destination_var.array_field_deterministic_targets = deterministic_targets
+
+        return destination_var
+
+    @staticmethod
+    def apply_struct_array_field_metadata(
+        field_reference: Var,
+        aggregate_var: Var,
+        field_path: Sequence[str],
+    ) -> Var:
+        """Apply field-specific array provenance after a struct attribute read."""
+        field_path = tuple(field_path)
+        deterministic_targets = getattr(aggregate_var, "array_field_deterministic_targets", {})
+        if field_path in deterministic_targets:
+            root_label, attr_path, array_type = deterministic_targets[field_path]
+            field_reference.deterministic_ref_root_label = root_label
+            field_reference.deterministic_ref_attr_path = tuple(attr_path)
+            field_reference.deterministic_ref_array_type = array_type
+
+        nested_targets = {}
+        for path, target in deterministic_targets.items():
+            if len(path) > len(field_path) and path[: len(field_path)] == field_path:
+                nested_targets[path[len(field_path) :]] = target
+        if nested_targets:
+            field_reference.array_field_deterministic_targets = nested_targets
+
+        return field_reference
+
+    def propagate_array_alias_metadata(adj, destination_var: Any, source_var: Any) -> Any:
+        """Carry array storage provenance through descriptor aliases."""
+        if not isinstance(destination_var, Var) or not isinstance(source_var, Var):
+            return destination_var
+        if not is_array(strip_reference(destination_var.type)):
+            return destination_var
+
+        destination_var.ref_origin = getattr(source_var, "ref_origin", None)
+        for metadata_name in (
+            "deterministic_ref_root_label",
+            "deterministic_ref_attr_path",
+            "deterministic_ref_array_type",
+            "deterministic_view_alias_source",
+            "deterministic_view_reduction_parent",
+            "deterministic_view_indices",
+            "deterministic_adjoint_target",
+            "deterministic_adjoint_root_label",
+        ):
+            if hasattr(source_var, metadata_name):
+                setattr(destination_var, metadata_name, getattr(source_var, metadata_name))
+
+        if (
+            not hasattr(destination_var, "deterministic_ref_root_label")
+            and not hasattr(destination_var, "deterministic_view_reduction_parent")
+            and not getattr(destination_var, "deterministic_adjoint_target", False)
+            and any(source_var is arg for arg in adj.args)
+        ):
+            destination_var.deterministic_ref_root_label = source_var.label
+            destination_var.deterministic_ref_attr_path = ()
+            destination_var.deterministic_ref_array_type = strip_reference(source_var.type)
+
+        return destination_var
+
+    def make_adjoint_target_var(adj, source_var: Any) -> Var | None:
+        """Return the storage expression represented by ``wp.adjoint[source_var]``."""
+        if not isinstance(source_var, Var):
+            return None
+
+        source_type = strip_reference(source_var.type)
+        if not is_array(source_type):
+            return Var(f"adj_{source_var.label}", type=source_var.type, constant=None, prefix=False)
+
+        alias_source = getattr(source_var, "deterministic_view_alias_source", None)
+        if alias_source is not None:
+            adjoint_source = adj.make_adjoint_target_var(alias_source)
+            if adjoint_source is None:
+                return None
+            view_indices = tuple(adj.load(idx) for idx in getattr(source_var, "deterministic_view_indices", ()))
+            adjoint_target = adj.add_builtin_call("view", (adjoint_source, *view_indices))
+            adj.deterministic.track_view(adjoint_target, adjoint_source, view_indices)
+            return adjoint_target
+
+        origin = getattr(source_var, "ref_origin", None)
+        if origin is not None:
+            adjoint_target = Var(origin.emit_lvalue(adjoint=True), type=source_type, constant=None, prefix=False)
+        else:
+            adjoint_target = Var(f"adj_{source_var.label}", type=source_type, constant=None, prefix=False)
+
+        root_label = getattr(source_var, "deterministic_ref_root_label", None)
+        if root_label is not None:
+            adjoint_target.deterministic_adjoint_target = True
+            adjoint_target.deterministic_adjoint_root_label = root_label
+            adjoint_target.deterministic_ref_attr_path = tuple(getattr(source_var, "deterministic_ref_attr_path", ()))
+            adjoint_target.deterministic_ref_array_type = source_type
+        elif origin is None or not any(step.kind == "view" for step in origin.steps):
+            adj.deterministic.mark_adjoint_target(adjoint_target, source_var.label)
+
+        return adjoint_target
 
     def emit_Assign(adj, node):
         if len(node.targets) != 1:
@@ -5050,19 +6099,30 @@ class Adjoint:
                 # handle adjoint of a variable, i.e. wp.adjoint[var]
                 lhs.slice.is_adjoint = True
                 src_var = adj.eval(lhs.slice)
-                var = Var(f"adj_{src_var.label}", type=src_var.type, constant=None, prefix=False)
-                adj.add_forward(f"{var.emit()} = {rhs.emit()};")
+                adjoint_target = adj.make_adjoint_target_var(src_var)
+                if adjoint_target is None:
+                    return
+                adj.add_forward(f"{adjoint_target.emit()} = {rhs.emit()};")
                 return
 
-            # Fast path: array-rooted composite-component write -> single-slot
-            # store with a correct adjoint (the legacy path's adjoint is a no-op).
-            # wp.adjoint[var] is handled by the intercept above and never reaches here.
-            if adj._try_lower_array_slot_write(lhs, rhs):
-                return
+            # Materialize an rhs reference (e.g. ``src[j]`` -> ``address(src, j)``)
+            # before evaluating the (possibly side-effecting) target index
+            # expression. Python evaluates the rhs of a plain assignment before
+            # the assignment target, so ``dst[mutate(src)] = src[0]`` must store
+            # the original ``src[0]``. ``_store_subscript`` would otherwise route
+            # the rhs reference through a builtin call that loads it only after
+            # the target index has been emitted. Use ``copy`` (not ``load``):
+            # ``load``'s adjoint is a nop, which would drop the read-side
+            # gradient for ``dst[i] = src[j]``; ``copy`` keeps the adjoint chain
+            # back to the source array intact.
+            if is_reference(rhs.type):
+                rhs = adj.add_builtin_call("copy", [rhs])
 
-            target, indices = adj.eval_subscript(lhs)
+            target, indices = adj.eval_subscript(lhs, as_target=True)
             target_type = strip_reference(target.type)
             indices = adj.eval_indices(target_type, indices)
+            if adj.store_array_slot(adj.select_array_slot(target, indices=indices), rhs):
+                return
             adj._store_subscript(lhs, target, indices, rhs)
 
         elif isinstance(lhs, ast.Name):
@@ -5135,235 +6195,236 @@ class Adjoint:
                 out = rhs
 
             if isinstance(out, Var) and is_array(out.type):
-                out.ref_origin = getattr(rhs, "ref_origin", None)
+                adj.propagate_array_alias_metadata(out, rhs)
+            elif isinstance(out, Var) and isinstance(strip_reference(out.type), Struct):
+                adj.propagate_struct_array_alias_metadata(out, rhs)
 
             # update symbol map (assumes lhs is a Name node)
             adj.symbols[name] = out
 
         elif isinstance(lhs, ast.Attribute):
-            # Fast path: array-rooted composite-component write (see _try_lower_array_slot_write).
-            # wp.adjoint[var].field reaches here but declines because root name "wp" is not a symbol.
-            if adj._try_lower_array_slot_write(lhs, rhs):
+            if isinstance(rhs, Var) and is_reference(rhs.type):
+                rhs = adj.add_builtin_call("copy", [rhs])
+            aggregate = adj.resolve_attribute_store_aggregate(lhs.value)
+            if adj.store_array_slot(adj.select_array_slot(aggregate, attr=lhs.attr), rhs):
                 return
-            adj._store_attribute(lhs, adj.resolve_attribute_store_aggregate(lhs.value), rhs)
+            adj._store_attribute(lhs, aggregate, rhs)
 
         else:
             raise WarpCodegenError("Error, unsupported assignment statement.")
 
-    def _try_lower_array_slot_write(adj, lhs, rhs):
-        """Intercept array-rooted composite-component writes and emit
-        direct slot access. Returns True if the write was handled.
+    @staticmethod
+    def _is_integer_index_var(index: Any) -> bool:
+        """Return whether ``index`` is an integer-typed code-generation variable."""
+        return hasattr(index, "type") and warp._src.types.type_is_int(strip_reference(index.type))
 
-        For ``arr[i].y = rhs`` on a ``wp.array(dtype=wp.vec3)``, emits:
+    @staticmethod
+    def _atomic_slot_augassign_op_name(op: ast.operator) -> str | None:
+        """Return the builtin atomic name for ``op``, if supported."""
+        if isinstance(op, ast.Add):
+            return "add"
+        if isinstance(op, ast.Sub):
+            return "sub"
+        if isinstance(op, ast.BitAnd):
+            return "and"
+        if isinstance(op, ast.BitOr):
+            return "or"
+        if isinstance(op, ast.BitXor):
+            return "xor"
+        return None
 
-        - Forward: ``wp::index(arr, i).c[1] = rhs;`` (one scalar-sized store).
-        - Reverse: ``wp::adj_array_store_slot(arr, adj_arr, adj_rhs,
-          [&](auto& _e) -> auto& { return _e.c[1]; }, i);`` — the native
-          helper reads the slot's accumulated adjoint into ``adj_rhs`` and
-          zeros it (overwrite semantic), or uses ``buf.grad`` as a fallback
-          source when no adjoint array is passed by the tape.
+    def _is_supported_atomic_slot_type(adj, slot_type: Any, op: ast.operator | str) -> bool:
+        """Return whether ``slot_type`` supports the requested atomic update."""
+        scalar_type = getattr(slot_type, "_wp_scalar_type_", slot_type)
+        if isinstance(op, str):
+            op_name = op
+        else:
+            op_name = adj._atomic_slot_augassign_op_name(op)
 
-        Motivation: the generic path lowers a composite-component write as a
-        whole-element load / ``assign_copy`` / ``array_store`` chain whose
-        reverse pass has a **no-op adjoint** — gradients are silently dropped,
-        not merely slow. This slot-level lowering stores only the touched
-        scalar/sub-composite, giving correct gradients at single-slot cost
-        (the generic chain also costs up to ~10x more for large composite
-        dtypes such as ``mat44``).
-
-        Shapes accepted on this fast path (where ``SCALAR`` means the
-        element's scalar dtype, e.g. ``float32``; ``COMPOSITE`` means a
-        ``vec``/``quat``/``mat``/``transform``):
-
-          - ``arr[i].x`` — vec/quat component via attribute (leaf SCALAR).
-          - ``arr[i][k]`` — vec/quat scalar subscript (leaf SCALAR).
-          - ``arr[i][r, c]`` — mat element subscript (leaf SCALAR).
-          - ``arr[i].p`` / ``arr[i].q`` — transform translation / rotation
-            (leaf is COMPOSITE: vec3 or quat).
-          - ``arr[i].field`` — struct field (leaf SCALAR or COMPOSITE).
-          - ``arr[i].outer.inner.a`` — nested struct chains terminating in
-            any of the above.
-          - ``arr[i].inner.m[r, c]``, ``arr[i].v.y``, etc. — struct chains
-            descending into a composite field.
-          - Any of the above on 2D/3D/4D arrays.
-
-        Declines (returns False) for:
-
-          - Arrays other than plain ``wp.array`` (indexed, fabric, fixed):
-            those have no ``adj_array_store_slot`` overload (the slot call
-            would fail to compile for them).
-          - Vec/quat/mat slices (writing a sub-vec, a row, or a sub-mat):
-            the slot is a composite that isn't trivially addressable as
-            a single reference via the lambda pattern.
-          - Chains that traverse an array field of a struct
-            (``state.v[i] = rhs`` where ``v`` is ``wp.array``): that's
-            a plain array write, already handled by ``array_store``.
-          - Non-Name roots (e.g. ``func_call().field``).
-          - Dtypes that don't support atomic accumulation at the array
-            level.
-        """
-        plan = adj._classify_slot_access(lhs, rhs.type)
-        if plan is None:
+        if op_name in ("add", "sub"):
+            supported_atomic_types = (int32, uint32, int64, uint64, float16, bfloat16, float32, float64)
+        elif op_name in ("and", "or", "xor"):
+            supported_atomic_types = (int32, uint32, int64, uint64)
+        else:
             return False
+        return any(types_equal_generic(scalar_type, t) for t in supported_atomic_types)
 
-        # ``src[i]`` arrives as ``address(src, i)``; route it through ``copy``
-        # so the rhs has a working adjoint chain back to the source array
-        # (``load`` would route through a nop adjoint and drop the read-side
-        # gradient).
+    def _composite_subscript_slot_access(
+        adj,
+        target_type: Any,
+        indices: Sequence[Var],
+    ) -> tuple[str, Any] | None:
+        """Return the native accessor and type for a composite subscript slot."""
+        if type_is_matrix(target_type):
+            if len(indices) == 1:
+                indices = tuple(adj.load(idx) for idx in indices)
+                if not adj._is_integer_index_var(indices[0]):
+                    return None
+                return f".row_ref({indices[0].emit()})", getattr(target_type, "_wp_row_type_", None)
+            if len(indices) == 2:
+                indices = tuple(adj.load(idx) for idx in indices)
+                if not all(adj._is_integer_index_var(idx) for idx in indices):
+                    return None
+                return (
+                    f".element_ref({indices[0].emit()}, {indices[1].emit()})",
+                    getattr(target_type, "_wp_scalar_type_", None),
+                )
+        elif type_is_vector(target_type) or type_is_quaternion(target_type) or type_is_transformation(target_type):
+            if len(indices) != 1:
+                return None
+            indices = tuple(adj.load(idx) for idx in indices)
+            if not adj._is_integer_index_var(indices[0]):
+                return None
+            # Route through component_ref() so negative indices are normalized;
+            # raw operator[] would index before storage.
+            return f".component_ref({indices[0].emit()})", getattr(target_type, "_wp_scalar_type_", None)
+
+        return None
+
+    def _composite_attribute_slot_access(adj, attr: str, aggregate_type: Any) -> tuple[str, Any] | None:
+        """Return the native accessor and type for a composite attribute slot."""
+        if type_is_vector(aggregate_type) or type_is_quaternion(aggregate_type):
+            index = adj.vector_component_index(attr, aggregate_type)
+            return f".component_ref({index.emit()})", getattr(aggregate_type, "_wp_scalar_type_", None)
+        if type_is_transformation(aggregate_type):
+            component = adj.transform_component(attr)
+            scalar_t = getattr(aggregate_type, "_wp_scalar_type_", None)
+            if scalar_t is None:
+                return None
+            slot_type = vector(length=3, dtype=scalar_t) if component == "p" else quaternion(dtype=scalar_t)
+            return f".{component}", slot_type
+        if isinstance(aggregate_type, Struct):
+            if attr not in aggregate_type.vars:
+                return None
+            attr_var = aggregate_type.vars[attr]
+            if is_array(attr_var.type):
+                return None
+            return f".{attr_var.label}", attr_var.type
+
+        return None
+
+    def array_slot_reference(adj, slot: _ArraySlot, origin: _LValueOrigin | None) -> Var:
+        """Materialize an address, not a read, while resolving a store target."""
+        slot_reference = adj.add_var(Reference(slot.type))
+        slot_reference.array_slot = slot
+        slot_reference.ref_origin = origin
+        array_expression = adj._array_slot_root_expr(slot.root)
+        index_expressions = ", ".join(index.emit() for index in slot.indices)
+        adj.add_forward(
+            f"{slot_reference.emit()} = &(wp::index({array_expression}, {index_expressions}){slot.access});"
+        )
+        return slot_reference
+
+    def select_array_slot(
+        adj,
+        evaluated_target: Any,
+        *,
+        indices: Sequence[Var] | None = None,
+        attr: str | None = None,
+    ) -> _ArraySlot | None:
+        """Project an evaluated array location onto one field or component."""
+        if not isinstance(evaluated_target, Var) or evaluated_target.array_slot is None:
+            return None
+        source_slot = evaluated_target.array_slot
+        if strip_reference(source_slot.root.type).dtype in warp._src.types.non_atomic_types:
+            return None
+        if attr is None:
+            selected_access = adj._composite_subscript_slot_access(source_slot.type, indices)
+        else:
+            selected_access = adj._composite_attribute_slot_access(attr, source_slot.type)
+        if selected_access is None:
+            return None
+        access_suffix, slot_type = selected_access
+        return _ArraySlot(source_slot.root, source_slot.indices, source_slot.access + access_suffix, slot_type)
+
+    def store_array_slot(adj, slot: _ArraySlot | None, rhs: Var) -> bool:
+        """Store ``rhs`` in ``slot`` and report whether the slot was resolved."""
+        if slot is None:
+            return False
+        return adj.emit_array_slot(slot, rhs)
+
+    def atomic_array_slot(
+        adj,
+        slot: _ArraySlot | None,
+        eval_rhs: Callable[[], Var],
+        op: ast.operator,
+    ) -> bool:
+        """Lower a supported atomic slot update and report whether it was emitted."""
+        if slot is None or not adj._is_supported_atomic_slot_type(slot.type, op):
+            return False
+        return adj.emit_array_slot(slot, eval_rhs(), adj._atomic_slot_augassign_op_name(op))
+
+    @staticmethod
+    def _array_slot_root_expr(root_var: Var) -> str:
+        """Return a C++ array descriptor expression for a slot root."""
+        if is_reference(root_var.type):
+            return f"*({root_var.emit()})"
+        return root_var.emit()
+
+    def emit_array_slot(
+        adj,
+        slot: _ArraySlot,
+        rhs: Var,
+        operation: str | None = None,
+    ) -> bool:
+        """Emit one store or atomic update from the resolved location.
+
+        Both operations mutate only the selected slot and never replay.
+        An overwrite consumes and clears that slot's gradient; an atomic
+        update accumulates without clearing it.
+
+        Args:
+            slot: Evaluated array element and composite-slot selection.
+            rhs: Value assigned to or accumulated into the slot.
+            operation: Native atomic operation, or ``None`` for assignment.
+
+        Returns:
+            ``True`` after emitting the slot update.
+        """
         if is_reference(rhs.type):
             rhs = adj.add_builtin_call("copy", [rhs])
+        if not types_equal(strip_reference(rhs.type), slot.type):
+            raise WarpCodegenTypeError(
+                f"Composite slot assignment expects value of type {type_repr(slot.type)}, "
+                f"got {type_repr(strip_reference(rhs.type))}"
+            )
 
-        # Committed: evaluate indices in Python left-to-right order
-        # (outer array subscripts first, then composite-chain subscripts).
-        array_indices_cpp = ", ".join(adj.eval(n).emit() for n in plan.array_indices_ast)
-        access_cpp = "".join(p if isinstance(p, str) else adj.eval(p).emit() for p in plan.access_parts)
-
-        arr_cpp = plan.root_var.emit()
-        adj_arr_cpp = plan.root_var.emit_adj()
-        rhs_cpp = rhs.emit()
-        adj_rhs_cpp = rhs.emit_adj()
-
-        # Forward: one slot store (wrapped for deterministic atomic mode).
-        slot_lvalue = f"wp::index({arr_cpp}, {array_indices_cpp}){access_cpp}"
-        adj.add_forward(adj.deterministic.wrap_slot_store(slot_lvalue, rhs_cpp))
-
-        # Reverse: single call to the slot-level adj_array_store variant,
-        # with the composite-component access encoded as a short lambda.
-        # The grad-routing (adj_buf vs buf.grad) and RETAIN_GRAD handling
-        # live in the native helper, matching adj_array_store's existing
-        # logic scoped to the single slot.
-        adj.add_reverse(
-            f"wp::adj_array_store_slot({arr_cpp}, {adj_arr_cpp}, {adj_rhs_cpp}, "
-            f"[&](auto& _e) -> auto& {{ return _e{access_cpp}; }}, {array_indices_cpp});"
-        )
-
-        adj._mark_array_write(plan.root_var)
-        return True
-
-    def _classify_slot_access(adj, lhs, rhs_type):
-        """Pure analysis of an array slot-write LHS — emits no IR.
-
-        Returns a ``SlotAccessPlan`` if ``lhs`` is an array-rooted composite-
-        component write the fast path can lower, else ``None``. Performs only
-        AST-shape and type checks; the caller evaluates indices and emits IR
-        after acceptance, so a decline never pollutes the IR.
-        """
-        # Walk LHS leaf-to-root, then validate root.
-        chain = []
-        node = lhs
-        while isinstance(node, ast.Attribute | ast.Subscript):
-            chain.append(node)
-            node = node.value
-        if not isinstance(node, ast.Name):
-            return None
-        # ``wp``-rooted chains (e.g. ``wp.adjoint[var].field``) decline here:
-        # the module alias ``wp`` is never a key in ``adj.symbols``. Plain and
-        # augmented ``wp.adjoint[var]`` writes are also intercepted upstream in
-        # emit_Assign before this fast path is reached.
-        if node.id not in adj.symbols:
-            return None
-        root_var = adj.symbols[node.id]
-        # ``adj.symbols`` may also hold ``GradWrapper`` and other non-Var values.
-        if not isinstance(root_var, Var):
-            return None
-        root_type = strip_reference(root_var.type)
-        if not warp._src.types.matches_array_class(root_type, warp._src.types.array):
-            return None
-        if root_type.dtype in warp._src.types.non_atomic_types:
-            return None
-
-        # Consume ``ndim`` outermost subscripts as the array indices.
-        chain.reverse()
-        needed = root_type.ndim
-        array_indices_ast = []
-        consumed = 0
-        for step in chain:
-            if not isinstance(step, ast.Subscript) or needed == 0:
-                break
-            elts = list(step.slice.elts) if isinstance(step.slice, ast.Tuple) else [step.slice]
-            if len(elts) > needed:
-                return None
-            array_indices_ast.extend(elts)
-            needed -= len(elts)
-            consumed += 1
-        if needed != 0:
-            return None
-        remaining = chain[consumed:]
-        if not remaining:
-            # Whole-element write — not a composite-component write.
-            return None
-
-        # Walk the composite-component chain. ``access_parts`` interleaves
-        # text segments (``str``) and AST nodes for subscript indices
-        # (evaluated after acceptance, so a reject doesn't pollute IR).
-        access_parts: list = []  # list[str | ast.expr]
-        current_type = root_type.dtype
-        # Member-access fragments below encode native layout: vec_t uses .c[i],
-        # mat_t uses .data[r][c], quat_t uses named .x/.y/.z/.w, transform_t .p/.q.
-        # The same access string drives both the forward store and the reverse lambda.
-        for step in remaining:
-            if isinstance(step, ast.Attribute):
-                if type_is_vector(current_type):
-                    dim = current_type._shape_[0]
-                    swizzles = "xyzw"[:dim]
-                    if len(step.attr) != 1 or step.attr not in swizzles:
-                        return None
-                    access_parts.append(f".c[{swizzles.index(step.attr)}]")
-                    current_type = getattr(current_type, "_wp_scalar_type_", None)
-                elif type_is_quaternion(current_type):
-                    if step.attr not in ("x", "y", "z", "w"):
-                        return None
-                    # quat_t exposes named scalar fields .x/.y/.z/.w; vec_t uses .c[N].
-                    access_parts.append(f".{step.attr}")
-                    current_type = getattr(current_type, "_wp_scalar_type_", None)
-                elif type_is_transformation(current_type):
-                    scalar_t = getattr(current_type, "_wp_scalar_type_", None)
-                    if scalar_t is None:
-                        return None
-                    if step.attr == "p":
-                        access_parts.append(".p")
-                        current_type = vector(length=3, dtype=scalar_t)
-                    elif step.attr == "q":
-                        access_parts.append(".q")
-                        current_type = quaternion(dtype=scalar_t)
-                    else:
-                        return None
-                elif isinstance(current_type, Struct):
-                    if step.attr not in current_type.vars:
-                        return None
-                    access_parts.append(f".{step.attr}")
-                    current_type = current_type.vars[step.attr].type
-                    # Array-field chains (``state.v[i] = rhs``) are plain
-                    # array writes; let the legacy path handle them.
-                    if is_array(current_type):
-                        return None
-                else:
-                    return None
-            else:  # ast.Subscript
-                if type_is_matrix(current_type):
-                    if not isinstance(step.slice, ast.Tuple) or len(step.slice.elts) != 2:
-                        return None
-                    access_parts.extend([".data[", step.slice.elts[0], "][", step.slice.elts[1], "]"])
-                    current_type = getattr(current_type, "_wp_scalar_type_", None)
-                elif (
-                    type_is_vector(current_type)
-                    or type_is_quaternion(current_type)
-                    or type_is_transformation(current_type)
+        array_root = slot.root
+        array_expression = adj._array_slot_root_expr(array_root)
+        index_expressions = ", ".join(index.emit() for index in slot.indices)
+        slot_accessor = f"[&](auto& _e) -> auto& {{ return _e{slot.access}; }}"
+        if operation is None:
+            slot_lvalue = f"wp::index({array_expression}, {index_expressions}){slot.access}"
+            forward_statement = adj.deterministic.wrap_slot_store(slot_lvalue, rhs.emit())
+            adj.deterministic.mark_store_target(array_root)
+            reverse_operation = "store"
+        else:
+            forward_statement = (
+                f"wp::array_atomic_{operation}_slot("
+                f"{array_expression}, {rhs.emit()}, {slot_accessor}, {index_expressions});"
+            )
+            if adj.deterministic.enabled:
+                if adj.deterministic.emit_adjoint_slot_scatter(
+                    array_root, slot.indices, slot.access, rhs, operation, forward_statement
                 ):
-                    if isinstance(step.slice, ast.Tuple):
-                        return None
-                    access_parts.extend(["[", step.slice, "]"])
-                    current_type = getattr(current_type, "_wp_scalar_type_", None)
-                else:
-                    return None
-            if current_type is None:
-                return None
+                    return True
+                scalar_type = getattr(slot.type, "_wp_scalar_type_", slot.type)
+                if operation in ("add", "sub") and type_is_float(scalar_type):
+                    raise WarpDeterminismError(
+                        "Deterministic mode cannot compile this kernel. Cause: floating-point composite slot "
+                        "augmented assignment atomics are not supported. Fix: accumulate whole composite values "
+                        "with atomic_add(), use separate scalar arrays, or disable deterministic mode for this kernel."
+                    )
+                forward_statement = adj.deterministic.wrap_side_effect_call(forward_statement)
+            reverse_operation = f"atomic_{operation}"
 
-        slot_type = current_type
-        if not types_equal(strip_reference(rhs_type), slot_type):
-            return None
-
-        return SlotAccessPlan(root_var, array_indices_ast, access_parts, slot_type)
+        adj.add_forward(forward_statement, replay=f"// {forward_statement}")
+        adj.add_reverse(
+            f"wp::adj_array_{reverse_operation}_slot({array_expression}, {adj.array_slot_adjoint(array_root)}, "
+            f"{rhs.emit_adj()}, {slot_accessor}, {index_expressions});"
+        )
+        adj._mark_array_write(array_root)
+        return True
 
     def _mark_array_write(adj, target):
         """Record an array write for the autograd access verifier.
@@ -5394,6 +6455,7 @@ class Adjoint:
                 adj.deterministic.add_array_store(target, indices, rhs)
             else:
                 adj.add_builtin_call("array_store", [target, *indices, rhs])
+                adj.deterministic.mark_store_target(target)
 
             adj._mark_array_write(target)
 
@@ -5471,12 +6533,26 @@ class Adjoint:
                     out = adj.add_builtin_call("assign_copy", [target, *indices, rhs])
 
                     # re-point target symbol to out var
-                    for id in adj.symbols:
-                        if adj.symbols[id] == target:
-                            adj.symbols[id] = out
+                    for symbol_name in adj.symbols:
+                        if adj.symbols[symbol_name] == target:
+                            adj.symbols[symbol_name] = out
                             break
                 else:
                     adj.add_builtin_call("assign_inplace", [target, *indices, rhs])
+
+        elif isinstance(target_type, Struct) and not is_reference(target.type) and isinstance(lhs.value, ast.Name):
+            # A local struct value supports subscript assignment only through an
+            # ``assign_copy`` overload registered for it, such as a forward-mode
+            # jet. The copy is rebound to the assigned name only: after ``b = a``
+            # both names share one variable, and ``b[i] = x`` must leave ``a`` alone.
+            try:
+                out = adj.add_builtin_call("assign_copy", [target, *indices, rhs])
+            except WarpCodegenError as e:
+                raise WarpCodegenError(
+                    f"Can only subscript assign array, vector, quaternion, transformation, and matrix types, "
+                    f"or structs with a matching 'assign_copy' overload, got {type_repr(target_type)}: {e}"
+                ) from e
+            adj.symbols[lhs.value.id] = out
 
         else:
             raise WarpCodegenError(
@@ -5502,7 +6578,7 @@ class Adjoint:
         member = adj._resolve_struct_member_lvalue(node)
         if member is not None and isinstance(member.type, Struct):
             return member
-        return adj.eval(node)
+        return adj.eval_store_target(node)
 
     def _resolve_struct_member_lvalue(adj, node):
         """Resolve a struct attribute chain rooted at a local variable to a flat dotted
@@ -5653,7 +6729,18 @@ class Adjoint:
                 for i, arg in enumerate(adj.args):
                     arg.is_read = is_read_states[i]
 
-    def emit_AugAssign(adj, node):
+    def emit_AugAssign(adj, node: ast.AugAssign) -> None:
+        """Emit code for an augmented assignment.
+
+        Name targets rebind a local or reference parameter directly. Attribute
+        and subscript targets first evaluate their complete location, then
+        evaluate the right-hand side once. Those compound targets honor user
+        operator overloads before selecting an atomic array-slot update or the
+        general load-operator-store path.
+
+        Args:
+            node: Augmented-assignment syntax tree node to lower.
+        """
         lhs = node.target
 
         # For simple name targets (x += expr), evaluate the RHS once and
@@ -5688,23 +6775,23 @@ class Adjoint:
 
             # Non-inplace: produces a new value, rebind the symbol.
             # Check for user-defined operator overloads first (same as emit_BinOp).
-            op_name = builtin_operators[type(node.op)]
+            operator_name = builtin_operators[type(node.op)]
 
             try:
-                user_func = adj.resolve_external_reference(op_name)
-                if isinstance(user_func, warp._src.context.Function):
-                    result = adj.add_call(user_func, (target, rhs), {}, {})
+                user_operator = adj.resolve_external_reference(operator_name)
+                if isinstance(user_operator, warp._src.context.Function):
+                    result = adj.add_call(user_operator, (target, rhs), {}, {})
             except WarpCodegenError:
                 pass
             else:
-                if isinstance(user_func, warp._src.context.Function):
+                if isinstance(user_operator, warp._src.context.Function):
                     if lhs.id in adj.ref_params:
                         adj.store_ref_param_value(lhs.id, result, augmented=True)
                     else:
                         adj.symbols[lhs.id] = result
                     return
 
-            result = adj.add_builtin_call(op_name, [target, rhs])
+            result = adj.add_builtin_call(operator_name, [target, rhs])
 
             if lhs.id in adj.ref_params:
                 # Write the computed result back into the referenced storage.
@@ -5721,28 +6808,81 @@ class Adjoint:
                 adj.symbols[lhs.id] = result
             return
 
-        # Evaluate RHS once for non-Name targets.
-        rhs = adj.eval(node.value)
+        # Evaluate the RHS lazily (once, on first use) for non-Name targets.
+        # Python evaluates an augmented assignment's target -- including any
+        # side-effecting index subexpressions -- before the RHS, so the RHS
+        # must not be emitted until the target and its indices have been
+        # evaluated. Each path below evaluates its indices first, then calls
+        # ``eval_rhs()``.
+        rhs_cache: list[Var] = []
 
-        def apply_op(current):
+        def eval_rhs() -> Var:
+            """Evaluate and cache the augmented-assignment right-hand side."""
+            if not rhs_cache:
+                rhs_cache.append(adj.eval(node.value))
+            return rhs_cache[0]
+
+        operator_name = builtin_operators[type(node.op)]
+        user_operator_cache: list[warp._src.context.Function | None] = []
+
+        def find_user_operator() -> warp._src.context.Function | None:
+            """Find the operator's user-defined overload set without evaluating the RHS."""
+            if not user_operator_cache:
+                user_operator = None
+                try:
+                    candidate = adj.resolve_external_reference(operator_name)
+                    if isinstance(candidate, warp._src.context.Function):
+                        user_operator = candidate
+                except WarpCodegenError:
+                    pass
+                user_operator_cache.append(user_operator)
+            return user_operator_cache[0]
+
+        def resolve_user_operator(current: Var) -> warp._src.context.Function | None:
+            """Select a user overload matching the evaluated operand types."""
+            candidate = find_user_operator()
+            if candidate is None:
+                return None
+            return candidate.get_overload((get_arg_type(current), get_arg_type(eval_rhs())), {})
+
+        def apply_operator(current: Var) -> Var:
             """Compute ``current <op> rhs`` using user-defined overloads or builtins."""
-            op_name = builtin_operators[type(node.op)]
-            try:
-                user_func = adj.resolve_external_reference(op_name)
-                if isinstance(user_func, warp._src.context.Function):
-                    return adj.add_call(user_func, (current, rhs), {}, {})
-            except WarpCodegenError:
-                pass
-            return adj.add_builtin_call(op_name, [current, rhs])
+            rhs = eval_rhs()
+            user_operator = resolve_user_operator(current)
+            if user_operator is not None:
+                return adj.add_call(user_operator, (current, rhs), {}, {})
+            return adj.add_builtin_call(operator_name, [current, rhs])
 
-        def augassign_subscript(target, indices):
+        def record_unsupported_slot_adjoint(result: Var, target: Any) -> None:
+            """Record an unsupported slot overwrite for backward code generation."""
+            # Supported atomics return before reaching this fallback. Even +=
+            # and -= can be arbitrary computations when user-overloaded.
+            if not isinstance(target, Var) or target.array_slot is None:
+                return
+            if not adj.is_differentiable_value_type(strip_reference(result.type)):
+                return
+            if adj.slot_augassign_error is None:
+                adj.slot_augassign_error = (
+                    f"In function '{adj.fun_name}' at {adj.filename}:{adj.lineno + adj.fun_lineno}: "
+                    "Differentiable composite slot augmented assignments with this operator are not supported "
+                    "with backward code generation enabled. Write the result to a separate array, or use "
+                    "enable_backward=False for forward-only code."
+                )
+            if adj.custom_reverse_mode:
+                raise WarpCodegenError(adj.slot_augassign_error)
+
+        def lower_subscript_augassign(target: Var, indices: Sequence[Var]) -> None:
             """Load current value via pre-evaluated target/indices, apply op, store back."""
+            indices = tuple(adj.load(idx) for idx in indices)
+            slot = adj.select_array_slot(target, indices=indices)
+            if find_user_operator() is None and adj.atomic_array_slot(slot, eval_rhs, node.op):
+                return
+
             target_type = strip_reference(target.type)
 
             with adj.suppress_read_tracking():
                 if is_reference(target.type):
-                    current_ref = adj.add_builtin_call("indexref", [target, *indices])
-                    current = adj.load(current_ref)
+                    current = adj.add_builtin_call("extract", [target, *indices])
                 elif is_array(target_type):
                     current = adj.add_builtin_call("address", [target, *indices])
                 elif is_tile(target_type):
@@ -5750,34 +6890,49 @@ class Adjoint:
                 else:
                     current = adj.add_builtin_call("extract", [target, *indices])
 
-            result = apply_op(current)
-            adj._store_subscript(lhs, target, indices, result)
+            # Snapshot the current value before evaluating a user operator's RHS.
+            # An unrelated overload must still take the builtin atomic path.
+            if resolve_user_operator(current) is None and adj.atomic_array_slot(slot, eval_rhs, node.op):
+                return
+            result = apply_operator(current)
+            record_unsupported_slot_adjoint(result, target)
+            if not adj.store_array_slot(slot, result):
+                adj._store_subscript(lhs, target, indices, result)
 
-        def augassign_attribute():
+        def lower_attribute_augassign() -> None:
             """Load current value of attribute target, apply op, store back."""
             aggregate = adj.resolve_attribute_store_aggregate(lhs.value)
+            slot = adj.select_array_slot(aggregate, attr=lhs.attr)
+            if find_user_operator() is None and adj.atomic_array_slot(slot, eval_rhs, node.op):
+                return
 
             with adj.suppress_read_tracking():
                 current = adj.emit_Attribute(lhs, aggregate=aggregate)
 
-            result = apply_op(current)
-            adj._store_attribute(lhs, aggregate, result)
+            if resolve_user_operator(current) is None and adj.atomic_array_slot(slot, eval_rhs, node.op):
+                return
+            result = apply_operator(current)
+            record_unsupported_slot_adjoint(result, aggregate)
+            if not adj.store_array_slot(slot, result):
+                adj._store_attribute(lhs, aggregate, result)
 
         if isinstance(lhs, ast.Subscript):
             # wp.adjoint[var] appears in custom grad functions; handle the
-            # adjoint store inline rather than through augassign_subscript.
+            # adjoint store inline rather than through lower_subscript_augassign.
             if hasattr(lhs.value, "attr") and lhs.value.attr == "adjoint":
                 with adj.suppress_read_tracking():
                     current = adj.eval(lhs)
 
-                result = apply_op(current)
+                result = apply_operator(current)
                 lhs.slice.is_adjoint = True
                 src_var = adj.eval(lhs.slice)
-                var = Var(f"adj_{src_var.label}", type=src_var.type, constant=None, prefix=False)
-                adj.add_forward(f"{var.emit()} = {result.emit()};")
+                adjoint_target = adj.make_adjoint_target_var(src_var)
+                if adjoint_target is None:
+                    return
+                adj.add_forward(f"{adjoint_target.emit()} = {result.emit()};")
                 return
 
-            target, indices = adj.eval_subscript(lhs)
+            target, indices = adj.eval_subscript(lhs, as_target=True)
 
             target_type = strip_reference(target.type)
             indices = adj.eval_indices(target_type, indices)
@@ -5785,7 +6940,7 @@ class Adjoint:
             if is_array(target_type):
                 # target_types int8, uint8, int16, uint16 are not suitable for atomic array accumulation
                 if target_type.dtype in warp._src.types.non_atomic_types:
-                    augassign_subscript(target, indices)
+                    lower_subscript_augassign(target, indices)
                     return
 
                 # the same holds true for vecs/mats/quats that are composed of these types
@@ -5795,9 +6950,9 @@ class Adjoint:
                     or type_is_matrix(target_type.dtype)
                     or type_is_transformation(target_type.dtype)
                 ):
-                    dtype = getattr(target_type.dtype, "_wp_scalar_type_", None)
-                    if dtype in warp._src.types.non_atomic_types:
-                        augassign_subscript(target, indices)
+                    scalar_dtype = getattr(target_type.dtype, "_wp_scalar_type_", None)
+                    if scalar_dtype in warp._src.types.non_atomic_types:
+                        lower_subscript_augassign(target, indices)
                         return
 
                 # Array augmented assignment lowers to a Warp atomic, e.g.
@@ -5805,23 +6960,23 @@ class Adjoint:
                 # The Python expression has no visible return value, so the
                 # generated atomic return is intentionally discarded.
                 if isinstance(node.op, ast.Add):
-                    adj.add_builtin_call("atomic_add", [target, *indices, rhs], return_value_used=False)
+                    adj.add_builtin_call("atomic_add", [target, *indices, eval_rhs()], return_value_used=False)
                     adj._mark_array_write(target)
                 elif isinstance(node.op, ast.Sub):
-                    adj.add_builtin_call("atomic_sub", [target, *indices, rhs], return_value_used=False)
+                    adj.add_builtin_call("atomic_sub", [target, *indices, eval_rhs()], return_value_used=False)
                     adj._mark_array_write(target)
                 elif isinstance(node.op, ast.BitAnd):
-                    adj.add_builtin_call("atomic_and", [target, *indices, rhs], return_value_used=False)
+                    adj.add_builtin_call("atomic_and", [target, *indices, eval_rhs()], return_value_used=False)
                     adj._mark_array_write(target)
                 elif isinstance(node.op, ast.BitOr):
-                    adj.add_builtin_call("atomic_or", [target, *indices, rhs], return_value_used=False)
+                    adj.add_builtin_call("atomic_or", [target, *indices, eval_rhs()], return_value_used=False)
                     adj._mark_array_write(target)
                 elif isinstance(node.op, ast.BitXor):
-                    adj.add_builtin_call("atomic_xor", [target, *indices, rhs], return_value_used=False)
+                    adj.add_builtin_call("atomic_xor", [target, *indices, eval_rhs()], return_value_used=False)
                     adj._mark_array_write(target)
                 else:
                     log_debug(f"Warning: in-place op {node.op} is not differentiable")
-                    augassign_subscript(target, indices)
+                    lower_subscript_augassign(target, indices)
                     return
 
             elif (
@@ -5830,23 +6985,26 @@ class Adjoint:
                 or type_is_matrix(target_type)
                 or type_is_transformation(target_type)
             ):
+                # When the target is a reference (i.e. an array element accessed via
+                # arr[i]), the ``*_inplace`` builtins operate on a loaded copy and
+                # silently discard the result. Fall back to the load-op-store path
+                # so the resolved slot can write back to the array element.
                 if is_reference(target.type):
-                    augassign_subscript(target, indices)
+                    lower_subscript_augassign(target, indices)
                     return
-
                 if isinstance(node.op, ast.Add):
-                    adj.add_builtin_call("add_inplace", [target, *indices, rhs])
+                    adj.add_builtin_call("add_inplace", [target, *indices, eval_rhs()])
                 elif isinstance(node.op, ast.Sub):
-                    adj.add_builtin_call("sub_inplace", [target, *indices, rhs])
+                    adj.add_builtin_call("sub_inplace", [target, *indices, eval_rhs()])
                 elif isinstance(node.op, ast.BitAnd):
-                    adj.add_builtin_call("bit_and_inplace", [target, *indices, rhs])
+                    adj.add_builtin_call("bit_and_inplace", [target, *indices, eval_rhs()])
                 elif isinstance(node.op, ast.BitOr):
-                    adj.add_builtin_call("bit_or_inplace", [target, *indices, rhs])
+                    adj.add_builtin_call("bit_or_inplace", [target, *indices, eval_rhs()])
                 elif isinstance(node.op, ast.BitXor):
-                    adj.add_builtin_call("bit_xor_inplace", [target, *indices, rhs])
+                    adj.add_builtin_call("bit_xor_inplace", [target, *indices, eval_rhs()])
                 else:
                     log_debug(f"Warning: in-place op {node.op} is not differentiable")
-                    augassign_subscript(target, indices)
+                    lower_subscript_augassign(target, indices)
                     return
 
             elif is_tile(target.type):
@@ -5862,25 +7020,25 @@ class Adjoint:
                         "supported. Read the view, update it, and assign it back explicitly."
                     )
                 if isinstance(node.op, ast.Add):
-                    adj.add_builtin_call("tile_add_inplace", [target, *indices, rhs])
+                    adj.add_builtin_call("tile_add_inplace", [target, *indices, eval_rhs()])
                 elif isinstance(node.op, ast.Sub):
-                    adj.add_builtin_call("tile_sub_inplace", [target, *indices, rhs])
+                    adj.add_builtin_call("tile_sub_inplace", [target, *indices, eval_rhs()])
                 elif isinstance(node.op, ast.BitAnd):
-                    adj.add_builtin_call("tile_bit_and_inplace", [target, *indices, rhs])
+                    adj.add_builtin_call("tile_bit_and_inplace", [target, *indices, eval_rhs()])
                 elif isinstance(node.op, ast.BitOr):
-                    adj.add_builtin_call("tile_bit_or_inplace", [target, *indices, rhs])
+                    adj.add_builtin_call("tile_bit_or_inplace", [target, *indices, eval_rhs()])
                 elif isinstance(node.op, ast.BitXor):
-                    adj.add_builtin_call("tile_bit_xor_inplace", [target, *indices, rhs])
+                    adj.add_builtin_call("tile_bit_xor_inplace", [target, *indices, eval_rhs()])
                 else:
                     log_debug(f"Warning: in-place op {node.op} is not differentiable")
-                    augassign_subscript(target, indices)
+                    lower_subscript_augassign(target, indices)
                     return
 
             else:
                 raise WarpCodegenError("Can only subscript in-place assign array, vector, quaternion, and matrix types")
 
         elif isinstance(lhs, ast.Attribute):
-            augassign_attribute()
+            lower_attribute_augassign()
             return
 
         else:
@@ -6146,7 +7304,12 @@ class Adjoint:
             # so reparse it to get the correct column info.
             len_value_locs: list[tuple[int, int, int]] = []
             expr_tree = ast.parse(static_code)
-            assert len(expr_tree.body) == 1 and isinstance(expr_tree.body[0], ast.Expr)
+            if len(expr_tree.body) != 1 or not isinstance(expr_tree.body[0], ast.Expr):
+                node_types = [type(node).__name__ for node in expr_tree.body]
+                raise WarpCodegenError(
+                    f"Expected wp.static() source to contain one expression, got {len(expr_tree.body)} "
+                    f"statements with node types {node_types}"
+                )
             expr_root = expr_tree.body[0].value
             for expr_node in ast.walk(expr_root):
                 if (
@@ -6205,14 +7368,26 @@ class Adjoint:
         # ``visit_Call`` (where ``None`` means "no replacement, recurse normally").
         # ``_walk_children`` replaces ``generic_visit``: same DFS over
         # ``node._fields``, but dispatching Calls/Fors inline by class identity
-        # (no ``'visit_' + cls.__name__`` + ``getattr``) and mutating list
-        # fields in place only when a replacement actually occurred.
-        # Replacements are collected as ``(container, key, new_node)`` and
-        # applied after the walk so the walk sees an unmutated tree.
+        # (no ``'visit_' + cls.__name__`` + ``getattr``) and never descending
+        # into a replaced call.
+        # Replacements are collected and applied after the walk. A shared tree
+        # is never mutated: it gets a per-adjoint *view* instead (see
+        # ``_substitute_nodes``).
         loop_vars = {}  # was: self.loop_vars
-        replacements = []  # (container, key, new_node); applied after the walk
+        replacements = []  # (container, key, old_node, new_node); applied after the walk
+        path = []  # nodes enclosing the one being walked
+        ancestors = set()  # nodes on the paths to replacements; only these are copied
+
+        def record(container, key, old_node, new_node):
+            replacements.append((container, key, old_node, new_node))
+            # A node already recorded implies all of its ancestors are too.
+            for parent in reversed(path):
+                if parent in ancestors:
+                    break
+                ancestors.add(parent)
 
         def _walk_children(node):
+            path.append(node)
             for field_name in node._fields:
                 value = getattr(node, field_name, None)
                 if value is None:
@@ -6225,7 +7400,7 @@ class Adjoint:
                         if cls is ast.Call:
                             result = visit_Call(child)
                             if result is not None:
-                                replacements.append((value, i, result))
+                                record(value, i, child, result)
                                 continue
                         elif cls is ast.For:
                             visit_For(child)
@@ -6236,12 +7411,13 @@ class Adjoint:
                     if cls is ast.Call:
                         result = visit_Call(value)
                         if result is not None:
-                            replacements.append((node, field_name, result))
+                            record(node, field_name, value, result)
                             continue
                     elif cls is ast.For:
                         visit_For(value)
                         continue
                     _walk_children(value)
+            path.pop()
 
         def visit_For(node):
             # Track loop variable while visiting loop body (simple names only;
@@ -6274,7 +7450,7 @@ class Adjoint:
                     if code is not None:
                         adj.resolved_static_expressions[code] = obj
                         if isinstance(obj, warp._src.context.Function):
-                            name_node = ast.Name("__warp_func__")
+                            name_node = ast.Name("__warp_func__", ctx=ast.Load())
                             # we add a pointer to the Warp function here so that we can refer to it later at
                             # codegen time (note that the function key itself is not sufficient to uniquely
                             # identify the function, as the function may be redefined between the current time
@@ -6298,14 +7474,25 @@ class Adjoint:
 
             return None  # was: return self.generic_visit(node)
 
-        # Walk the tree, then apply replacements in one pass. ``adj.tree`` is
+        # Walk the tree, then substitute in one pass. ``adj.tree`` is
         # always a Module, so we go straight into ``_walk_children``.
         _walk_children(adj.tree)
-        for container, key, new_node in replacements:
-            if isinstance(container, list):
-                container[key] = new_node
-            else:
-                setattr(container, key, new_node)
+        if not replacements:
+            return
+        if adj._shared_source is None:
+            # A private tree may come from a transformer that reuses nodes or attaches
+            # custom attributes, which a view keyed by node identity can't reproduce.
+            for container, key, _old_node, new_node in replacements:
+                if isinstance(container, list):
+                    container[key] = new_node
+                else:
+                    setattr(container, key, new_node)
+        else:
+            adj.tree = _substitute_nodes(
+                adj.tree, {old_node: new_node for _, _, old_node, new_node in replacements}, ancestors
+            )
+            # The view's nodes differ from the shared tree's, so caches derived from it can't be shared.
+            adj._shared_source = None
 
     # Evaluates a static expression that does not depend on runtime values
     # if eval_types is True, try resolving the path using evaluated type information as well
@@ -6378,59 +7565,67 @@ class Adjoint:
         # return the Python code corresponding to the given AST node
         return ast.get_source_segment(adj.source, node)
 
-    def reference_nodes(adj) -> tuple[ast.AST, ...]:
-        """Return the cached ``Name``/``Attribute``/``Call``/``Assign`` nodes of ``adj.tree``.
+    def syntax(adj) -> _TreeSyntax:
+        """Return the syntax-only facts of ``adj.tree``, walked once and shared per tree.
 
-        Both ``Adjoint.get_references`` (module hashing) and ``Module._find_references``
-        (dependency tracking) walk the kernel AST to find references. They run at different
-        times (hashing versus registration), so they cannot share the resolution of those
-        nodes, but they can share the traversal: the tree is walked once here and the node
-        tuple is reused, each caller resolving from it at its own time.
+        ``Adjoint.get_references`` (module hashing) and ``Module._find_references`` (dependency
+        tracking) share this traversal but resolve its nodes separately, each at its own time:
+        resolving at hash time would miss transitive dependency edges at registration, and
+        resolving at registration would make hashes stale if a referenced global is rebound
+        before the first build.
 
-        Sharing the resolution would be wrong in either direction. Resolving at hash time and
-        reusing the result for dependency tracking would miss the dependency edges of modules
-        that are only reached transitively, so reloading such a module would not unload its
-        dependents. Resolving at registration time and reusing the result for hashing would
-        make a regular kernel's hash stale if a referenced global or constant is rebound
-        before the kernel is first built.
-
-        This cache assumes ``adj.tree`` is structurally final before the first call; adjoints
-        whose tree is mutated (transformers, ``wp.static`` rewriting) never share it. Any new
-        code that mutates ``adj.tree`` afterwards must reset ``adj._reference_nodes`` -- and
-        ``adj._shared_source.reference_nodes`` when set, which invalidates every adjoint
-        sharing the tree -- or better, exclude the adjoint from sharing like the cases above.
+        Assumes ``adj.tree`` is structurally final before the first call. Adjoints whose tree is
+        transformed never share it, and ``wp.static`` substitution gives the adjoint its own
+        tree view and detaches it from the shared entry.
         """
-        if adj._reference_nodes is None:
+        if adj._syntax is None:
             shared = adj._shared_source
-            if shared is not None and shared.reference_nodes is not None:
-                adj._reference_nodes = shared.reference_nodes
+            if shared is None:
+                adj._syntax = _TreeSyntax(adj.tree)
             else:
-                adj._reference_nodes = tuple(
-                    iter_ast_nodes_of_types(adj.tree, ast.Name, ast.Attribute, ast.Call, ast.Assign)
-                )
-                if shared is not None:
-                    shared.reference_nodes = adj._reference_nodes
-        return adj._reference_nodes
+                if shared.syntax is None:
+                    shared.syntax = _TreeSyntax(shared.tree)
+                adj._syntax = shared.syntax
+        return adj._syntax
 
     def get_references(adj) -> tuple[dict[str, Any], dict[Any, Any], dict[warp._src.context.Function, Any]]:
         """Traverse ``adj.tree`` for referenced constants, types, and user-defined functions.
 
         As a side effect, also sets ``adj.kernel_dim`` (the thread-grid dimension inferred from
-        ``wp.tid()``) and ``adj.scalar_tid_extent_limit_candidate``. They are folded into this
+        ``wp.tid()``) and ``adj.tid_extent_limit_candidate``. They are folded into this
         traversal rather than walked separately because ``get_references`` already visits every
         ``Assign`` and runs for every adjoint during module hashing. The candidate is conservative;
         code generation records exact reachability before an oversized launch is rejected.
         """
 
-        local_variables = set()  # Track local variables appearing on the LHS so we know when variables are shadowed
+        # ``syntax.reference_nodes`` is breadth-first, not source-ordered. Collect locals
+        # up front to match Python's function-scope semantics and avoid resolving a
+        # local call target as an unrelated global before visiting its assignment.
+        syntax = adj.syntax()
+        local_variables = syntax.assigned_name_ids
 
         constants: dict[str, Any] = {}
         types: dict[Struct | type, Any] = {}
         functions: dict[warp._src.context.Function, Any] = {}
         max_dim = 0  # thread-grid dimension, inferred from wp.tid() unpack arity
+        assignment_call_dims = syntax.assignment_call_dims
+        if local_variables.isdisjoint(syntax.assignment_call_name_ids):
+            tid_aliases = frozenset()
+        else:
+            tid_aliases = resolve_reference_tid_aliases(adj, local_variables)
+        tid_func = warp._src.context.builtin_functions["tid"]
         callable_arg_values = getattr(adj, "callable_arg_values", None) or {}
-        # Shared single traversal (see reference_nodes()); resolved here at hash time.
-        for node in adj.reference_nodes():
+        # Shared single traversal (see syntax()); resolved here at hash time. A dotted name resolves
+        # to the same object throughout a scan, as the module hash assumes until code generation,
+        # so each is resolved once.
+        resolved_names = set()
+        call_funcs = {}
+        for node, key in zip(syntax.reference_nodes, syntax.reference_keys, strict=True):
+            if key is not None and type(node) is not ast.Call:
+                if key in resolved_names:
+                    continue
+                resolved_names.add(key)
+
             if isinstance(node, ast.Name) and node.id not in local_variables:
                 # look up in closure/global variables
                 obj = adj.resolve_external_reference(node.id)
@@ -6443,68 +7638,78 @@ class Adjoint:
                     constants[".".join(path)] = obj
 
             elif isinstance(node, ast.Call):
-                func = resolve_reference_call_func(adj, node, callable_arg_values)
+                if isinstance(node.func, ast.Name) and node.func.id in local_variables:
+                    func = callable_arg_values.get(node.func.id)
+                    if func is None and node.func.id in tid_aliases:
+                        func = tid_func
+                else:
+                    func = resolve_reference_call_func_once(adj, node, key, call_funcs, callable_arg_values)
 
-                if isinstance(func, warp._src.context.Function) and not func.is_builtin():
-                    # calling user-defined function
-                    functions[func] = None
+                if func is tid_func:
+                    call_dim = assignment_call_dims.get(node)
+                    if call_dim is not None:
+                        max_dim = max(max_dim, call_dim)
 
-                    # Function targets are passed as values, so they must be
-                    # added explicitly to the function reference set. Built-in
-                    # targets are hash inputs too, but they are filtered out by
-                    # module dependency discovery because they have no module.
-                    for callable_func in iter_call_callable_arg_targets(adj, func, node, callable_arg_values):
-                        functions[callable_func] = None
+                if isinstance(func, warp._src.context.Function):
+                    if not func.is_builtin():
+                        # User-defined calls contribute their transitive implementation hash.
+                        functions[func] = None
+
+                        # Function targets are passed as values, so they must be
+                        # added explicitly to the function reference set. Built-in
+                        # targets are hash inputs too, but they are filtered out by
+                        # module dependency discovery because they have no module.
+                        for callable_func in iter_call_callable_arg_targets(adj, func, node, callable_arg_values):
+                            functions[callable_func] = None
+                    elif _builtin_affects_module_hash(func):
+                        functions[func] = None
                 elif isinstance(func, Struct):
                     # calling struct constructor
                     types[func] = None
-                elif warp._src.types.type_is_value(func):
+                elif warp._src.types.type_is_value(func) or warp._src.types.is_native_type(func):
                     # calling value type constructor
                     types[func] = None
 
             elif isinstance(node, ast.Assign):
-                # Infer the thread-grid dimension from `i[, j, ...] = wp.tid()` unpack arity.
-                if _is_tid_call(node.value):
-                    target = node.targets[0]
-                    max_dim = max(max_dim, len(target.elts) if isinstance(target, ast.Tuple) else 1)
-
                 # A function bound to a local (`f = mod.func`) or to several locals via tuple
                 # unpacking (`f, g = mod.a, mod.b`) is referenced only through the local(s)
                 # afterwards, so it would otherwise be missed here and left out of the module
                 # hash. Register each bound function explicitly to keep the hash sound.
                 rhs_nodes = node.value.elts if isinstance(node.value, ast.Tuple) else [node.value]
                 for rhs_node in rhs_nodes:
-                    rhs_func, _ = adj.resolve_static_expression(rhs_node, eval_types=False)
-                    if isinstance(rhs_func, warp._src.context.Function) and not rhs_func.is_builtin():
+                    rhs_func, path = adj.resolve_static_expression(rhs_node, eval_types=False)
+                    if path and rhs_func is warp:
+                        rhs_func = warp._src.context.builtin_functions.get(path[-1])
+                    if isinstance(rhs_func, warp._src.context.Function) and (
+                        not rhs_func.is_builtin() or _builtin_affects_module_hash(rhs_func)
+                    ):
                         functions[rhs_func] = None
 
-                # Add the LHS names to the local_variables so we know any subsequent uses are shadowed
-                lhs = node.targets[0]
-                if isinstance(lhs, ast.Tuple):
-                    for v in lhs.elts:
-                        if isinstance(v, ast.Name):
-                            local_variables.add(v.id)
-                elif isinstance(lhs, ast.Name):
-                    local_variables.add(lhs.id)
-
         adj.kernel_dim = max_dim if max_dim > 0 else 1
-        # Treat every kernel as a potential scalar-`wp.tid()` user until exact
-        # code generation proves otherwise. This conservative gate cannot miss
-        # aliases or transformer-generated calls, and only oversized leading
-        # extents pay for metadata-only code generation.
-        adj.scalar_tid_extent_limit_candidate = _SCALAR_TID_MAX_EXTENT
+        # Treat every kernel as a potential `wp.tid()` user until exact code
+        # generation proves otherwise. This conservative gate cannot miss
+        # aliases or transformer-generated calls, and only launch extents above
+        # the coordinate limit pay for metadata-only code generation.
+        adj.tid_extent_limit_candidate = _TID_MAX_EXTENT
         return constants, types, functions
+
+
+def _builtin_affects_module_hash(func) -> bool:
+    """Return whether a builtin's metadata must be part of the hash of modules that call it.
+
+    External builtins, LTO-dispatched calls, and templated native adjoints can change the
+    generated calls without changing the kernel source. Other Warp builtins rely on the
+    versioned cache directory instead.
+    """
+    return func._has_external_builtin_contract or any(
+        overload.adjoint_uses_template_args or overload.lto_dispatch_func is not None for overload in func.overloads
+    )
 
 
 # ----------------
 # code generation
 
-cpu_module_header = """
-#define WP_TILE_BLOCK_DIM {block_dim}
-#define WP_NO_CRT
-#include "builtin.h"
-#include "deterministic.h"
-
+codegen_cast_macros = """
 // avoid namespacing of float type for casting to float type, this is to avoid wp::float(x), which is not valid in C++
 #define float(x) cast_float(x)
 #define adj_float(x, adj_x, adj_ret) adj_cast_float(x, adj_x, adj_ret)
@@ -6512,7 +7717,15 @@ cpu_module_header = """
 #define int(x) cast_int(x)
 #define adj_int(x, adj_x, adj_ret) adj_cast_int(x, adj_x, adj_ret)
 
-#define builtin_tid1d() wp::tid(task_index, dim)
+"""
+
+cpu_module_header = """
+#define WP_TILE_BLOCK_DIM {block_dim}
+#define WP_NO_CRT
+#include "builtin.h"
+#include "deterministic.h"
+
+#define builtin_tid1d() wp::linear_tid<wp_linear_tid>(task_index, dim)
 #define builtin_tid2d(x, y) wp::tid(x, y, task_index, dim)
 #define builtin_tid3d(x, y, z) wp::tid(x, y, z, task_index, dim)
 #define builtin_tid4d(x, y, z, w) wp::tid(x, y, z, w, task_index, dim)
@@ -6535,13 +7748,6 @@ cuda_module_header = """
 #elif defined(__HIPCC__) && !defined(_MSC_VER)
 #define __debugbreak() __builtin_trap()
 #endif
-
-// avoid namespacing of float type for casting to float type, this is to avoid wp::float(x), which is not valid in C++
-#define float(x) cast_float(x)
-#define adj_float(x, adj_x, adj_ret) adj_cast_float(x, adj_x, adj_ret)
-
-#define int(x) cast_int(x)
-#define adj_int(x, adj_x, adj_ret) adj_cast_int(x, adj_x, adj_ret)
 
 #define builtin_tid1d() wp::tid(_idx, dim)
 #define builtin_tid2d(x, y) wp::tid(x, y, _idx, dim)
@@ -6598,13 +7804,16 @@ static CUDA_CALLABLE void adj_{name}({reverse_args})
 {{
 {reverse_body}}}
 
-// Required when compiling adjoints.
-CUDA_CALLABLE {name} add(const {name}& a, const {name}& b)
+// Required when compiling adjoints. Struct helpers are static: a generated
+// struct may be instantiated in more than one translation unit that is later
+// linked into one program (e.g. two Warp foreign functions sharing a struct),
+// so they must not be strong external symbols.
+static CUDA_CALLABLE {name} add(const {name}& a, const {name}& b)
 {{
 {add_body}
 }}
 
-CUDA_CALLABLE void adj_atomic_add({name}* p, {name} t)
+static CUDA_CALLABLE void adj_atomic_add({name}* p, {name} t)
 {{
 {atomic_add_body}}}
 
@@ -6629,38 +7838,38 @@ tile_struct_member_ops_template = """
 tile_struct_helpers_template = """
 // Required by tile templates. The overloads are found by ADL when tile.h is
 // instantiated with a generated struct type.
-CUDA_CALLABLE void adj_add(const {name}& a, const {name}& b, {name}& adj_a, {name}& adj_b, const {name}& adj_ret)
+static CUDA_CALLABLE void adj_add(const {name}& a, const {name}& b, {name}& adj_a, {name}& adj_b, const {name}& adj_ret)
 {{
     adj_a += adj_ret;
     adj_b += adj_ret;
 }}
 
-CUDA_CALLABLE {name} sub(const {name}& a, const {name}& b)
+static CUDA_CALLABLE {name} sub(const {name}& a, const {name}& b)
 {{
     {name} ret = a;
     ret -= b;
     return ret;
 }}
 
-CUDA_CALLABLE void adj_sub(const {name}& a, const {name}& b, {name}& adj_a, {name}& adj_b, const {name}& adj_ret)
+static CUDA_CALLABLE void adj_sub(const {name}& a, const {name}& b, {name}& adj_a, {name}& adj_b, const {name}& adj_ret)
 {{
     adj_a += adj_ret;
     adj_b -= adj_ret;
 }}
 
-CUDA_CALLABLE {name} atomic_add({name}* p, {name} t)
+static CUDA_CALLABLE {name} atomic_add({name}* p, {name} t)
 {{
     {name} old {{}};
 {atomic_add_forward_body}
     return old;
 }}
 
-CUDA_CALLABLE {name} tile_atomic_add_value({name}* p, {name} t)
+static CUDA_CALLABLE {name} tile_atomic_add_value({name}* p, {name} t)
 {{
     return atomic_add(p, t);
 }}
 
-CUDA_CALLABLE {name} tile_adj_atomic_add_value({name}* p, {name} t)
+static CUDA_CALLABLE {name} tile_adj_atomic_add_value({name}* p, {name} t)
 {{
     // Tile adjoint struct atomics accumulate only for side effects; callers
     // currently ignore the returned old value, so avoid a second atomic here.
@@ -6670,14 +7879,14 @@ CUDA_CALLABLE {name} tile_adj_atomic_add_value({name}* p, {name} t)
 }}
 
 #if defined(__CUDA_ARCH__)
-CUDA_CALLABLE {name} warp_shuffle_down({name} val, int offset, int mask)
+static CUDA_CALLABLE {name} warp_shuffle_down({name} val, int offset, int mask)
 {{
     {name} ret {{}};
 {shuffle_down_body}
     return ret;
 }}
 
-CUDA_CALLABLE {name} warp_shuffle_xor({name} val, int lane_mask)
+static CUDA_CALLABLE {name} warp_shuffle_xor({name} val, int lane_mask)
 {{
     {name} ret {{}};
 {shuffle_xor_body}
@@ -6688,7 +7897,7 @@ CUDA_CALLABLE {name} warp_shuffle_xor({name} val, int lane_mask)
 
 cpu_forward_function_template = """
 // {filename}:{lineno}
-static {return_type} {name}(
+static {inline_attr}{return_type} {name}(
     {forward_args})
 {{
 {forward_body}}}
@@ -6697,7 +7906,7 @@ static {return_type} {name}(
 
 cpu_reverse_function_template = """
 // {filename}:{lineno}
-static void adj_{name}(
+static {inline_attr}void adj_{name}(
     {reverse_args})
 {{
 {reverse_body}}}
@@ -6706,7 +7915,7 @@ static void adj_{name}(
 
 cuda_forward_function_template = """
 // {filename}:{lineno}
-{line_directive}static CUDA_CALLABLE {return_type} {name}(
+{line_directive}static {inline_attr}CUDA_CALLABLE {return_type} {name}(
     {forward_args})
 {{
 {forward_body}{line_directive}}}
@@ -6715,26 +7924,30 @@ cuda_forward_function_template = """
 
 cuda_reverse_function_template = """
 // {filename}:{lineno}
-{line_directive}static CUDA_CALLABLE void adj_{name}(
+{line_directive}static {inline_attr}CUDA_CALLABLE void adj_{name}(
     {reverse_args})
 {{
 {reverse_body}{line_directive}}}
 
 """
 
+# Fills the {inline_attr} slot in the four function templates above. Both macros are defined
+# by builtin.h, so a hinted @wp.func stays valid for CPU and CUDA alike.
+_INLINE_ATTRS = {"noinline": "WP_NOINLINE ", "forceinline": "WP_FORCEINLINE "}
+
 # Lean (grid_stride=False) templates: 3D grid with a per-thread early return, no grid-stride loop.
 # The index flattens blockIdx.{z,y,x}; the grid shape (and its uint32 cap) is built in wp_cuda_launch_kernel.
 cuda_kernel_template_forward = """
 
-{line_directive}extern "C" {launch_bounds_str}{cluster_dims_str}__global__ void {max_registers_str}{name}_cuda_kernel_forward(
+{line_directive}extern "C" {launch_bounds_str}{cluster_dims_str}__global__ void {max_registers_str}{forward_name}(
     {forward_args})
 {{
-{forward_smem_spilling_str}{line_directive}    wp::tile_shared_storage_t tile_mem;
+{forward_smem_spilling_str}{line_directive}    {forward_tile_storage_str}
 
 {line_directive}    const size_t _idx = static_cast<size_t>(blockIdx.z * gridDim.y + blockIdx.y) * static_cast<size_t>(gridDim.x * blockDim.x) + static_cast<size_t>(blockIdx.x * blockDim.x + threadIdx.x);
 {line_directive}    if (_idx >= dim.size) return;
             // reset shared memory allocator
-{line_directive}    wp::tile_shared_storage_t::init();
+{line_directive}    {forward_tile_reset_str}
 
 {forward_body}{line_directive}}}
 
@@ -6742,15 +7955,15 @@ cuda_kernel_template_forward = """
 
 cuda_kernel_template_backward = """
 
-{line_directive}extern "C" {launch_bounds_str}{cluster_dims_str}__global__ void {max_registers_str}{name}_cuda_kernel_backward(
+{line_directive}extern "C" {launch_bounds_str}{cluster_dims_str}__global__ void {max_registers_str}{backward_name}(
     {reverse_args})
 {{
-{backward_smem_spilling_str}{line_directive}    wp::tile_shared_storage_t tile_mem;
+{backward_smem_spilling_str}{line_directive}    {backward_tile_storage_str}
 
 {line_directive}    const size_t _idx = static_cast<size_t>(blockIdx.z * gridDim.y + blockIdx.y) * static_cast<size_t>(gridDim.x * blockDim.x) + static_cast<size_t>(blockIdx.x * blockDim.x + threadIdx.x);
 {line_directive}    if (_idx >= dim.size) return;
             // reset shared memory allocator
-{line_directive}    wp::tile_shared_storage_t::init();
+{line_directive}    {backward_tile_reset_str}
 
 {reverse_body}{line_directive}}}
 
@@ -6758,17 +7971,17 @@ cuda_kernel_template_backward = """
 
 cuda_kernel_template_forward_grid_stride = """
 
-{line_directive}extern "C" {launch_bounds_str}{cluster_dims_str}__global__ void {max_registers_str}{name}_cuda_kernel_forward(
+{line_directive}extern "C" {launch_bounds_str}{cluster_dims_str}__global__ void {max_registers_str}{forward_name}(
     {forward_args})
 {{
-{forward_smem_spilling_str}{line_directive}    wp::tile_shared_storage_t tile_mem;
+{forward_smem_spilling_str}{line_directive}    {forward_tile_storage_str}
 
 {line_directive}    for (size_t _idx = static_cast<size_t>(blockDim.x) * static_cast<size_t>(blockIdx.x) + static_cast<size_t>(threadIdx.x);
 {line_directive}         _idx < dim.size;
 {line_directive}         _idx += static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x))
     {{
             // reset shared memory allocator
-{line_directive}        wp::tile_shared_storage_t::init();
+{line_directive}        {forward_tile_reset_str}
 
 {forward_body}{line_directive}    }}
 {line_directive}}}
@@ -6777,46 +7990,160 @@ cuda_kernel_template_forward_grid_stride = """
 
 cuda_kernel_template_backward_grid_stride = """
 
-{line_directive}extern "C" {launch_bounds_str}{cluster_dims_str}__global__ void {max_registers_str}{name}_cuda_kernel_backward(
+{line_directive}extern "C" {launch_bounds_str}{cluster_dims_str}__global__ void {max_registers_str}{backward_name}(
     {reverse_args})
 {{
-{backward_smem_spilling_str}{line_directive}    wp::tile_shared_storage_t tile_mem;
+{backward_smem_spilling_str}{line_directive}    {backward_tile_storage_str}
 
 {line_directive}    for (size_t _idx = static_cast<size_t>(blockDim.x) * static_cast<size_t>(blockIdx.x) + static_cast<size_t>(threadIdx.x);
 {line_directive}         _idx < dim.size;
 {line_directive}         _idx += static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x))
     {{
             // reset shared memory allocator
-{line_directive}        wp::tile_shared_storage_t::init();
+{line_directive}        {backward_tile_reset_str}
 
 {reverse_body}{line_directive}    }}
 {line_directive}}}
 
 """
 
+cuda_external_constant_params_kernel_template_forward = """
+
+{line_directive}extern "C" {launch_bounds_str}__global__ void {forward_name}()
+{{
+{constant_params_alias}{forward_body}{line_directive}}}
+
+"""
+
+
+def cuda_kernel_forward_name(kernel, name=None):
+    if name is None:
+        name = kernel.get_mangled_name()
+    if kernel.options.get("entry_point_abi") == "external_constant_params":
+        return name
+    return f"{name}_cuda_kernel_forward"
+
+
+def cuda_kernel_backward_name(kernel, name=None):
+    if name is None:
+        name = kernel.get_mangled_name()
+    return f"{name}_cuda_kernel_backward"
+
+
 cpu_kernel_template_forward = """
 
-void {name}_cpu_kernel_forward(
+template <bool wp_linear_contiguous>
+static void {name}_cpu_kernel_forward(
     {forward_args},
     wp_args_{name} *_wp_args)
 {{
+    static constexpr bool wp_linear_tid = wp_linear_contiguous;
+{forward_array_setup}
 {forward_body}}}
 
 """
 
 cpu_kernel_template_backward = """
 
-void {name}_cpu_kernel_backward(
+template <bool wp_linear_contiguous>
+static void {name}_cpu_kernel_backward(
     {reverse_args},
     wp_args_{name} *_wp_args,
     wp_args_{name} *_wp_adj_args)
 {{
+    static constexpr bool wp_linear_tid = wp_linear_contiguous;
+{backward_array_setup}
 {reverse_body}}}
 
 """
 
+
+def cpu_linear_tid_specialization_candidate(adj):
+    """Return whether a generated kernel can use the linear CPU entry point."""
+    if adj.has_non_unrolled_constant_loop:
+        return True
+    return any(is_tile(var.type) or is_tile_stack(var.type) for var in adj.variables)
+
+
+def cpu_linear_contiguous_specialization_candidate(adj, block_dim):
+    """Return whether a CPU kernel can specialize both coordinates and array strides."""
+    array_args = [arg for arg in adj.args if matches_array_class(arg.type, array)]
+    # Simple 1D kernels benefit even without rolled loops; mixed-dimensional
+    # kernels retain the original loop and tile profitability gate.
+    return (
+        block_dim == 1
+        and adj.kernel_dim == 1
+        and adj.uses_scalar_tid
+        and any(arg.type.ndim == 1 for arg in array_args)
+        and (cpu_linear_tid_specialization_candidate(adj) or all(arg.type.ndim == 1 for arg in array_args))
+    )
+
+
+# Inline task wrappers before LLVM's general optimization passes. Otherwise
+# the compiler spends time optimizing both the wrappers and the merged entry.
 cpu_module_template_forward = """
 
+template <bool wp_linear_contiguous>
+static WP_FORCEINLINE void {name}_cpu_forward_tasks(
+    wp::launch_bounds_t<{launch_ndim}> *dim,
+    wp_args_{name} *_wp_args)
+{{
+    // Private launch state cannot alias stores through kernel array arguments.
+    const auto bounds = *dim;
+    auto args = *_wp_args;
+    if constexpr (wp_linear_contiguous)
+    {{
+        // A signed counter keeps array addresses affine after wp.tid() casts to int.
+        for (int task_index = 0; task_index < (int)bounds.size; ++task_index)
+        {{
+            {name}_cpu_kernel_forward<wp_linear_contiguous>(bounds, (size_t)task_index, &args);
+        }}
+    }}
+    else
+    {{
+        for (size_t task_index = 0; task_index < bounds.size; ++task_index)
+        {{
+            {name}_cpu_kernel_forward<wp_linear_contiguous>(bounds, task_index, &args);
+        }}
+    }}
+}}
+
+static WP_FORCEINLINE void {name}_cpu_forward_dispatch(
+    wp::launch_bounds_t<{launch_ndim}> *dim,
+    wp_args_{name} *_wp_args)
+{{
+    wp::tile_shared_storage_t tile_mem;
+#if defined(WP_ENABLE_TILES_IN_STACK_MEMORY)
+    wp::shared_tile_storage = &tile_mem;
+#endif
+
+{forward_dispatch}
+}}
+
+"""
+
+cpu_block_module_template_forward = """
+
+struct {name}_cpu_block_payload_forward
+{{
+    wp_args_{name}* args;
+    wp::tile_shared_storage_t* tile_mem;
+    size_t block_first;
+}};
+
+static void {name}_cpu_block_thunk_forward(
+    void* dim_ptr, size_t, int lane, void* payload_ptr)
+{{
+    wp::launch_bounds_t<{launch_ndim}>* dim = (wp::launch_bounds_t<{launch_ndim}>*)dim_ptr;
+    {name}_cpu_block_payload_forward* payload = ({name}_cpu_block_payload_forward*)payload_ptr;
+    wp::tile_shared_storage_t::bind(payload->tile_mem);
+    const size_t task_index = payload->block_first + (size_t)lane;
+    {name}_cpu_kernel_forward<false>(*dim, task_index, payload->args);
+}}
+
+"""
+
+cpu_module_entry_template_forward = """\
 extern "C" {{
 
 // Python CPU entry points
@@ -6824,26 +8151,64 @@ WP_API void {name}_cpu_forward(
     wp::launch_bounds_t<{launch_ndim}> *dim,
     wp_args_{name} *_wp_args)
 {{
-    wp::tile_shared_storage_t tile_mem;
-#if defined(WP_ENABLE_TILES_IN_STACK_MEMORY)
-    wp::shared_tile_storage = &tile_mem;
-#endif
-
-    for (size_t task_index = 0; task_index < dim->size; ++task_index)
-    {{
-        {name}_cpu_kernel_forward(*dim, task_index, _wp_args);
-    }}
+{forward_entry_body}
 }}
 
 }} // extern C
 
 """
 
+cpu_block_entry_body_forward = """\
+    constexpr size_t block_dim = (size_t)WP_TILE_BLOCK_DIM;
+    const size_t total = dim->size;
+    size_t block_first = 0;
+    size_t block_id = 0;
+
+    while (block_first < total)
+    {{
+        const size_t remaining = total - block_first;
+        const int active_count = (int)(remaining < block_dim ? remaining : block_dim);
+        wp::tile_shared_storage_t tile_mem;
+        {name}_cpu_block_payload_forward payload = {{ _wp_args, &tile_mem, block_first }};
+        if (!wp_cpu_run_block(
+                WP_TILE_BLOCK_DIM, active_count, &{name}_cpu_block_thunk_forward, dim, block_id, &payload))
+            return;
+        block_first += (size_t)active_count;
+        ++block_id;
+    }}
+"""
+
 cpu_module_template_backward = """
 
-extern "C" {{
+template <bool wp_linear_contiguous>
+static WP_FORCEINLINE void {name}_cpu_backward_tasks(
+    wp::launch_bounds_t<{launch_ndim}> *dim,
+    wp_args_{name} *_wp_args,
+    wp_args_{name} *_wp_adj_args)
+{{
+    // Hoist both primal and adjoint descriptors out of the task loop.
+    const auto bounds = *dim;
+    auto args = *_wp_args;
+    auto adj_args = *_wp_adj_args;
+    if constexpr (wp_linear_contiguous)
+    {{
+        for (int task_index = 0; task_index < (int)bounds.size; ++task_index)
+        {{
+            {name}_cpu_kernel_backward<wp_linear_contiguous>(
+                bounds, (size_t)task_index, &args, &adj_args);
+        }}
+    }}
+    else
+    {{
+        for (size_t task_index = 0; task_index < bounds.size; ++task_index)
+        {{
+            {name}_cpu_kernel_backward<wp_linear_contiguous>(
+                bounds, task_index, &args, &adj_args);
+        }}
+    }}
+}}
 
-WP_API void {name}_cpu_backward(
+static WP_FORCEINLINE void {name}_cpu_backward_dispatch(
     wp::launch_bounds_t<{launch_ndim}> *dim,
     wp_args_{name} *_wp_args,
     wp_args_{name} *_wp_adj_args)
@@ -6853,14 +8218,66 @@ WP_API void {name}_cpu_backward(
     wp::shared_tile_storage = &tile_mem;
 #endif
 
-    for (size_t task_index = 0; task_index < dim->size; ++task_index)
-    {{
-        {name}_cpu_kernel_backward(*dim, task_index, _wp_args, _wp_adj_args);
-    }}
+{backward_dispatch}
+}}
+
+"""
+
+cpu_block_module_template_backward = """
+
+struct {name}_cpu_block_payload_backward
+{{
+    wp_args_{name}* args;
+    wp_args_{name}* adj_args;
+    wp::tile_shared_storage_t* tile_mem;
+    size_t block_first;
+}};
+
+static void {name}_cpu_block_thunk_backward(
+    void* dim_ptr, size_t, int lane, void* payload_ptr)
+{{
+    wp::launch_bounds_t<{launch_ndim}>* dim = (wp::launch_bounds_t<{launch_ndim}>*)dim_ptr;
+    {name}_cpu_block_payload_backward* payload = ({name}_cpu_block_payload_backward*)payload_ptr;
+    wp::tile_shared_storage_t::bind(payload->tile_mem);
+    const size_t task_index = payload->block_first + (size_t)lane;
+    {name}_cpu_kernel_backward<false>(*dim, task_index, payload->args, payload->adj_args);
+}}
+
+"""
+
+cpu_module_entry_template_backward = """\
+extern "C" {{
+
+WP_API void {name}_cpu_backward(
+    wp::launch_bounds_t<{launch_ndim}> *dim,
+    wp_args_{name} *_wp_args,
+    wp_args_{name} *_wp_adj_args)
+{{
+{backward_entry_body}
 }}
 
 }} // extern C
 
+"""
+
+cpu_block_entry_body_backward = """\
+    constexpr size_t block_dim = (size_t)WP_TILE_BLOCK_DIM;
+    const size_t total = dim->size;
+    size_t block_first = 0;
+    size_t block_id = 0;
+
+    while (block_first < total)
+    {{
+        const size_t remaining = total - block_first;
+        const int active_count = (int)(remaining < block_dim ? remaining : block_dim);
+        wp::tile_shared_storage_t tile_mem;
+        {name}_cpu_block_payload_backward payload = {{ _wp_args, _wp_adj_args, &tile_mem, block_first }};
+        if (!wp_cpu_run_block(
+                WP_TILE_BLOCK_DIM, active_count, &{name}_cpu_block_thunk_backward, dim, block_id, &payload))
+            return;
+        block_first += (size_t)active_count;
+        ++block_id;
+    }}
 """
 
 
@@ -6926,6 +8343,16 @@ def constant_str(value):
             elif value_type is uint32:
                 return s + "u"
         return s
+
+    elif warp._src.types.is_native_type(value_type):
+        info = value_type._wp_native_type_
+        if info.initializer != "aggregate":
+            raise WarpCodegenError(
+                f"Captured constants of opaque native type '{info.native_name}' are not supported; "
+                "pass the value as a kernel argument"
+            )
+        arg_str = ", ".join(constant_str(getattr(value, name)) for name, _ in info.fields)
+        return f"{info.native_name}{{{arg_str}}}"
 
     elif issubclass(value_type, StructInstance):
         # constant struct instance
@@ -7026,7 +8453,8 @@ def codegen_struct(struct, device="cpu", indent_size=4, include_tile_helpers=Fal
         reverse_args.append(f"{var_ctype} const&")
 
         namespace = "wp::" if var_ctype.startswith("wp::") or var_ctype == "bool" else ""
-        atomic_add_body.append(f"{indent_block}{namespace}adj_atomic_add(&p->{label}, t.{label});\n")
+        if not warp._src.types.is_native_type(var.type):
+            atomic_add_body.append(f"{indent_block}{namespace}adj_atomic_add(&p->{label}, t.{label});\n")
         if field_type_supports_tile_descriptor_shuffle(var.type):
             atomic_add_forward_body.append(f"{indent_block}old.{label} = p->{label};\n")
             shuffle_down_body.append(f"{indent_block}ret.{label} = wp::warp_shuffle_down(val.{label}, offset, mask);\n")
@@ -7068,7 +8496,9 @@ def codegen_struct(struct, device="cpu", indent_size=4, include_tile_helpers=Fal
     # reverse args
     for label, var in struct.vars.items():
         reverse_args.append(var.ctype() + " & adj_" + label)
-        if is_array(var.type):
+        if warp._src.types.is_native_type(var.type):
+            continue
+        elif is_array(var.type):
             reverse_body.append(f"{indent_block}adj_{label} = adj_ret.{label};\n")
         else:
             reverse_body.append(f"{indent_block}adj_{label} += adj_ret.{label};\n")
@@ -7146,6 +8576,8 @@ def codegen_func_forward(adj, func_type="kernel", device="cpu", grid_stride=Fals
             lines += [f"{var.ctype()} {var.emit()} = {var.type.cinit(requires_grad=False)};\n"]
         elif is_tile_stack(var.type):
             lines += [f"{var.ctype()} {var.emit()} = {var.type.cinit()};\n"]
+        elif isinstance(var.type, fixedarray):
+            lines += [f"{var.ctype()} {var.emit()}{{wp::no_init_t{{}}}};\n"]
         elif var.constant is None:
             lines += [f"{var.ctype()} {var.emit()};\n"]
         else:
@@ -7168,6 +8600,9 @@ def codegen_func_forward(adj, func_type="kernel", device="cpu", grid_stride=Fals
 
 
 def codegen_func_reverse(adj, func_type="kernel", device="cpu", grid_stride=False):
+    if adj.slot_augassign_error is not None:
+        raise WarpCodegenError(adj.slot_augassign_error)
+
     if device == "cpu":
         indent = 4
     elif device == "cuda":
@@ -7202,6 +8637,8 @@ def codegen_func_reverse(adj, func_type="kernel", device="cpu", grid_stride=Fals
             lines += [f"{var.ctype()} {var.emit()} = {var.type.cinit(requires_grad=True)};\n"]
         elif is_tile_stack(var.type):
             lines += [f"{var.ctype()} {var.emit()} = {var.type.cinit()};\n"]
+        elif isinstance(var.type, fixedarray):
+            lines += [f"{var.ctype()} {var.emit()}{{wp::no_init_t{{}}}};\n"]
         elif var.constant is None:
             lines += [f"{var.ctype()} {var.emit()};\n"]
         else:
@@ -7258,9 +8695,21 @@ def codegen_func_reverse(adj, func_type="kernel", device="cpu", grid_stride=Fals
     return "".join(l.lstrip() if l.lstrip().startswith("#line") else indent_block + l for l in lines)
 
 
-def codegen_func(adj, c_func_name: str, device="cpu", options=None, forward_only=False, reverse_only=False):
+def codegen_func(
+    adj,
+    c_func_name: str,
+    device="cpu",
+    options=None,
+    forward_only=False,
+    reverse_only=False,
+    inline_hint=None,
+):
     if options is None:
         options = {}
+
+    # The hint covers the adjoint too: keeping a large @wp.func out of line is pointless if the
+    # adjoint generated from it is still inlined everywhere.
+    inline_attr = _INLINE_ATTRS.get(inline_hint, "")
 
     # Build line directive for function definition (subtract 1 to account for 1-indexing of AST line numbers)
     # This is used as a catch-all C-to-Python source line mapping for any code that does not have
@@ -7383,6 +8832,7 @@ def codegen_func(adj, c_func_name: str, device="cpu", options=None, forward_only
         s += template_prefix + forward_template.format(
             name=c_func_name,
             return_type=return_type,
+            inline_attr=inline_attr,
             forward_args=indent(forward_args),
             forward_body=forward_body,
             filename=adj.filename,
@@ -7395,21 +8845,18 @@ def codegen_func(adj, c_func_name: str, device="cpu", options=None, forward_only
             reverse_body = "\t// user-defined adjoint code\n" + forward_body
         else:
             # Generate adjoint code if:
-            # - enable_backward is True and the function is used by a backward kernel, OR
+            # - the function is used by a backward-enabled kernel, OR
             # - force_adjoint_codegen is True (set by warp.grad() to ensure adjoint exists)
             # Note: Functions using warp.grad() won't have their adjoints called anyway
             # (the reverse call is skipped in add_call), so we can skip generating them.
-            should_generate_adjoint = (
-                options.get("enable_backward", True) and adj.used_by_backward_kernel
-            ) or adj.force_adjoint_codegen
-            should_generate_adjoint = should_generate_adjoint and not adj.uses_grad_call
-            if should_generate_adjoint:
+            if adj.emits_adjoint():
                 reverse_body = codegen_func_reverse(adj, func_type="function", device=device)
             else:
-                reverse_body = '\t// reverse mode disabled (module option "enable_backward" is False or no dependent kernel found with "enable_backward")\n'
+                reverse_body = "\t// reverse mode disabled (no backward-enabled kernel depends on this function)\n"
         s += template_prefix + reverse_template.format(
             name=c_func_name,
             return_type=return_type,
+            inline_attr=inline_attr,
             reverse_args=indent(reverse_args),
             forward_body=forward_body,
             reverse_body=reverse_body,
@@ -7486,6 +8933,9 @@ def codegen_snippet(adj, name, snippet, adj_snippet, replay_snippet, forward_onl
     replay_template = cuda_forward_function_template
     reverse_template = cuda_reverse_function_template
 
+    # @wp.func_native takes no inline hint, but the template slot still has to be filled.
+    inline_attr = ""
+
     s = ""
 
     # Pass 1: Forward and replay (both are "forward-like" functions)
@@ -7493,6 +8943,7 @@ def codegen_snippet(adj, name, snippet, adj_snippet, replay_snippet, forward_onl
         s += template_prefix + forward_template.format(
             name=name,
             return_type=return_type,
+            inline_attr=inline_attr,
             forward_args=indent(forward_args),
             forward_body=forward_ref_aliases_str + snippet,
             filename=adj.filename,
@@ -7504,6 +8955,7 @@ def codegen_snippet(adj, name, snippet, adj_snippet, replay_snippet, forward_onl
             s += template_prefix + replay_template.format(
                 name="replay_" + name,
                 return_type=return_type,
+                inline_attr=inline_attr,
                 forward_args=indent(forward_args),
                 forward_body=forward_ref_aliases_str + replay_snippet,
                 filename=adj.filename,
@@ -7521,6 +8973,7 @@ def codegen_snippet(adj, name, snippet, adj_snippet, replay_snippet, forward_onl
         s += template_prefix + reverse_template.format(
             name=name,
             return_type=return_type,
+            inline_attr=inline_attr,
             reverse_args=indent(reverse_args),
             forward_body=snippet,
             reverse_body=reverse_body,
@@ -7562,9 +9015,49 @@ def codegen_kernel(kernel, device, options):
     if line_directive := adj.get_line_directive("", adj.fun_def_lineno - 1):
         func_line_directive = f"{line_directive}\n"
 
+    entry_point_abi = kernel.options.get("entry_point_abi", "warp")
+    if entry_point_abi not in ("warp", "external_constant_params"):
+        raise WarpCodegenError(
+            f"entry_point_abi for kernel '{kernel.key}' must be 'warp' or 'external_constant_params', got {entry_point_abi!r}"
+        )
+    if entry_point_abi == "external_constant_params" and device != "cuda":
+        raise WarpCodegenError(
+            f"Kernel '{kernel.key}' uses entry_point_abi='external_constant_params', which is not supported "
+            f"by the {device.upper()} backend."
+        )
+
+    is_external_constant_params_entry = device == "cuda" and entry_point_abi == "external_constant_params"
+    if is_external_constant_params_entry and options["enable_backward"]:
+        raise WarpCodegenError(
+            f"Kernel '{kernel.key}' with entry_point_abi='external_constant_params' does not support backward "
+            "code generation; set enable_backward=False."
+        )
+
+    if is_external_constant_params_entry and adj.det_meta is not None and adj.det_meta.needs_deterministic:
+        raise WarpCodegenError(
+            f"Kernel '{kernel.key}' with entry_point_abi='external_constant_params' does not support "
+            "deterministic lowering."
+        )
+
+    if is_external_constant_params_entry and _uses_tid_call(adj):
+        raise WarpCodegenError(
+            f"Kernel '{kernel.key}' with entry_point_abi='external_constant_params' cannot use wp.tid(); "
+            "the external entry point does not define dim or _idx."
+        )
+    if is_external_constant_params_entry and adj.get_total_required_shared():
+        raise WarpCodegenError(
+            f"Kernel '{kernel.key}' with entry_point_abi='external_constant_params' cannot use shared-memory tiles; "
+            "external entry-point runtimes such as OptiX do not accept Warp's shared-memory allocator."
+        )
+
+    cpu_linear_contiguous = False
     if device == "cpu":
+        cpu_linear_contiguous = cpu_linear_contiguous_specialization_candidate(adj, options["block_dim"])
         template_forward = cpu_kernel_template_forward
         template_backward = cpu_kernel_template_backward
+    elif is_external_constant_params_entry:
+        template_forward = cuda_external_constant_params_kernel_template_forward
+        template_backward = ""
     elif device == "cuda":
         if kernel.grid_stride:
             template_forward = cuda_kernel_template_forward_grid_stride
@@ -7578,8 +9071,52 @@ def codegen_kernel(kernel, device, options):
     template = ""
     template_fmt_args = {
         "name": kernel.get_mangled_name(),
+        "forward_name": cuda_kernel_forward_name(kernel) if device == "cuda" else kernel.get_mangled_name(),
+        "backward_name": cuda_kernel_backward_name(kernel) if device == "cuda" else kernel.get_mangled_name(),
         "launch_ndim": kernel.adj.kernel_dim,
+        "constant_params_alias": "",
     }
+
+    contiguous_args = [arg for arg in adj.args if matches_array_class(arg.type, array) and arg.type.ndim == 1]
+    forward_array_setup = ""
+    backward_array_setup = ""
+    if device == "cpu" and cpu_linear_contiguous:
+        args_type = f"wp_args_{kernel.get_mangled_name()}"
+        forward_lines = [
+            f"    {args_type} wp_contiguous_args;",
+            "    if constexpr (wp_linear_contiguous)",
+            "    {",
+            "        wp_contiguous_args = *_wp_args;",
+        ]
+        for arg in contiguous_args:
+            dtype = Var.dtype_to_ctype(arg.type.dtype)
+            forward_lines.append(f"        wp_contiguous_args.{arg.label}.strides[0] = sizeof({dtype});")
+        forward_lines.extend(("        _wp_args = &wp_contiguous_args;", "    }"))
+        forward_array_setup = "\n".join(forward_lines)
+
+        backward_lines = [
+            f"    {args_type} wp_contiguous_args;",
+            f"    {args_type} wp_contiguous_adj_args;",
+            "    if constexpr (wp_linear_contiguous)",
+            "    {",
+            "        wp_contiguous_args = *_wp_args;",
+            "        wp_contiguous_adj_args = *_wp_adj_args;",
+        ]
+        for arg in contiguous_args:
+            dtype = Var.dtype_to_ctype(arg.type.dtype)
+            backward_lines.append(f"        wp_contiguous_args.{arg.label}.strides[0] = sizeof({dtype});")
+            backward_lines.append(f"        wp_contiguous_adj_args.{arg.label}.strides[0] = sizeof({dtype});")
+        backward_lines.extend(
+            (
+                "        _wp_args = &wp_contiguous_args;",
+                "        _wp_adj_args = &wp_contiguous_adj_args;",
+                "    }",
+            )
+        )
+        backward_array_setup = "\n".join(backward_lines)
+
+    template_fmt_args["forward_array_setup"] = forward_array_setup
+    template_fmt_args["backward_array_setup"] = backward_array_setup
 
     # Generate launch_bounds string for CUDA kernels
     launch_bounds_str = ""
@@ -7610,6 +9147,12 @@ def codegen_kernel(kernel, device, options):
     ):
         forward_smem_spilling_str = "    WP_ENABLE_SMEM_SPILLING();\n"
 
+    # The tile allocator keeps per-thread offsets in static shared memory, so only entry points that use it get one.
+    forward_tile_storage_str = forward_tile_reset_str = ""
+    if adj.get_total_required_shared() > 0:
+        forward_tile_storage_str = "wp::tile_shared_storage_t tile_mem;"
+        forward_tile_reset_str = "wp::tile_shared_storage_t::init();"
+
     # Generate cluster_dims string for CUDA kernels.
     # 1 is the implicit default and is treated as a no-op so that
     # kernels without cluster_dim produce byte-identical source to pre-feature.
@@ -7620,18 +9163,37 @@ def codegen_kernel(kernel, device, options):
             cluster_dims_str = f"WP_CLUSTER_DIMS({cluster_dim}, 1, 1) "
 
     # build forward signature
-    forward_args = [f"wp::launch_bounds_t<{adj.kernel_dim}> dim"]
+    forward_args = []
+    if not is_external_constant_params_entry:
+        forward_args.append(f"wp::launch_bounds_t<{adj.kernel_dim}> dim")
     if device == "cpu":
         forward_args.append("size_t task_index")
-    else:
+    elif not is_external_constant_params_entry:
         for arg in adj.args:
             forward_args.append(arg.ctype() + " var_" + arg.label)
+    elif len(adj.args) == 1 and is_external_constant_params_arg(adj.args[0]):
+        arg = adj.args[0]
+        template_fmt_args["constant_params_alias"] = (
+            f"    {arg.ctype()} var_{arg.label} = *reinterpret_cast<const {arg.ctype()}*>(params);\n"
+        )
+    else:
+        raise WarpCodegenError(
+            f"Kernel '{kernel.key}' with entry_point_abi='external_constant_params' must take exactly one "
+            "Warp struct argument."
+        )
 
+    if not is_external_constant_params_entry and device != "cpu":
         forward_args.extend(adj.deterministic.kernel_args())
 
+    forward_func_type = "function" if is_external_constant_params_entry else "kernel"
     forward_body = ""
     forward_body += adj.deterministic.kernel_locals(device)
-    forward_body += codegen_func_forward(adj, func_type="kernel", device=device, grid_stride=kernel.grid_stride)
+    forward_body += codegen_func_forward(
+        adj,
+        func_type=forward_func_type,
+        device=device,
+        grid_stride=kernel.grid_stride and not is_external_constant_params_entry,
+    )
     template_fmt_args.update(
         {
             "forward_args": indent(forward_args),
@@ -7641,11 +9203,13 @@ def codegen_kernel(kernel, device, options):
             "cluster_dims_str": cluster_dims_str,
             "max_registers_str": max_registers_str,
             "forward_smem_spilling_str": forward_smem_spilling_str,
+            "forward_tile_storage_str": forward_tile_storage_str,
+            "forward_tile_reset_str": forward_tile_reset_str,
         }
     )
     template += template_forward
 
-    if options["enable_backward"]:
+    if options["enable_backward"] and not is_external_constant_params_entry:
         # build reverse signature
         reverse_args = [f"wp::launch_bounds_t<{adj.kernel_dim}> dim"]
         if device == "cpu":
@@ -7673,11 +9237,17 @@ def codegen_kernel(kernel, device, options):
             and adj.get_total_required_shared_backward() == 0
         ):
             backward_smem_spilling_str = "    WP_ENABLE_SMEM_SPILLING();\n"
+        backward_tile_storage_str = backward_tile_reset_str = ""
+        if adj.get_total_required_shared_backward() > 0:
+            backward_tile_storage_str = "wp::tile_shared_storage_t tile_mem;"
+            backward_tile_reset_str = "wp::tile_shared_storage_t::init();"
         template_fmt_args.update(
             {
                 "reverse_args": indent(reverse_args),
                 "reverse_body": reverse_body,
                 "backward_smem_spilling_str": backward_smem_spilling_str,
+                "backward_tile_storage_str": backward_tile_storage_str,
+                "backward_tile_reset_str": backward_tile_reset_str,
             }
         )
         template += template_backward
@@ -7694,15 +9264,65 @@ def codegen_module(kernel, device, options):
     options = options | kernel.options
 
     template = ""
+    name = kernel.get_mangled_name()
     template_fmt_args = {
-        "name": kernel.get_mangled_name(),
+        "name": name,
         "launch_ndim": kernel.adj.kernel_dim,
     }
 
-    template += cpu_module_template_forward
+    if options["block_dim"] == 1:
+        if cpu_linear_contiguous_specialization_candidate(kernel.adj, options["block_dim"]):
+            contiguous_args = [
+                arg for arg in kernel.adj.args if matches_array_class(arg.type, array) and arg.type.ndim == 1
+            ]
+            forward_conditions = []
+            backward_conditions = []
+            for arg in contiguous_args:
+                dtype = Var.dtype_to_ctype(arg.type.dtype)
+                forward_conditions.append(f"_wp_args->{arg.label}.strides[0] == (int)sizeof({dtype})")
+                backward_conditions.append(f"_wp_args->{arg.label}.strides[0] == (int)sizeof({dtype})")
+                backward_conditions.append(f"_wp_adj_args->{arg.label}.strides[0] == (int)sizeof({dtype})")
 
+            # Read independent packed stride checks eagerly. A short-circuit chain can
+            # make LLVM classify the contiguous task loop as cold and prevent inlining.
+            # Retain the outer coordinate short circuit and keep launches larger than
+            # INT_MAX on the size_t task loop.
+            forward_condition = " & ".join(f"({condition})" for condition in forward_conditions)
+            backward_condition = " & ".join(f"({condition})" for condition in backward_conditions)
+            template_fmt_args["forward_dispatch"] = (
+                "    const bool wp_linear_contiguous = dim->coord_mult == 1 && dim->size <= 0x7fffffff\n"
+                f"        && ({forward_condition});\n"
+                "    if (wp_linear_contiguous)\n"
+                f"        {name}_cpu_forward_tasks<true>(dim, _wp_args);\n"
+                "    else\n"
+                f"        {name}_cpu_forward_tasks<false>(dim, _wp_args);"
+            )
+            template_fmt_args["backward_dispatch"] = (
+                "    const bool wp_linear_contiguous = dim->coord_mult == 1 && dim->size <= 0x7fffffff\n"
+                f"        && ({backward_condition});\n"
+                "    if (wp_linear_contiguous)\n"
+                f"        {name}_cpu_backward_tasks<true>(dim, _wp_args, _wp_adj_args);\n"
+                "    else\n"
+                f"        {name}_cpu_backward_tasks<false>(dim, _wp_args, _wp_adj_args);"
+            )
+        else:
+            template_fmt_args["forward_dispatch"] = f"    {name}_cpu_forward_tasks<false>(dim, _wp_args);"
+            template_fmt_args["backward_dispatch"] = (
+                f"    {name}_cpu_backward_tasks<false>(dim, _wp_args, _wp_adj_args);"
+            )
+
+        template_fmt_args["forward_entry_body"] = f"    {name}_cpu_forward_dispatch(dim, _wp_args);"
+        template_fmt_args["backward_entry_body"] = f"    {name}_cpu_backward_dispatch(dim, _wp_args, _wp_adj_args);"
+        template += cpu_module_template_forward
+    else:
+        template_fmt_args["forward_entry_body"] = cpu_block_entry_body_forward.format(name=name).rstrip("\n")
+        template_fmt_args["backward_entry_body"] = cpu_block_entry_body_backward.format(name=name).rstrip("\n")
+        template += cpu_block_module_template_forward
+
+    template += cpu_module_entry_template_forward
     if options["enable_backward"]:
-        template += cpu_module_template_backward
+        template += cpu_module_template_backward if options["block_dim"] == 1 else cpu_block_module_template_backward
+        template += cpu_module_entry_template_backward
 
     s = template.format(**template_fmt_args)
     return s

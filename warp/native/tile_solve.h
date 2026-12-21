@@ -166,6 +166,140 @@ inline CUDA_CALLABLE void scalar_cholesky_solve(TileA& A, TileX& X, TileY& Y)
     scalar_cholesky_back_substitution<Upper>(A, X);
 }
 
+#if defined(__HIP_DEVICE_COMPILE__)
+// Vector right-hand side on HIP when the factor fits in one wavefront (see
+// hip_wave_cholesky_impl): lane i keeps row i of L and of U = L^T in
+// registers, and each solved value is broadcast by a shuffle, instead of
+// thread 0 running both substitutions alone. The forward substitution keeps
+// scalar_cholesky_forward_substitution's subtraction order; the back
+// substitution accumulates in the opposite order.
+template <bool Upper, typename TileA, typename TileX, typename TileY>
+inline CUDA_CALLABLE void hip_wave_cholesky_solve(TileA& A, TileX& X, TileY& Y)
+{
+    using T = typename TileA::Type;
+    constexpr int n = TileA::Layout::Shape::dim(1);
+
+    auto l_idx = [](int row, int col) { return Upper ? tile_coord(col, row) : tile_coord(row, col); };
+    auto u_idx = [](int row, int col) { return Upper ? tile_coord(row, col) : tile_coord(col, row); };
+
+    const int lane = WP_TILE_THREAD_IDX;
+    if (lane < WP_TILE_WARP_SIZE) {
+        T lrow[n], urow[n];
+        T diag = T(1), acc = T(0);
+        WP_PRAGMA_UNROLL
+        for (int j = 0; j < n; ++j) {
+            lrow[j] = (lane < n && j < lane) ? A.data(l_idx(lane, j)) : T(0);
+            urow[j] = (lane < n && j > lane) ? A.data(u_idx(lane, j)) : T(0);
+        }
+        if (lane < n) {
+            diag = A.data(l_idx(lane, lane));
+            acc = Y.data(tile_coord(lane));
+        }
+
+        // forward: L z = y
+        WP_PRAGMA_UNROLL
+        for (int j = 0; j < n; ++j) {
+            const T zj = __shfl((diag != T(0.0f)) ? acc / diag : acc, j);
+            if (lane == j)
+                acc = zj;
+            else if (lane > j)
+                acc -= lrow[j] * zj;
+        }
+
+        // back: U x = z
+        WP_PRAGMA_UNROLL
+        for (int j = n - 1; j >= 0; --j) {
+            const T xj = __shfl((diag != T(0.0f)) ? acc / diag : acc, j);
+            if (lane == j)
+                acc = xj;
+            else if (lane < j)
+                acc -= urow[j] * xj;
+        }
+
+        if (lane < n)
+            X.data(tile_coord(lane)) = acc;
+    }
+    WP_TILE_SYNC();
+}
+
+template <typename TileA, typename TileY> constexpr bool hip_wave_cholesky_solve_fits()
+{
+    constexpr int n = TileA::Layout::Shape::dim(1);
+    return TileY::Layout::Shape::N == 1 && n <= 32 && n <= WP_TILE_WARP_SIZE && WP_TILE_BLOCK_DIM >= n;
+}
+
+// W < n <= 2W, vector right-hand side: lane i keeps the accumulators and the
+// diagonals of rows i and i + W in registers and reads the factor's entries
+// from the tile as each solved value is broadcast, so the register count
+// does not grow with n. Same orders as hip_wave_cholesky_solve. 4-byte types
+// only, like hip_wave_cholesky2_fits.
+template <typename TileA, typename TileY> constexpr bool hip_wave_cholesky_solve2_fits()
+{
+    constexpr int n = TileA::Layout::Shape::dim(1);
+    return sizeof(typename TileA::Type) == 4 && TileY::Layout::Shape::N == 1 && n > WP_TILE_WARP_SIZE
+        && n <= 2 * WP_TILE_WARP_SIZE && n <= 64 && WP_TILE_BLOCK_DIM >= WP_TILE_WARP_SIZE;
+}
+
+template <bool Upper, typename TileA, typename TileX, typename TileY>
+inline CUDA_CALLABLE void hip_wave_cholesky_solve2(TileA& A, TileX& X, TileY& Y)
+{
+    using T = typename TileA::Type;
+    constexpr int n = TileA::Layout::Shape::dim(1);
+    constexpr int W = WP_TILE_WARP_SIZE;
+
+    auto l_idx = [](int row, int col) { return Upper ? tile_coord(col, row) : tile_coord(row, col); };
+    auto u_idx = [](int row, int col) { return Upper ? tile_coord(row, col) : tile_coord(col, row); };
+
+    const int lane = WP_TILE_THREAD_IDX;
+    if (lane < W) {
+        const int r0 = lane;
+        const int r1 = lane + W;
+        const bool has1 = r1 < n;
+        const T diag0 = A.data(l_idx(r0, r0));
+        const T diag1 = has1 ? A.data(l_idx(r1, r1)) : T(1);
+        T acc0 = Y.data(tile_coord(r0));
+        T acc1 = has1 ? Y.data(tile_coord(r1)) : T(0);
+
+        // forward: L z = y; row j's value is broadcast from its owner lane
+        WP_PRAGMA_UNROLL
+        for (int j = 0; j < n; ++j) {
+            const T own
+                = (j < W) ? ((diag0 != T(0.0f)) ? acc0 / diag0 : acc0) : ((diag1 != T(0.0f)) ? acc1 / diag1 : acc1);
+            const T zj = __shfl(own, j % W);
+            if (r0 == j)
+                acc0 = zj;
+            else if (r0 > j)
+                acc0 -= A.data(l_idx(r0, j)) * zj;
+            if (r1 == j)
+                acc1 = zj;
+            else if (has1 && r1 > j)
+                acc1 -= A.data(l_idx(r1, j)) * zj;
+        }
+
+        // back: U x = z
+        WP_PRAGMA_UNROLL
+        for (int j = n - 1; j >= 0; --j) {
+            const T own
+                = (j < W) ? ((diag0 != T(0.0f)) ? acc0 / diag0 : acc0) : ((diag1 != T(0.0f)) ? acc1 / diag1 : acc1);
+            const T xj = __shfl(own, j % W);
+            if (r0 == j)
+                acc0 = xj;
+            else if (r0 < j)
+                acc0 -= A.data(u_idx(r0, j)) * xj;
+            if (r1 == j)
+                acc1 = xj;
+            else if (has1 && r1 < j)
+                acc1 -= A.data(u_idx(r1, j)) * xj;
+        }
+
+        X.data(tile_coord(r0)) = acc0;
+        if (has1)
+            X.data(tile_coord(r1)) = acc1;
+    }
+    WP_TILE_SYNC();
+}
+#endif
+
 
 }  // namespace partitioned_gemm
 
@@ -244,11 +378,17 @@ inline CUDA_CALLABLE void adj_tile_lower_solve(
     constexpr int n = TileL::Layout::Shape::dim(1);
     constexpr int nrhs = (TileZ::Layout::Shape::N == 1) ? 1 : TileZ::Layout::Shape::dim(1);
 
-    // Raw scratch for the transposed solve L^T W = adj_ret.
+    // Raw scratch for the transposed solve L^T W = adj_ret. Cooperative CPU
+    // fibers must share this storage across their thread-strided phases.
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     __shared__ T W[n * nrhs];
 #else
-    T W[n * nrhs];
+    T W_local[WP_TILE_BLOCK_DIM == 1 ? n * nrhs : 1];
+    T* W;
+    if constexpr (WP_TILE_BLOCK_DIM == 1)
+        W = W_local;
+    else
+        W = (T*)tile_shared_storage_t::alloc(int(sizeof(T) * n * nrhs));
 #endif
 
     // Give the scalar fallback tile indexing without allocating tile storage.
@@ -306,10 +446,17 @@ inline CUDA_CALLABLE void adj_tile_lower_solve(
         }
     }
     WP_TILE_SYNC();
+
+// HIP device code declares W as a static shared array above, like CUDA; only the CPU path
+// took it from the tile arena.
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+    if constexpr (WP_TILE_BLOCK_DIM > 1)
+        tile_shared_storage_t::alloc(-int(sizeof(T) * n * nrhs));
+#endif
 }
 
 template <typename Fwd, typename TileL, typename TileY, typename AdjFwd, typename AdjTileL, typename AdjTileY>
-inline CUDA_CALLABLE void adj_tile_lower_solve_inplace(
+CUDA_CALLABLE void adj_tile_lower_solve_inplace(
     Fwd fun_forward, TileL& L, TileY& y, AdjFwd adj_fun_forward, AdjTileL& adj_L, AdjTileY& adj_y
 )
 {
@@ -373,7 +520,7 @@ template <
     typename AdjTileZ,
     typename AdjTileX,
     typename AdjRet>
-inline CUDA_CALLABLE void adj_tile_upper_solve(
+CUDA_CALLABLE void adj_tile_upper_solve(
     Fwd fun_forward,
     TileU& U,
     TileZ& z,
@@ -390,7 +537,7 @@ inline CUDA_CALLABLE void adj_tile_upper_solve(
 }
 
 template <typename Fwd, typename TileU, typename TileZ, typename AdjFwd, typename AdjTileU, typename AdjTileZ>
-inline CUDA_CALLABLE void adj_tile_upper_solve_inplace(
+CUDA_CALLABLE void adj_tile_upper_solve_inplace(
     Fwd fun_forward, TileU& U, TileZ& z, AdjFwd adj_fun_forward, AdjTileU& adj_U, AdjTileZ& adj_z
 )
 {
@@ -400,13 +547,20 @@ inline CUDA_CALLABLE void adj_tile_upper_solve_inplace(
 
 
 template <bool Upper, typename Fwd, typename TileA, typename TileY, typename TileX>
-inline CUDA_CALLABLE TileX& tile_cholesky_solve(Fwd fun_forward, TileA& A, TileY& Y, TileX& X)
+CUDA_CALLABLE TileX& tile_cholesky_solve(Fwd fun_forward, TileA& A, TileY& Y, TileX& X)
 {
     // Copy y to x
 
     X = Y;
 
-#if !defined(__CUDA_ARCH__) || WP_ENABLE_MATHDX == 0
+#if defined(__HIP_DEVICE_COMPILE__)
+    if constexpr (partitioned_gemm::hip_wave_cholesky_solve_fits<TileA, TileY>())
+        partitioned_gemm::hip_wave_cholesky_solve<Upper>(A, X, Y);
+    else if constexpr (partitioned_gemm::hip_wave_cholesky_solve2_fits<TileA, TileY>())
+        partitioned_gemm::hip_wave_cholesky_solve2<Upper>(A, X, Y);
+    else
+        partitioned_gemm::scalar_cholesky_solve<Upper>(A, X, Y);
+#elif !defined(__CUDA_ARCH__) || WP_ENABLE_MATHDX == 0
     partitioned_gemm::scalar_cholesky_solve<Upper>(A, X, Y);
 #else
     if constexpr (wp_is_null_func<Fwd>::value) {
@@ -422,9 +576,16 @@ inline CUDA_CALLABLE TileX& tile_cholesky_solve(Fwd fun_forward, TileA& A, TileY
 }
 
 template <bool Upper, typename Fwd, typename TileA, typename TileY>
-inline CUDA_CALLABLE void tile_cholesky_solve_inplace(Fwd fun_forward, TileA& A, TileY& Y)
+CUDA_CALLABLE void tile_cholesky_solve_inplace(Fwd fun_forward, TileA& A, TileY& Y)
 {
-#if !defined(__CUDA_ARCH__) || WP_ENABLE_MATHDX == 0
+#if defined(__HIP_DEVICE_COMPILE__)
+    if constexpr (partitioned_gemm::hip_wave_cholesky_solve_fits<TileA, TileY>())
+        partitioned_gemm::hip_wave_cholesky_solve<Upper>(A, Y, Y);
+    else if constexpr (partitioned_gemm::hip_wave_cholesky_solve2_fits<TileA, TileY>())
+        partitioned_gemm::hip_wave_cholesky_solve2<Upper>(A, Y, Y);
+    else
+        partitioned_gemm::scalar_cholesky_solve<Upper>(A, Y, Y);
+#elif !defined(__CUDA_ARCH__) || WP_ENABLE_MATHDX == 0
     partitioned_gemm::scalar_cholesky_solve<Upper>(A, Y, Y);
 #else
     if constexpr (wp_is_null_func<Fwd>::value) {
@@ -448,7 +609,7 @@ template <
     typename AdjTileY,
     typename AdjTileX,
     typename AdjRet>
-inline CUDA_CALLABLE void adj_tile_cholesky_solve(
+CUDA_CALLABLE void adj_tile_cholesky_solve(
     Fwd fun_forward,
     TileA& A,
     TileY& Y,
@@ -472,7 +633,7 @@ template <
     typename AdjFwd,
     typename AdjTileA,
     typename AdjTileY>
-inline CUDA_CALLABLE void adj_tile_cholesky_solve_inplace(
+CUDA_CALLABLE void adj_tile_cholesky_solve_inplace(
     Fwd fun_forward, TileA& A, TileY& Y, AdjFwd adj_fun_forward, AdjTileA& adj_A, AdjTileY& adj_Y
 )
 {

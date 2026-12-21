@@ -43,8 +43,8 @@ generated kernel code, e.g.:
 
 .. code:: bat
 
-    Warp 1.2.0 initialized:
-    CUDA Toolkit 12.5, Driver 12.5
+    Warp 1.18.0 initialized:
+    CUDA Toolkit 13.4, Driver 13.0
     Devices:
         "cpu"      : "x86_64"
         "cuda:0"   : "NVIDIA GeForce RTX 3090" (24 GiB, sm_86, mempool enabled)
@@ -52,8 +52,11 @@ generated kernel code, e.g.:
     CUDA peer access:
         Supported fully (all-directional)
     Kernel cache:
-        /home/nvidia/.cache/warp/1.2.0
+        /home/nvidia/.cache/warp/1.18.0
 
+The toolkit entry shows the CUDA version used to build Warp. The driver entry shows the latest CUDA
+version supported by the installed NVIDIA driver. See :ref:`cuda-requirements` for supported
+combinations and CUDA 12 compatibility options.
 
 It's also possible to explicitly initialize Warp with the :func:`wp.init() <warp.init>` method::
 
@@ -283,6 +286,15 @@ For example, we can add two arrays together using the ``+`` operator:
 For further details on mapping arbitrary functions to Warp arrays, see :func:`warp.map`.
 
 Please see the :ref:`Arrays Reference <Arrays>` for more details.
+
+Array Subclasses
+^^^^^^^^^^^^^^^^
+
+Initialized subclasses of Warp arrays can attach Python metadata and be passed
+wherever their native parent family is accepted. Use the built-in array family
+in kernel and function annotations, such as ``wp.array[float]``. See
+:ref:`Array subclass compatibility <array-subclasses>` for the supported
+families, input contract, and limitations.
 
 User Functions
 --------------
@@ -534,6 +546,14 @@ use vector types like :class:`wp.vec3() <warp.vec3>`. For larger collections, us
 
     # valid: fixed-size array (stack-allocated, supports array indexing and slicing)
     my_data = wp.zeros(shape=16, dtype=float)
+
+:func:`wp.empty() <warp._src.lang.empty>` creates a fixed-size array like :func:`wp.zeros() <warp._src.lang.zeros>`,
+but leaves its data uninitialized. Use it to skip the zero-fill when every element is written before being read.
+
+.. warning::
+
+    Use ``wp.empty()`` with caution: reading an element before it is written is undefined behavior, and can give
+    different results between runs and devices.
 
 
 Limitations and Unsupported Features

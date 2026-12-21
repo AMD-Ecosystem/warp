@@ -14,6 +14,8 @@ from .function_space import FunctionSpace
 from .basis_function_space import CollocatedFunctionSpace, ContravariantFunctionSpace, CovariantFunctionSpace
 from .topology import SpaceTopology, RegularDiscontinuousSpaceTopology
 from .basis_space import BasisSpace, ShapeBasisSpace
+from .constrained_basis_space import make_conforming_basis_space, make_constrained_basis_space
+from .constraints import hanging_node_prolongation, periodic_prolongation
 from .point_basis_space import PointBasisSpace, UnstructuredPointTopology
 from .shape import ElementBasis, make_element_shape_function, ShapeFunction
 
@@ -162,7 +164,7 @@ def make_collocated_function_space(
     Constructs a function space from a scalar-valued basis space and a value type, such that all degrees of freedom of the value type are stored at each of the basis nodes.
 
     Args:
-        geo: the Geometry on which to build the space
+        basis_space: the scalar-valued basis space on which to build the function space
         dtype: value type the function space. If ``dof_mapper`` is provided, the value type from the DofMapper will be used instead.
         dof_mapper: mapping from node degrees of freedom to function values, defaults to Identity. Useful for reduced coordinates, e.g. :py:class:`SymmetricTensorMapper` maps 2x2 (resp 3x3) symmetric tensors to 3 (resp 6) degrees of freedom.
 

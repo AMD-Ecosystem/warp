@@ -2,6 +2,1066 @@
 
 <!-- towncrier release notes start -->
 
+## [1.20.1] - 2026-12-11
+
+### Fixed
+
+- Fix `wp.launch()` raising a `wp.WarpDeterminismError` that reports an internal Warp error when a deterministic CUDA
+  kernel reads an array field from an element of a struct array, such as `items[i].values`. Kernels that also perform
+  deterministic atomic updates in their forward pass still raise this error
+  ([GH-2537](https://github.com/NVIDIA/warp/issues/2537)).
+
+## [1.20.0] - 2026-11-30
+
+### Added
+
+- **Experimental**: Add `wp.JetSpace()` and `wp.JetSpace2()` to compute local derivatives in one forward pass through a
+  generic `@wp.func`. First-order jets carry first derivatives, and second-order jets also carry dense Hessians. Use
+  `wp.value()` to branch on scalar values in functions that accept both jets and plain floats.
+  `warp/examples/optim/example_quat_shape_align.py` uses quaternion jets to compute rotation gradients and Hessians
+  while matching a query molecule against many candidates in parallel. See the
+  [forward-mode jets guide](https://nvidia.github.io/warp/v1.20/user_guide/forward_mode_jets.html)
+  ([GH-1813](https://github.com/NVIDIA/warp/issues/1813)).
+- **Experimental**: Add `warp.experimental.cutile.export_func()` so cuTile Python kernels can call user-defined
+  `@wp.func` functions. The neural signed-distance example uses Warp mesh queries and cuTile matrix multiplies in the
+  same kernel. The bridge is forward-only and requires cuTile Python 1.8.1 or later and `tileiras` from CUDA Toolkit
+  13.5, both available through `pip install "warp-lang[cutile]"`. See the
+  [cuTile Python interoperability guide](https://nvidia.github.io/warp/v1.20/user_guide/interoperability/cutile.html)
+  ([GH-2346](https://github.com/NVIDIA/warp/issues/2346)).
+- Add `warp.optim.linear.KrylovSolve` to prepare a linear solver once and reuse its workspace across calls. Each call
+  solves the same system for one or several independent right-hand sides using CG, CR, BiCGSTAB, or GMRES. The solver
+  accepts an initial guess, keeps optional diagnostics on the device, and supports CUDA graph replay after warm-up.
+  Sparse solves can use mixed precision and recompute residuals in the original precision.
+  `warp.optim.linear.MultiRHSOperator` applies one operator to several right-hand sides. See
+  [Prepared Krylov solves](https://nvidia.github.io/warp/v1.20/domain_modules/sparse.html#prepared-krylov-solves)
+  ([GH-2205](https://github.com/NVIDIA/warp/issues/2205)).
+- Add `warp.fem.make_conforming_basis_space()` to keep fields continuous across refinement levels on adaptive grids.
+  `warp.fem.make_constrained_basis_space()` applies a custom sparse prolongation matrix or one built by
+  `warp.fem.hanging_node_prolongation()` or `warp.fem.periodic_prolongation()`. The periodic homogenization example
+  combines adaptive refinement and periodicity to compute a composite material's effective conductivity. See the
+  [FEM toolkit guide](https://nvidia.github.io/warp/v1.20/domain_modules/fem.html#adaptivity)
+  ([GH-2117](https://github.com/NVIDIA/warp/issues/2117)).
+- Add `wp.Tape` support for `warp.sparse.bsr_mv()` and `warp.sparse.bsr_mm()`. Gradients flow to the stored values of
+  the input matrices and to the input vector `x` in `bsr_mv()`. For batched `bsr_mv()`, use `algorithm="auto"` or
+  `"loop"`. For `bsr_mm()`, gradients for the input matrices work with all `topology` policies. Keep the output `z`
+  separate from both operands. With nonzero `beta`, gradients also flow to the values that `y` in `bsr_mv()` or `z` in
+  `bsr_mm()` held before the call. In that case, setting `z.values.retain_grad = True` requires `topology="masked"`
+  ([GH-2286](https://github.com/NVIDIA/warp/issues/2286), [GH-2287](https://github.com/NVIDIA/warp/issues/2287)).
+- Support batched matrix-vector products in `warp.sparse.bsr_mv()`. Pass a contiguous 2-D array with one vector per row
+  to multiply one sparse matrix by several vectors in a single call. The `algorithm` argument selects how to batch the
+  work. On CUDA, `algorithm="columns"` transposes the vector batch internally so several vectors can share each matrix
+  row read. This strategy requires square matrix blocks ([GH-2204](https://github.com/NVIDIA/warp/issues/2204)).
+- Add `wp.tile_lu()` for LU factorization with partial pivoting of square `float32` and `float64` tiles.
+  `lu, pivots, info = wp.tile_lu(A)` returns the packed `L` and `U` factors, the row-swap indices, and a status that
+  reports an exactly zero pivot. The packed factors support automatic differentiation
+  ([GH-2237](https://github.com/NVIDIA/warp/issues/2237)).
+- Add `wp.tile_ldlt()` to factor symmetric matrices on CPU and CUDA using square `wp.float32` or `wp.float64` tiles. It
+  supports indefinite matrices and returns packed factors that can be differentiated. The result also includes pivot
+  indices and a status value identifying the first exactly zero pivot
+  ([GH-2238](https://github.com/NVIDIA/warp/issues/2238)).
+- Add the opt-in `__warp_function__` hook for array subclasses and wrappers to handle supported Python calls. For
+  example, a subclass can log calls to `wp.clone()` and `wp.copy()` before running the usual Warp operation. A hook can
+  also return its own result. Set `wp.config.enable_array_function_overrides = True` at startup. See the
+  [array overrides guide](https://nvidia.github.io/warp/v1.20/user_guide/interoperability/array_function_overrides.html)
+  ([GH-1834](https://github.com/NVIDIA/warp/issues/1834)).
+- Add `warp.geometry.oriented_bounding_box()` and `warp.geometry.oriented_bounding_boxes()` to fit approximate oriented
+  bounding boxes on the device for one point set or many point sets packed into one array. Pass a
+  `warp.geometry.OBBMeasureType` as `measure_type` to choose whether to minimize volume, surface area, or mean width.
+  Both functions support CUDA graph capture ([GH-1950](https://github.com/NVIDIA/warp/issues/1950)).
+- Add intersection tests at Python and kernel scope with `warp.geometry.intersect_aabb_aabb()`,
+  `warp.geometry.intersect_seg_aabb()`, `warp.geometry.intersect_tri_aabb()`, `warp.geometry.intersect_tri_tri()`, and
+  `warp.geometry.intersect_seg_tri()`. They accept `wp.vec3` or `wp.vec3d` and count touching as an intersection. Tests
+  between two triangles or between a segment and a triangle also detect overlap in the same plane
+  ([GH-2150](https://github.com/NVIDIA/warp/issues/2150)).
+- Add `warp.geometry.intersect_tri_tri_self()` to detect intersections between mesh triangles beyond a shared vertex or
+  edge, identified by vertex IDs. Duplicate faces are reported as intersecting
+  ([GH-2150](https://github.com/NVIDIA/warp/issues/2150)).
+- Add `warp.geometry.super_fibonacci()`, which can be called from kernels to sample rotations near-uniformly
+  ([GH-1950](https://github.com/NVIDIA/warp/issues/1950)).
+- Apply fixed boundary conditions in place with `projector_structure="block_diagonal"` in
+  `warp.fem.project_system_matrix()` and `warp.fem.project_linear_system()`. The option preserves the system matrix's
+  sparsity pattern and works during CUDA graph capture. Use it with block-diagonal projectors, such as those built with
+  `warp.fem.integrate(..., assembly="nodal")`. Use the default `"general"` if the projector has off-diagonal blocks or
+  if any constrained row of the system matrix lacks a stored diagonal block
+  ([GH-2118](https://github.com/NVIDIA/warp/issues/2118)).
+- Add `temp_storage` to `wp.utils.array_scan()` for reusing a buffer across CUDA scans on one stream. Use
+  `wp.utils.array_scan_temp_storage_size()` to size it. A preallocated buffer lets scans run inside `wp.capture_if()`
+  and `wp.capture_while()` and in CUDA graph captures started outside Warp. Keep the buffer alive while a graph that
+  captured it can still run. `wp.capture_load()` provides its own scan storage for saved CUDA graphs
+  ([GH-2247](https://github.com/NVIDIA/warp/issues/2247)).
+- Allow a previously captured CPU `wp.Graph` as a `wp.capture_if()` branch or a `wp.capture_while()` loop body. A graph
+  passed this way must contain no conditionals of its own. Use Python functions for branches and loop bodies if you need
+  nested conditionals or want to save the enclosing graph with `wp.capture_save()`
+  ([GH-2197](https://github.com/NVIDIA/warp/issues/2197)).
+- Support capturing `wp.array.fill_()` and `wp.array.zero_()` on strided views and `wp.indexedarray` in CPU graphs and
+  in CUDA graphs captured with `apic=True`. Strides must be nonnegative, and indexed fills use the current indices each
+  time the graph runs ([GH-2196](https://github.com/NVIDIA/warp/issues/2196)).
+- Support registering C++ functions that update arguments in place or supply their own derivatives through
+  `warp.experimental.build.add_builtin()`. Pass `adjoint_uses_forward_output=True` to give a C++ derivative the
+  function's recomputed result during the backward pass. For C++ calls that change state, add-ons can define a custom
+  Warp gradient and a replay function to avoid repeating those changes during the backward pass
+  ([GH-2056](https://github.com/NVIDIA/warp/issues/2056)).
+- Add a `wp.empty()` kernel built-in that creates an uninitialized fixed-size array. Use it instead of `wp.zeros()` when
+  every element is written before it is read ([GH-1073](https://github.com/NVIDIA/warp/issues/1073)).
+- Support CPU devices in `warp.fem.Nanogrid.from_environment_voxels()` and
+  `warp.fem.AdaptiveNanogrid.from_environment_voxels()` ([GH-2198](https://github.com/NVIDIA/warp/issues/2198)).
+- Add `zero_opposite` to `wp.tile_cholesky_inplace()` to skip clearing the unused triangle when subsequent operations
+  only read the factor. For example, with `fill_mode="lower"` and `zero_opposite=False`, the upper triangle keeps its
+  original values ([GH-2246](https://github.com/NVIDIA/warp/issues/2246)).
+- Add `wp.get_libmathdx_version()` to query the bundled libmathdx version as a `(major, minor, patch)` integer tuple, or
+  `None` when unavailable ([GH-2259](https://github.com/NVIDIA/warp/issues/2259)).
+
+### Removed
+
+- Remove Python 3.10 support. Warp now requires Python 3.11 or newer. Upgrade Python to continue receiving Warp updates,
+  or use Warp 1.19 or earlier if migration is not yet possible ([GH-2128](https://github.com/NVIDIA/warp/issues/2128)).
+- Remove the deprecated per-environment sequence form of `warp.fem.Nanogrid.from_environment_voxels()` and
+  `warp.fem.AdaptiveNanogrid.from_environment_voxels()`, including the `cell_ijks` keyword. Pass one `points` array for
+  all environments, one environment ID per point in `point_envs`, and the total `env_count`. For `AdaptiveNanogrid`,
+  pass one refinement level per point in `cell_levels` ([GH-1606](https://github.com/NVIDIA/warp/issues/1606)).
+- Remove the deprecated `warp.sparse.BsrMatrix.copy_nnz_async()` method. Call `warp.sparse.BsrMatrix.nnz_sync()` to read
+  the exact host-side block count, and `warp.sparse.BsrMatrix.notify_nnz_changed()` after modifying sparse storage
+  metadata directly ([GH-987](https://github.com/NVIDIA/warp/issues/987)).
+
+### Deprecated
+
+- Deprecate the `use_cuda_graph` argument of the `warp.optim.linear` solvers and solver states in favor of `use_graph`,
+  which takes the same values and position. `use_cuda_graph` is scheduled for removal in Warp 1.24
+  ([GH-2264](https://github.com/NVIDIA/warp/issues/2264)).
+- Deprecate `warp.build_experimental` in favor of the new `warp.experimental.build` module; import it with
+  `import warp.experimental.build` and call `warp.experimental.build.add_builtin()` and
+  `warp.experimental.build.add_native_type()`. `warp.build_experimental` will be removed in Warp 1.24. New experimental
+  modules will live under `warp.experimental` ([GH-2347](https://github.com/NVIDIA/warp/issues/2347)).
+
+### Changed
+
+- **Breaking:** Raise `NotImplementedError` during CPU graph capture when constructing a CPU-backed `wp.Mesh` or
+  `wp.Bvh`, or allocating a non-rebuildable CPU volume with `wp.Volume.allocate_by_tiles()` or
+  `wp.Volume.allocate_by_voxels()`. Earlier versions built these objects immediately during capture and skipped the
+  build on graph replay. Move the affected calls before `wp.capture_begin()`. To allocate a volume during capture, pass
+  `rebuildable=True` so its topology is built on replay ([GH-2202](https://github.com/NVIDIA/warp/issues/2202)).
+- **Breaking:** Change how NumPy reads Warp vectors, matrices, quaternions, and transforms with `wp.float16` or
+  `wp.bfloat16` components on Python 3.12 and later. `np.asarray()` now returns the numeric values as `np.float16` and
+  `np.float32`, respectively. Previously, NumPy read the raw component encodings as integers. `bytes()` and
+  `memoryview()` on the affected `wp.bfloat16` objects now raise `BufferError`
+  ([GH-2104](https://github.com/NVIDIA/warp/issues/2104)).
+- **Breaking:** Switch the `examples` and `benchmark` extras on Linux Arm64 to `usd-core>=26.11`. Version 26.11 ships
+  wheels for CPython 3.11 through 3.14. If `usd-exchange` is installed, run `pip uninstall usd-exchange` before
+  upgrading Warp, because both packages install files into `pxr`.
+- Match CUDA's `block_dim=256` default on CPU when experimental CPU blocks are enabled through
+  `wp.config.enable_cpu_blocks` and `block_dim` is omitted or non-positive. With CPU blocks enabled, pass `block_dim=1`
+  explicitly for kernels that expect one logical thread per block
+  ([GH-2349](https://github.com/NVIDIA/warp/issues/2349)).
+- Allow CPU graph capture in `warp.optim.linear` solvers with `use_graph=True`. The default, `use_graph=None`, enables
+  graph capture on CUDA only. Pass `use_graph=False` if a custom `warp.optim.linear.LinearOperator` performs host-side
+  work ([GH-2242](https://github.com/NVIDIA/warp/issues/2242)).
+- Stop `warp.optim.linear.cg()`, `cr()`, `bicgstab()` and `gmres()` at convergence on CPU when `check_every=0`, instead
+  of always running `maxiter` iterations, and report the iterations actually performed
+  ([GH-2222](https://github.com/NVIDIA/warp/issues/2222)).
+- Speed up the `warp.optim.linear` solvers on CPU, and improve the `float32` accuracy of batched CPU solves
+  ([GH-2242](https://github.com/NVIDIA/warp/issues/2242)).
+- Update the saved API Capture (APIC) graph format (`.wrp`) to version 20 so loaded graphs can replay strided and
+  indexed array fills and sparse matrix compression. As before, load a saved graph only with the Warp version that saved
+  it, and recapture graphs saved by earlier versions.
+- Speed up CUDA reads and writes for aligned arrays of types such as `wp.vec4` and `wp.quat`. This applies to loads of
+  16-byte elements with 4-byte components and to stores of elements that are at least 16 bytes, such as `wp.mat44` and
+  `wp.spatial_vector`. Both the array address and its strides must be aligned, which can exclude some PyTorch views. Set
+  `wp.config.enable_wide_array_access = False` to opt out ([GH-712](https://github.com/NVIDIA/warp/issues/712)).
+- Speed up CPU kernels by avoiding repeated reads of array shapes and strides. For simple operations on contiguous
+  arrays, the compiler can also process several elements at once
+  ([GH-2177](https://github.com/NVIDIA/warp/issues/2177)).
+- Speed up kernel module compilation by compiling the volume, mesh, BVH, and noise built-ins only in modules that use
+  them ([GH-2154](https://github.com/NVIDIA/warp/issues/2154)).
+- Enable MathDx support in the experimental Windows on Arm wheels for CUDA tile matrix multiplication, Cholesky
+  factorization, triangular solves, and FFTs.
+- Reduce `wp.array()` construction overhead for short lists, tuples, and contiguous NumPy arrays. Short lists were up to
+  about 2× faster in CPU benchmarks. Lists and tuples of Warp vectors, matrices, quaternions, and transforms also use a
+  faster conversion path ([GH-2104](https://github.com/NVIDIA/warp/issues/2104)).
+- Speed up building NanoVDB volumes on the CPU with `wp.Volume.allocate()`, `wp.Volume.allocate_by_tiles()`,
+  `wp.Volume.allocate_by_voxels()`, and `wp.Volume.rebuild()`, and with them `warp.fem.Nanogrid` and
+  `warp.fem.AdaptiveNanogrid` geometries ([GH-2275](https://github.com/NVIDIA/warp/issues/2275)).
+- Reduce stack use and initialization time for fixed-size arrays created with `wp.zeros()` in CUDA kernels. Warp
+  zero-fills these arrays in place and skips redundant initialization for vector, matrix, quaternion, transform, and
+  struct elements ([GH-1073](https://github.com/NVIDIA/warp/issues/1073),
+  [GH-2214](https://github.com/NVIDIA/warp/issues/2214)).
+- Improve CPU performance of shared tile loads, including tile matrix multiplication
+  ([GH-2268](https://github.com/NVIDIA/warp/issues/2268)).
+- Improve native CUDA `wp.tile_cholesky()` and `wp.tile_cholesky_inplace()` performance for FP64 tiles when blocks have
+  more threads than rows and span multiple warps ([GH-2239](https://github.com/NVIDIA/warp/issues/2239)).
+- Stop reserving static shared memory for the tile allocator in CUDA kernels that allocate no shared tiles. These
+  kernels previously reserved four bytes per block thread, or 1 KiB at the default `block_dim` of 256
+  ([GH-2318](https://github.com/NVIDIA/warp/issues/2318)).
+- Reduce temporary memory use when rebuilding FEM node-to-cell maps on `warp.fem.Cells` domains with bases whose nodes
+  belong to a single cell, such as evaluation-point bases ([GH-2266](https://github.com/NVIDIA/warp/issues/2266)).
+- Speed up `array.fill_()` and `array.zero_()` on strided views and on `wp.indexedarray` on the CPU, including their
+  replays in CPU graph captures, by writing 1-, 2-, 4-, and 8-byte values with one store per element
+  ([GH-2196](https://github.com/NVIDIA/warp/issues/2196)).
+- Reduce Python work during kernel code generation when matching positional calls to Warp built-ins with no default
+  parameters ([GH-2186](https://github.com/NVIDIA/warp/issues/2186)).
+- Reduce Python overhead when declaring Warp kernels and functions that repeatedly reference the same names or
+  attributes or call user-defined helpers that take no functions as arguments
+  ([GH-2187](https://github.com/NVIDIA/warp/issues/2187)).
+
+### Fixed
+
+- Fix `wp.tile_mesh_query_aabb()` and `wp.tile_bvh_query_aabb()`/`wp.tile_bvh_query_ray()` faulting with illegal memory
+  accesses, hanging, or silently missing results on CUDA when a query overlaps a large part of a dense mesh or BVH, most
+  often with `bvh_constructor="cubql"` ([GH-2181](https://github.com/NVIDIA/warp/issues/2181)).
+- Fix kernels requesting too little shared memory on CUDA, which could cause illegal memory accesses, when a tile
+  returned by a user function is passed to an operation that requires shared storage, such as `wp.tile_broadcast()`
+  ([GH-2294](https://github.com/NVIDIA/warp/issues/2294)).
+- Fix a CUDA performance regression in texture sampling that increased register usage in kernels sampling `float32`
+  textures, most noticeably on Blackwell GPUs with compute capability 12.0
+  ([GH-2258](https://github.com/NVIDIA/warp/issues/2258)).
+- Fix incorrect reverse-mode gradients when a kernel reads an array element and then reads the array's `shape` or `ptr`,
+  such as reading `x[i]` before `x.shape`. During the backward pass, negative indices could write outside the gradient
+  buffer, and reading `ptr` could cause Warp to ignore the gradient buffer in `adj_inputs`
+  ([GH-2388](https://github.com/NVIDIA/warp/issues/2388)).
+- Fix incorrect `if`/`else` results when a loop inside one branch reassigns the variable used as the condition
+  ([GH-2156](https://github.com/NVIDIA/warp/issues/2156)).
+- Fix `wp.tile_matmul()` returning incorrect results when a kernel reads the output tile, for example with
+  `wp.tile_astype()` or indexing, and then computes another product into the same tile, such as in a loop
+  ([GH-2299](https://github.com/NVIDIA/warp/issues/2299)).
+- Fix incorrect GPU gradients for `wp.tile_matmul()`, `wp.tile_fft()`, and `wp.tile_ifft()`. The fix applies when a
+  kernel enables the backward pass in a module with `enable_backward=False` or when `wp.grad()` requests a gradient in
+  such a module. Tile operations now honor the kernel's `enable_backward` setting, including `wp.tile_cholesky()` and
+  `wp.tile_lower_solve()`. On CUDA, `wp.tile_matmul()` now accepts `wp.bfloat16` input tiles in kernels with
+  `enable_backward=False` ([GH-1717](https://github.com/NVIDIA/warp/issues/1717)).
+- Fix `wp.tile_bvh_query_aabb()`, `wp.tile_bvh_query_ray()`, and `wp.tile_mesh_query_aabb()` silently missing results on
+  CUDA when the kernel is launched with a `block_dim` that is not a power of two
+  ([GH-1746](https://github.com/NVIDIA/warp/issues/1746)).
+- Fix the `Symbol name with unsupported characters` link error in Linux CUDA debug builds that use MathDx-backed tile
+  operations and target architectures older than `sm_100`. Warp retries the failing link without optimization. The retry
+  can take several minutes for large modules ([GH-2249](https://github.com/NVIDIA/warp/issues/2249)).
+- Fix CPU texture construction and copies with vector-dtype Warp arrays
+  ([GH-2195](https://github.com/NVIDIA/warp/issues/2195)).
+- Fix a CUDA kernel performance regression affecting divergent `if`/`else` branches inside dynamic loops
+  ([GH-2095](https://github.com/NVIDIA/warp/issues/2095)).
+- Fix `wp.float64()`, `wp.int64()` and `wp.uint64()` of a named constant or an unrolled `range()` index retyping that
+  constant for every later use, which made expressions such as `BINS - 1` fail with "Input types must be the same" or
+  produce ambiguous `wp::mul()` overloads in the generated CUDA code
+  ([GH-2351](https://github.com/NVIDIA/warp/issues/2351)).
+- Fix kernels and functions failing to compile when a `@wp.struct` is used only as the dtype of a `wp.indexedarray`
+  argument ([GH-2148](https://github.com/NVIDIA/warp/issues/2148)).
+- Remove the trailing NUL byte from PTX files written by `wp.compile_aot_module()`, the kernel cache, and the source
+  fallback in `wp.capture_load()`. `ptxas` can now assemble these files and `grep` reads them as text. If you pass the
+  file contents directly to `cuModuleLoadData()`, append a NUL byte to the buffer first
+  ([GH-2253](https://github.com/NVIDIA/warp/issues/2253)).
+- Fix incorrect values when `wp.array()` or `wp.array.assign()` reads a Python list or tuple of Warp vectors, matrices,
+  quaternions, or transforms with `wp.float16` or `wp.bfloat16` components. When `dtype` is omitted, `wp.array()` now
+  infers `wp.float16` for float16 inputs and `wp.float32` for bfloat16 inputs
+  ([GH-2104](https://github.com/NVIDIA/warp/issues/2104)).
+- Fix incorrect results from `wp.utils.array_sum()` and `wp.utils.array_inner()` when reducing a strided view with
+  `axis=None`. Both functions now raise `RuntimeError` when the requested count exceeds the input size or the length of
+  the selected axis ([GH-2108](https://github.com/NVIDIA/warp/issues/2108)).
+- Fix CUDA scans, sums, inner products, radix sorts, segmented sorts, and run-length encoding in `wp.utils` running on
+  the wrong device when another device is current. These operations now run on the arrays' device and are recorded only
+  by captures on that device ([GH-2262](https://github.com/NVIDIA/warp/issues/2262)).
+- Fix premature release of temporary buffers that Warp allocates on non-blocking CUDA streams such as PyTorch streams
+  borrowed with `wp.stream_from_torch()`. On devices with CUDA memory pool support, the race affected scans, reductions,
+  sorting, run-length encoding, sparse matrix and volume operations, and construction of `wp.Bvh`, `wp.Mesh`, and
+  `wp.HashGrid` ([GH-2094](https://github.com/NVIDIA/warp/issues/2094)).
+- Fix CUDA errors in the `WARP_STAGED` and `WARP_STAGED_EX` graph modes of `wp.jax_callable()` when a single process
+  runs the callable on multiple GPUs, such as with `jax.shard_map` or `jax.pmap`. Each GPU now captures and replays its
+  own graph ([GH-2164](https://github.com/NVIDIA/warp/issues/2164)).
+- Fix incorrect CPU gradients in `wp.jax_kernel(..., enable_backward=True)` when `warp.config.enable_cpu_blocks` changes
+  between forward and adjoint calls. Both calls now use the CPU block configuration captured at wrapper construction
+  ([GH-2349](https://github.com/NVIDIA/warp/issues/2349)).
+- Fix CUDA graph capture with `apic=True` recording `array.zero_()`, `array.fill_()`, and `wp.copy()` calls made on
+  another device during the capture. These calls ran on their own device, but the capture also recorded them, so
+  `wp.capture_save()` could fail and a loaded graph replayed them
+  ([GH-2196](https://github.com/NVIDIA/warp/issues/2196)).
+- Fix incorrect results on CUDA 12.x drivers (older than R580 on desktop) for the first launch of a captured CUDA graph
+  that starts with a memset, such as `array.zero_()`, while earlier work on the stream is still running. The default
+  PyPI wheels require CUDA 13 and are unaffected ([GH-2096](https://github.com/NVIDIA/warp/issues/2096)).
+- Fix stale mesh and volume data when replaying CPU graphs. Each launch now reruns `wp.Mesh.refit()`, assignments to
+  `wp.Mesh.points` or `wp.Mesh.velocities`, `wp.Volume.rebuild()`, `wp.Volume.get_tiles()`, `wp.Volume.get_voxels()`,
+  and rebuilds from `wp.Volume.allocate_by_tiles()` or `wp.Volume.allocate_by_voxels()` with `rebuildable=True`. Graphs
+  that contain these operations cannot be saved with `wp.capture_save()`
+  ([GH-2202](https://github.com/NVIDIA/warp/issues/2202)).
+- Raise `RuntimeError` when `wp.capture_launch()` is called on a CPU graph during a CPU graph capture, instead of
+  producing an outer graph that silently skips the inner graph's kernel launches
+  ([GH-2194](https://github.com/NVIDIA/warp/issues/2194)).
+- Raise a clear `RuntimeError` from `wp.capture_debug_dot_print()` on CPU graphs, instead of an unrelated CUDA error,
+  and support CUDA graphs loaded with `wp.capture_load()` or `wp.capture_load_from_bytes()` before their first launch
+  ([GH-2273](https://github.com/NVIDIA/warp/issues/2273)).
+- Fix incorrect CPU results from `warp.sparse.bsr_mm()` and `warp.sparse.bsr_mv(..., transpose=False)` when
+  `tile_size > 1` and CPU blocks are disabled. These calls now raise `ValueError`. Pass `tile_size=0` for automatic
+  selection or set `wp.config.enable_cpu_blocks = True` to use larger tiles
+  ([GH-2172](https://github.com/NVIDIA/warp/issues/2172)).
+- Fix `warp.sparse.bsr_compress()` during CPU graph capture and replay, including use by `warp.fem.integrate()` and
+  `warp.fem.interpolate()` with `bsr_options["construction"]` set to `"row_compress"` or `"auto"`. `wp.capture_save()`
+  now preserves compression in CPU and CUDA graphs ([GH-2272](https://github.com/NVIDIA/warp/issues/2272)).
+- Raise `RuntimeError` when calling a linear solver with `check_every > 0` during CPU or CUDA graph capture. CPU graphs
+  captured with these checks could replay without running any solver iterations. Set `check_every=0` to capture the
+  solve ([GH-2199](https://github.com/NVIDIA/warp/issues/2199)).
+- Fix inflated integrals over `warp.fem.Sides` and `warp.fem.BoundarySides` on `warp.fem.AdaptiveNanogrid` at interfaces
+  where adjacent cells differ by more than one refinement level and along boundaries next to missing cells
+  ([GH-2117](https://github.com/NVIDIA/warp/issues/2117)).
+- Fix `warp.fem.PicQuadrature` compilation failures when locating particles on `warp.fem.Grid2D` and `warp.fem.Grid3D`
+  with `scalar_type=wp.float64`, including filtered partitions and multiple environments
+  ([GH-2232](https://github.com/NVIDIA/warp/issues/2232)).
+- Fix `wp.svd2()` results and gradients for scaled rotations and reflections, rank-deficient matrices, and inputs with
+  very small or large magnitudes. The decomposition and its gradient now use `wp.float32` arithmetic for `wp.float16`
+  and `wp.bfloat16` inputs ([GH-1734](https://github.com/NVIDIA/warp/issues/1734)).
+- Fix compilation of gradients through casts between matrices of different scalar types, such as `wp.mat22f(m)` for a
+  float16 matrix `m`.
+- Fix `wp.float16` results and gradients for `wp.length()` and `wp.normalize()` on vectors and quaternions. Warp now
+  squares components in `wp.float32` to avoid overflow or underflow in intermediate calculations. The wider arithmetic
+  also fixes `wp.atan()` gradients for large inputs and `wp.atan2()` gradients for both small and large inputs
+  ([GH-2244](https://github.com/NVIDIA/warp/issues/2244), [GH-2330](https://github.com/NVIDIA/warp/issues/2330),
+  [GH-2332](https://github.com/NVIDIA/warp/issues/2332)).
+- Improve CPU accuracy of `wp.erfinv()` near zero and `+1` and of `wp.erfcinv()` for small positive arguments. Both
+  functions now handle subnormal inputs, and `wp.erfinv()` preserves negative zero
+  ([GH-2201](https://github.com/NVIDIA/warp/issues/2201)).
+- Fix `wp.isnan()`, `wp.isinf()`, `wp.isfinite()`, and `wp.unot()` raising `AttributeError` when called from Python
+  instead of returning a `bool` ([GH-2145](https://github.com/NVIDIA/warp/issues/2145)).
+- Fix `wp.atomic_cas()` on CPU comparing `float32` and `float64` values numerically where CUDA compares them bitwise. A
+  stored `0.0` matched a compare value of `-0.0`, and a compare-and-swap loop over a stored NaN never succeeded
+  ([GH-2236](https://github.com/NVIDIA/warp/issues/2236)).
+- Fix `wp.atomic_min()` and `wp.atomic_max()` on `wp.uint32`, `wp.int64` and `wp.uint64` arrays failing to compile with
+  `wp.config.llvm_cuda` enabled, which also broke `wp.geometry.delaunay_edge_flip()` and the swept-volume functions
+  ([GH-2309](https://github.com/NVIDIA/warp/issues/2309)).
+- Reject ambiguous overloads in `warp.experimental.build.add_builtin()` and automatic backward replay of C++ functions
+  with mutable reference arguments. Warp now honors custom gradients and replay functions across calls and control flow.
+  Functions that take native C++ values can also compute gradients for their Warp inputs
+  ([GH-2056](https://github.com/NVIDIA/warp/issues/2056)).
+- Honor replay snippets for `wp.func_native` functions with return values and custom `wp.func_replay` functions for
+  `wp.func` calls with multiple return values. Previously, these calls repeated the original forward implementation
+  during backward replay instead ([GH-2056](https://github.com/NVIDIA/warp/issues/2056)).
+- Fix spurious `wp.Tape.backward()` warnings about kernels configured with `enable_backward=False` when all of their
+  array arguments hold integers or booleans, such as the kernels that build matrix structure in `warp.sparse` operations
+  and sparse-output `warp.fem.integrate()` and `warp.fem.interpolate()` calls.
+- Fix `DeprecationWarning` messages emitted by `warp.init()` on Python 3.14 and later
+  ([GH-2295](https://github.com/NVIDIA/warp/issues/2295)).
+
+### Documentation
+
+- Clarify DLPack storage lifetime, external writes to imported buffers, CUDA stream ordering, and vector and matrix
+  layouts ([GH-1859](https://github.com/NVIDIA/warp/issues/1859)).
+- Recommend `wp.handle` for object IDs and use it for mesh IDs in the ray casting, mesh collision, mesh intersection,
+  and mesh sampling examples. The
+  [Object Handles guide](https://nvidia.github.io/warp/v1.20/user_guide/runtime.html#object-handles) covers handle
+  arrays, resource lifetimes, interoperability, and limits for API Capture (APIC) and tile operations
+  ([GH-2134](https://github.com/NVIDIA/warp/issues/2134)).
+- Add `warp/examples/geometry/example_mesh_intersect_hash.py`, which shows how to find intersecting triangle pairs
+  between two meshes by using `wp.HashGrid` to narrow down the pairs to test. Pass `--segments` to test edges from one
+  mesh against triangles from the other ([GH-2150](https://github.com/NVIDIA/warp/issues/2150)).
+- Show constructor arguments for classes such as `warp.Mesh` and descriptions for type aliases such as `warp.fem.Coords`
+  in the API reference. Hide Python's `int` methods on `warp.fem` index aliases and generic signatures on enums and
+  protocols ([GH-2372](https://github.com/NVIDIA/warp/issues/2372)).
+- Correct the limitations guide's descriptions of Python variable scope, `IntFlag` inversion, complex scalar types, and
+  gradient pointers in struct array descriptors.
+- Document that CPU compilation currently ignores the `fast_math` module option.
+
+## [1.19.0] - 2026-11-02
+
+### Added
+
+- Add reusable BSR mappings with `warp.sparse.BsrTripletMap`,
+  `warp.sparse.bsr_set_from_triplets(..., build_mapping=True)`, and `warp.sparse.bsr_set_from_mapped_values()` to update
+  matrix values without rebuilding sparsity. Add `mapped` and `mapped_atomic` construction policies to
+  `warp.fem.integrate()` for repeated assembly with fixed topology and CUDA graph replay. The `mapped` policy
+  accumulates without atomics; `mapped_atomic` avoids temporary triplet-value buffers but has nondeterministic
+  floating-point accumulation order ([GH-1923](https://github.com/NVIDIA/warp/issues/1923)).
+- Add `warp.optim.linear.FSAI`, an adaptive factorized sparse approximate inverse preconditioner for symmetric
+  positive-definite `warp.sparse.BsrMatrix` inputs with `wp.float16`, `wp.float32`, or `wp.float64` entries. Store
+  nonzero entries on both sides of the diagonal; FSAI does not infer one half from the other. Use
+  `warp.optim.linear.preconditioner(A, "fsai")` for default options. For matrices using compact BSR storage, construct
+  the preconditioner with `reuse_pattern=True` to recompute its factors through `warp.optim.linear.FSAI.update()` after
+  matrix values change. After warm-up, these updates can be captured in CUDA graphs
+  ([GH-2039](https://github.com/NVIDIA/warp/issues/2039)).
+- Add block-Jacobi preconditioning for square `warp.sparse.BsrMatrix` inputs with square blocks through
+  `warp.optim.linear.preconditioner(A, ptype)`, with `ptype` set to `"block_jacobi_direct"`,
+  `"block_jacobi_sequential"`, or `"block_jacobi_tile"`. These preconditioners account for coupling within each diagonal
+  block, which can improve convergence over scalar Jacobi. The sequential and tile variants require symmetric
+  positive-definite diagonal blocks ([GH-1891](https://github.com/NVIDIA/warp/issues/1891)).
+- Add `warp.geometry.IsoSurfaceNets` for extracting triangle or quad meshes from dense 3-D scalar fields through the
+  `warp.geometry.IsoSurfaceBase` interface. The `warp/examples/geometry/example_isosurface.py` example now accepts
+  `--method` and `--topology` options to select the extractor and face type
+  ([GH-1614](https://github.com/NVIDIA/warp/issues/1614)).
+- **Experimental**: Add adjoints for `wp.texture_sample()`. Sampling coordinates and mipmap level of detail are
+  differentiable with their corresponding linear filtering modes. Texture data remains non-differentiable
+  ([GH-1301](https://github.com/NVIDIA/warp/issues/1301)).
+- **Experimental**: Publish Windows on Arm wheels on PyPI for releases and release candidates. The wheels support CPU
+  execution and CUDA acceleration but are built without MathDx. Nightly builds do not include them.
+- Accept initialized instances of `warp.array`, `warp.indexedarray`, `warp.fabricarray`, and `warp.indexedfabricarray`
+  subclasses wherever their parent array type is accepted, including kernel arguments, function overloads, `wp.map()`
+  inputs and explicit outputs, and struct fields. Kernel specializations depend on the parent array type, dtype, and
+  dimensionality; type inference does not call subclass constructors. Python metadata is unavailable inside kernels, and
+  new results are not guaranteed to preserve the subclass or its metadata
+  ([GH-1723](https://github.com/NVIDIA/warp/issues/1723)).
+- Add `wp.bit_count()` to count set bits in signed and unsigned scalar integers of 8, 16, 32, or 64 bits, returning
+  `wp.int32`. Signed inputs count their fixed-width two's-complement bit pattern, including the sign bit
+  ([GH-2071](https://github.com/NVIDIA/warp/issues/2071)).
+- **Experimental**: Add `wp.capture_load_from_bytes()` to load a graph saved with `wp.capture_save()` from in-memory
+  bytes instead of files, along with `wp_apic_load_graph_from_bytes()` for standalone C++ replay and
+  `wp_load_obj_from_bytes()` for loading CPU kernel objects from memory
+  ([GH-1724](https://github.com/NVIDIA/warp/issues/1724)).
+- **Experimental**: Support initializing `wp.handle` arrays from Python sequences or NumPy arrays with
+  `wp.array(data, dtype=wp.handle)` ([GH-2114](https://github.com/NVIDIA/warp/issues/2114)).
+- **Experimental**: Allow saved CUDA API Capture (APIC) graphs to replay on another supported GPU with
+  `wp.capture_save(..., source_fallback=True)`. This option packages generated source alongside the binaries. When
+  compatible binaries are unavailable, `wp.capture_load()` or the standalone C++ function `wp_apic_load_graph_ex()`
+  recompiles that source and caches the result in the companion `_modules` directory. Default saves remain binary-only.
+  Source fallback requires the exact Warp version used to save the graph and unchanged generated source. Unsupported
+  configurations include `strip_hash=True`, caller-provided CUDA includes, LLVM-CUDA, and LTO-IR or fatbin link inputs
+  such as MathDx operations ([GH-1837](https://github.com/NVIDIA/warp/issues/1837)).
+- Add `precision="tf32"` to `wp.tile_matmul()` for `wp.float32` tiles. This uses TensorFloat-32 (TF32) input precision
+  while keeping accumulation and storage in `wp.float32`. Warp uses TF32 through cuBLASDx matrix multiplication on CUDA
+  compile targets with compute capability 8.0 or higher. Other paths use `wp.float32` and log a compilation warning. The
+  current implementation may offer no speedup because Warp does not yet use cuBLASDx's recommended memory layouts and
+  register accumulation. Accuracy and Tensor Core use depend on the workload and tile configuration
+  ([GH-937](https://github.com/NVIDIA/warp/issues/937)).
+- Reduce allocation and conversion overhead by avoiding unintended NumPy object arrays when Warp scalar types are used
+  as dtypes. On NumPy 2.4 and later, `np.zeros(10, dtype=wp.float32)` now creates an array with dtype `np.float32`.
+  `wp.bfloat16` is excluded; callers on older NumPy versions can use `wp.dtype_to_numpy()`
+  ([GH-2038](https://github.com/NVIDIA/warp/issues/2038)).
+- Add `wp.get_cpu_kernel_cache_key()` to partition external CPU kernel caches by Warp version, platform, and CPU
+  compilation target without relying on private APIs ([GH-2093](https://github.com/NVIDIA/warp/issues/2093)).
+- Honor LLVM `-mllvm <option>` and `-mllvm=<option>` arguments in CPU compiler flags
+  ([GH-2004](https://github.com/NVIDIA/warp/issues/2004)).
+- Add `wp.WarpDeterminismError`, a `RuntimeError` subclass raised with a plain-language cause and fix when deterministic
+  mode cannot safely compile or run a kernel ([GH-1817](https://github.com/NVIDIA/warp/issues/1817)).
+
+### Removed
+
+- Remove the deprecated `masked` argument from `warp.sparse.bsr_set_from_triplets()`, `warp.sparse.bsr_assign()`,
+  `warp.sparse.bsr_set_transpose()`, `warp.sparse.bsr_axpy()`, and `warp.sparse.bsr_mm()`, including explicit
+  `masked=False`. Pass `topology="masked"` instead of `masked=True`, or omit `masked=False` for compact behavior
+  ([GH-1537](https://github.com/NVIDIA/warp/issues/1537)).
+- Remove the deprecated `max_verts`, `max_tris`, and `device` constructor arguments and compatibility attributes, plus
+  the `id` and `runtime` attributes, from `warp.geometry.IsoSurfaceMarchingCubes` and its deprecated `wp.MarchingCubes`
+  alias. The `max_verts` and `max_tris` arguments to `warp.geometry.IsoSurfaceMarchingCubes.resize()` are also removed.
+  Callers must omit these arguments and stop accessing the removed attributes. Output arrays are sized dynamically, and
+  extraction uses the input field's device ([GH-1594](https://github.com/NVIDIA/warp/issues/1594)).
+
+### Deprecated
+
+- Deprecate Python 3.10 support. A warning is now emitted at runtime (`FutureWarning`) and build time
+  (`DeprecationWarning`) when using Python 3.10. Support will be removed in Warp 1.20
+  ([GH-2128](https://github.com/NVIDIA/warp/issues/2128)).
+
+### Changed
+
+- **Breaking:** Honor the native Warp storage and gradient flags of array-subclass arguments, including `retain_grad`.
+  Warp now rejects implicit dtype or shape reinterpretations previously accepted through an array-interface fallback.
+  Affected callers must use explicit views or conversions. See the
+  [array subclass guide](https://nvidia.github.io/warp/latest/user_guide/compatibility.html#array-subclasses) and its
+  migration notes ([GH-1723](https://github.com/NVIDIA/warp/issues/1723)).
+- **Breaking:** Reject deterministic kernels that mix deterministic atomic updates with reads, writes, or ordinary
+  atomics on the same array. Also reject parallel CUDA backward passes that both modify an array and accumulate into its
+  gradient; split these operations into separate kernels. These cases raise `wp.WarpDeterminismError` with a cause and
+  suggested fix. Update handlers for deterministic compilation errors to catch `wp.WarpDeterminismError` or
+  `RuntimeError` instead of `wp.WarpCodegenError` ([GH-1817](https://github.com/NVIDIA/warp/issues/1817)).
+- **Breaking:** Enforce `max_unroll` using the exact iteration count of constant `range()` loops. A loop over
+  `range(0, 33, 2)` now counts as 17 iterations, exceeding the default limit of 16, and compiles as a dynamic loop. This
+  can change gradients because of dynamic-loop differentiation limitations. Callers that need unrolling must increase
+  `max_unroll` ([GH-1980](https://github.com/NVIDIA/warp/issues/1980)).
+- **Breaking:** Change `warp.fem.FunctionSpace.dof_value()` to take the node dual weight and the inverse local value map
+  instead of the node weight and the local value map, making it the inverse of `warp.fem.FunctionSpace.space_value()`.
+  Custom function spaces must also implement `warp.fem.FunctionSpace.local_inverse_value_map_inner()` and
+  `warp.fem.FunctionSpace.local_inverse_value_map_outer()`, and custom vector-valued implementations must provide
+  `warp.fem.BasisSpace.make_node_dual_weight()` or `warp.fem.ShapeFunction.make_node_dual_weight()` as appropriate
+  ([GH-2062](https://github.com/NVIDIA/warp/issues/2062)).
+- Improve CPU kernel performance through loop vectorization, contiguous one-dimensional array specialization, and helper
+  inlining. At optimization levels 2 and 3, the CPU compiler now also combines suitable independent scalar operations
+  into vector instructions (SLP vectorization), including `wp.vec4` component arithmetic. Users can disable SLP
+  vectorization with `-fno-slp-vectorize` in module CPU flags. These optimizations can increase compilation time and
+  generated code size ([GH-1954](https://github.com/NVIDIA/warp/issues/1954),
+  [GH-1994](https://github.com/NVIDIA/warp/issues/1994)).
+- Support `reduction="first"` for row-compressed sparse outputs from `warp.fem.interpolate()`, including when space
+  restrictions change or the interpolation is replayed in a CUDA graph
+  ([GH-1970](https://github.com/NVIDIA/warp/issues/1970)).
+- Reduce sorting work when transposing sparse matrices on CUDA with `warp.sparse.bsr_set_transpose()` and
+  `warp.sparse.bsr_transposed()` ([GH-1971](https://github.com/NVIDIA/warp/issues/1971)).
+- Reduce CUDA sparse-matrix construction time in `warp.sparse.bsr_from_triplets()` and
+  `warp.sparse.bsr_set_from_triplets()` by using more compact sort keys
+  ([GH-1986](https://github.com/NVIDIA/warp/issues/1986)).
+- Speed up CUDA shared-memory accesses to tiles allocated inside loops or `@wp.func` calls, including some tile adjoint
+  kernels, by enabling vectorized loads and stores ([GH-2085](https://github.com/NVIDIA/warp/issues/2085)).
+- **Experimental**: Restore closest sampling for `wp.int32` and `wp.uint32` textures, which was rejected in Warp 1.18.
+  Samples are converted numerically to `wp.float32` without normalization. These textures default to closest filtering
+  and reject linear filtering. Callers can use floating-point textures for linear interpolation
+  ([GH-2065](https://github.com/NVIDIA/warp/issues/2065)).
+- Reduce Python overhead when repeatedly declaring kernels and functions that use `wp.static()` by reusing parsed
+  source ([GH-1486](https://github.com/NVIDIA/warp/issues/1486)).
+- Reduce the first-call latency of Python-scope built-ins for uncached argument signatures
+  ([GH-1990](https://github.com/NVIDIA/warp/issues/1990)).
+
+### Fixed
+
+- **Breaking:** Fix crashes when loading saved APIC graphs in a new process if kernels read mesh IDs from `wp.handle`
+  arrays or `wp.handle` fields in arrays of structs. This fix changes the `.wrp` format to version 18; recapture graphs
+  saved with earlier formats. Use `wp.handle` instead of `wp.uint64` for mesh IDs that need to be remapped when loading
+  a saved graph ([GH-2114](https://github.com/NVIDIA/warp/issues/2114)).
+- Fix incorrect results when deterministic kernels call `@wp.func` helpers containing integer atomic updates, and
+  incorrect gradients when arrays are modified in place. Integer atomic updates in helpers no longer execute twice, and
+  backward gradient accumulation runs in the required order across array modifications
+  ([GH-1817](https://github.com/NVIDIA/warp/issues/1817)).
+- Fix attribute access inside kernels and functions for vectors, quaternions, transforms, and structs captured from
+  Python globals, closures, or `wp.static()` results. Previously, the attribute was ignored and the whole value was
+  used; for a captured transform `T`, `T.q[0]` could read the first translation component instead of a quaternion
+  component ([GH-2023](https://github.com/NVIDIA/warp/issues/2023)).
+- Unroll otherwise eligible static `for` loops containing `continue`, fixing incorrect gradients for conditional
+  reductions such as running maxima ([GH-1552](https://github.com/NVIDIA/warp/issues/1552)).
+- Fix incorrect adjoints when separate inner dynamic `for` loops assign to the same variable within an outer dynamic
+  loop ([GH-2048](https://github.com/NVIDIA/warp/issues/2048)).
+- Fix `reversed(range(...))` and the adjoint of dynamic `range()` loops performing one spurious iteration on some empty
+  ranges with `abs(step) > 1`, such as `range(wp.tid(), n, stride)` on threads with `wp.tid() >= n`
+  ([GH-2046](https://github.com/NVIDIA/warp/issues/2046)).
+- Fix NaN input gradients when differentiating losses that depend only on the eigenvalues returned by `wp.eig3()`,
+  including matrices with repeated or closely spaced eigenvalues
+  ([GH-2010](https://github.com/NVIDIA/warp/issues/2010)).
+- Fix excess zero samples from `wp.poisson()` for rates around 10 to 20 on CUDA devices and ARM CPUs, and rare
+  out-of-range samples on x86 CPUs ([GH-2083](https://github.com/NVIDIA/warp/issues/2083)).
+- Fix a CUDA performance regression introduced in Warp 1.17 when taking sub-array views by integer indexing, such as
+  `a[i]` for multi-dimensional arrays ([GH-2174](https://github.com/NVIDIA/warp/issues/2174)).
+- Raise `RuntimeError` from `wp.synchronize()`, `wp.synchronize_device()`, `wp.synchronize_stream()`, and
+  `wp.synchronize_event()` when CUDA reports an error from earlier work, such as a kernel fault, instead of printing the
+  error and returning normally ([GH-2127](https://github.com/NVIDIA/warp/issues/2127)).
+- Fix incorrect CUDA results from `wp.tile_sum()` and `wp.tile_reduce()` when reducing axes of 33 to 256 elements with a
+  `block_dim` smaller than a warp or not a multiple of the warp size. `wp.tile_sum()` axis reductions now also produce
+  correct gradients when output elements receive different upstream gradients
+  ([GH-1996](https://github.com/NVIDIA/warp/issues/1996), [GH-2000](https://github.com/NVIDIA/warp/issues/2000)).
+- Fix CUDA crashes and incorrect results in `wp.tile_sort()` when `block_dim` is not a multiple of 32. For tiles with
+  more than 2048 32-bit keys, also fix `block_dim` values other than 32, 64, 128, 256, or 512, including 96, 160, and
+  1024. Launches with a `block_dim` that is not a multiple of 32 now use a shared-memory sort and may be slower. Also
+  fix device-side assertions for tiles with more than 2048 32-bit keys when `wp.config.mode` is `"debug"`
+  ([GH-1748](https://github.com/NVIDIA/warp/issues/1748)).
+- Fix incorrect gradients from `wp.tile_assign()` on CUDA when the source tile is a `wp.tile_broadcast()` view,
+  including assignments between different floating-point dtypes ([GH-2001](https://github.com/NVIDIA/warp/issues/2001)).
+- Fix `wp.tile_map()` adjoints failing to compile for built-ins whose gradients require the forward result, such as
+  `wp.exp()`, `wp.sqrt()`, `wp.div()`, and `wp.pow()` ([GH-2031](https://github.com/NVIDIA/warp/issues/2031)).
+- Fix `wp.tile_matmul()` propagating NaN or infinite values from `out` into the result when `beta` is zero. This
+  affected CPU devices and the scalar GEMM fallback on CUDA devices
+  ([GH-2079](https://github.com/NVIDIA/warp/issues/2079)).
+- Fix `wp.tile_scan_max_inclusive()` and `wp.tile_scan_min_inclusive()` failing to compile for `wp.uint32` tiles. For
+  `wp.float32` inputs beyond `[-1e38, 1e38]`, including infinities, scans now return input values instead of `-1e38` or
+  `1e38`. Prefixes containing only NaNs now produce NaN ([GH-1781](https://github.com/NVIDIA/warp/issues/1781),
+  [GH-2003](https://github.com/NVIDIA/warp/issues/2003)).
+- Prevent incorrect FEM integrals, crashes, and compilation errors caused by quadrature cache collisions between
+  different geometries or domain partitions ([GH-1984](https://github.com/NVIDIA/warp/issues/1984)).
+- Fix incorrect degrees of freedom from `warp.fem.interpolate()` in Nédélec and Raviart-Thomas function spaces on
+  simplex cells and on non-axis-aligned quadrilateral and hexahedral cells. Also fix interpolation in quadratic and
+  cubic B-spline function spaces failing to reproduce constant and linear fields
+  ([GH-2062](https://github.com/NVIDIA/warp/issues/2062)).
+- Fix `warp.fem` test and trial fields returning arbitrary values at samples without a test or trial degree of freedom,
+  such as those from `warp.fem.lookup()` or `warp.fem.at_node()` on another field; they now evaluate to zero
+  ([GH-2116](https://github.com/NVIDIA/warp/issues/2116)).
+- Fix missing gradients in triplet-based sparse FEM interpolation with `reduction="first"`
+  ([GH-1978](https://github.com/NVIDIA/warp/issues/1978)).
+- Improve numerical stability of `warp.fem.linalg.householder_qr_decomposition()` and symmetric eigendecompositions for
+  matrices with small entries. `warp.fem.linalg.symmetric_eigenvalues_qr()` now uses the tightest attainable convergence
+  criterion for tolerances below the scalar type's machine epsilon, including zero
+  ([GH-1985](https://github.com/NVIDIA/warp/issues/1985)).
+- Fix BVH construction and cell lookups for two-dimensional `warp.fem.geometry.DeformedGeometry` instances
+  ([GH-1993](https://github.com/NVIDIA/warp/issues/1993)).
+- Fix nanogrid lookups missing valid cells or spuriously returning `-1` near voxel boundaries in multi-environment grids
+  and during nearby-cell searches at negative coordinates. The nearby-cell fix also covers single-environment grids when
+  no environment index is supplied ([GH-2017](https://github.com/NVIDIA/warp/issues/2017),
+  [GH-2051](https://github.com/NVIDIA/warp/issues/2051)).
+- Prevent out-of-bounds GPU memory access from invalid `point_envs` indices in multi-environment `warp.fem.Nanogrid` and
+  `warp.fem.AdaptiveNanogrid` geometries ([GH-2080](https://github.com/NVIDIA/warp/issues/2080)).
+- Fix the iterative solve failing to converge in `warp/examples/fem/example_magnetostatics.py` by correcting load
+  assembly ([GH-2043](https://github.com/NVIDIA/warp/issues/2043)).
+- Prevent segmentation faults when hosts with different CPU architectures share a kernel cache and compile CPU kernels
+  without `-march=native` ([GH-2136](https://github.com/NVIDIA/warp/issues/2136)).
+- Fix `wp.device_from_jax()` and `wp.device_to_jax()` returning incorrect devices or raising errors in multi-process
+  programs using `jax.distributed.initialize()`. Both functions now match process-local GPUs, and `wp.device_from_jax()`
+  raises `RuntimeError` for a GPU belonging to another process ([GH-2137](https://github.com/NVIDIA/warp/issues/2137)).
+- Fix `wp.hash_grid_query()` returning duplicate neighbors at large negative cell coordinates or missing neighbors when
+  query cell ranges reach the upper signed 32-bit coordinate limit. Queries no longer hang when point or query
+  coordinates lie outside the signed 32-bit cell range or in its last cell
+  ([GH-2119](https://github.com/NVIDIA/warp/issues/2119), [GH-2163](https://github.com/NVIDIA/warp/issues/2163)).
+- Prevent BVH query stack overflow for deeply skewed SAH trees when traversing from an ungrouped BVH root or a group
+  root ([GH-1991](https://github.com/NVIDIA/warp/issues/1991)).
+- Fix CUDA graph capture failures when `wp.Texture` objects, graphs loaded by `wp.capture_load()`, or pinned host arrays
+  are released during capture. Ending capture now preserves the current device when cleanup releases resources from
+  another device ([GH-2066](https://github.com/NVIDIA/warp/issues/2066),
+  [GH-2067](https://github.com/NVIDIA/warp/issues/2067)).
+- Preserve existing `.wrp` files and companion module directories when `wp.capture_save()` fails
+  ([GH-1837](https://github.com/NVIDIA/warp/issues/1837)).
+- Prevent `@wp.func` and `@wp.func_native` from retaining unrelated caller resources until cyclic garbage collection,
+  which could invalidate CUDA graph capture when textures are destroyed
+  ([GH-2068](https://github.com/NVIDIA/warp/issues/2068)).
+- Fix a crash when launching a CPU graph loaded with `wp.capture_load()` after another graph loaded from the same `.wrp`
+  file was released ([GH-2088](https://github.com/NVIDIA/warp/issues/2088)).
+- Fix replay of saved CUDA graphs containing tile kernels that require more than 48 KiB of dynamic shared memory
+  ([GH-2110](https://github.com/NVIDIA/warp/issues/2110)).
+- Fix `warp.utils.array_cast()` compilation for multi-dimensional arrays with the same number of dimensions and element
+  shape but different dtypes. A compilation failure no longer breaks later casts in the same process. Dtype conversions
+  now raise `RuntimeError` when `count` exceeds either array's size or multi-dimensional array shapes are incompatible,
+  preventing out-of-bounds access ([GH-2123](https://github.com/NVIDIA/warp/issues/2123)).
+- Reject `warp.utils.graph_coloring_balance()` node colors outside `[0, color_count)` instead of allowing out-of-bounds
+  native memory access, and report the invalid node, its color, and the valid range in the resulting Python exception
+  ([GH-2078](https://github.com/NVIDIA/warp/issues/2078)).
+- Fix `warp.sparse.bsr_compress()` keeping blocks whose column index is greater than or equal to the number of columns.
+  Such blocks are now dropped on all devices, consistent with `warp.sparse.bsr_set_from_triplets()`
+  ([GH-2162](https://github.com/NVIDIA/warp/issues/2162)).
+- Fix `warp.sparse.bsr_set_zero()` raising an error when given a per-row `row_capacity` array after the matrix was
+  shrunk ([GH-2036](https://github.com/NVIDIA/warp/issues/2036)).
+- Fix CPU texture sampling at large finite coordinates and dimensions across all supported address modes, including
+  boundary and seam cases. Texture creation now rejects invalid address modes, and mipmap generation avoids intermediate
+  overflow for finite texels ([GH-1301](https://github.com/NVIDIA/warp/issues/1301)).
+- Reject multi-letter host-side vector attributes such as `v.xy` instead of interpreting them as a single component.
+  Reading or writing these attributes, or component names outside the vector's dimension, now raises `AttributeError`
+  ([GH-2076](https://github.com/NVIDIA/warp/issues/2076)).
+- Fix launches raising a stale build error after kernels that failed to build are redefined, such as when a corrected
+  Jupyter notebook cell runs again ([GH-2171](https://github.com/NVIDIA/warp/issues/2171)).
+- Fix kernel compilation failing with `UnicodeEncodeError` on Windows when kernel code or native snippets contain
+  non-ASCII characters, and write generated kernel source as UTF-8 regardless of the locale encoding
+  ([GH-2176](https://github.com/NVIDIA/warp/issues/2176)).
+- Fix CUDA kernel compilation with Warp's Clang backend when using `@wp.kernel(launch_bounds=...)`
+  ([GH-1968](https://github.com/NVIDIA/warp/issues/1968)).
+- Fix module hashing failing with `AttributeError` when `wp.static()` resolves to a built-in function, such as
+  `wp.static(wp.tanh)` ([GH-2014](https://github.com/NVIDIA/warp/issues/2014)).
+- Fix an `AttributeError: 'Name' object has no attribute 'ctx'` on Python 3.12 and earlier when a kernel calls a
+  `wp.static()` function inside a `while` or dynamic `for` loop that follows an unrolled `for` loop
+  ([GH-2138](https://github.com/NVIDIA/warp/issues/2138)).
+- Raise an actionable error directing users to `wp.array.numpy()` when NumPy attempts to convert a CUDA `wp.array`,
+  instead of reporting an unrelated indexing error ([GH-1972](https://github.com/NVIDIA/warp/issues/1972)).
+- Correct the bundled NanoVDB license notice to match the vendored headers' Apache-2.0 license and OpenVDB contributor
+  attribution ([GH-2089](https://github.com/NVIDIA/warp/issues/2089)).
+
+### Documentation
+
+- Add a distributed version of the 3-D FDTD Luneburg lens example that uses NCCL (via `nccl4py`) for halo exchange in
+  `warp/examples/distributed/example_fdtd_3d_nccl.py` ([GH-2086](https://github.com/NVIDIA/warp/issues/2086)).
+- Document the concrete types that the `wp.Int`, `wp.Float`, and `wp.Scalar` generic annotations stand for, and how to
+  use them in generic kernels and functions. Also document the device values that the `wp.DeviceLike` annotation
+  accepts ([GH-1854](https://github.com/NVIDIA/warp/issues/1854)).
+- Clarify the behavior, requirements, and examples for tile reductions, scans, sorting, and mapping
+  ([GH-1498](https://github.com/NVIDIA/warp/issues/1498)).
+- Document the conventions and preconditions of the quaternion functions, and correct the descriptions of
+  `wp.quat_rpy()`, `wp.quat_slerp()`, `wp.quat_inverse()`, and `wp.normalize()` for quaternions
+  ([GH-1856](https://github.com/NVIDIA/warp/issues/1856)).
+- Document that `wp.atomic_add()` for `wp.float64` returns zero without updating the target memory when targeting CUDA
+  GPUs with compute capability below 6.0.
+- Clarify Warp's trusted-input policy in `SECURITY.md`. Applications must validate array contents and other in-memory
+  data from untrusted sources before passing them to Warp, while `wp.Volume.load_from_nvdb()` validates serialized
+  NanoVDB data itself. The policy also defines when invalid input is a robustness issue rather than a vulnerability and
+  adds guidance for using Warp with untrusted data.
+
+## [1.18.0] - 2026-10-05
+
+### Added
+
+- Add the `warp.geometry` module for GPU-accelerated geometry processing, with initial support for:
+  - Add `warp.geometry.delaunay_edge_flip()` for parallel, in-place Delaunay edge flipping of 2D triangle meshes and
+    the supporting `warp.geometry.tri_tri_adjacency()` helper. Both support CUDA graph capture; supply `vertex_count`
+    when capturing the adjacency helper ([GH-1797](https://github.com/NVIDIA/warp/issues/1797)).
+  - Add `warp.geometry.sparse_marching_cubes()` to extract isosurfaces from implicit functions without a dense grid.
+    Support gradients through sampled field values while holding cell selection fixed. See the
+    [usage guide](https://nvidia.github.io/warp/latest/user_guide/runtime.html#sparse-marching-cubes)
+    for the workflow and lower-level APIs ([GH-1803](https://github.com/NVIDIA/warp/issues/1803)).
+  - Add `warp.geometry.swept_volume_mesh()` to extract the motion envelope of an animated rigid assembly as a single
+    mesh from sampled poses. The default sign mode requires meshes built with `support_winding_number=True`. See the
+    [example](https://github.com/NVIDIA/warp/blob/main/warp/examples/geometry/example_swept_volume.py)
+    ([GH-1824](https://github.com/NVIDIA/warp/issues/1824)).
+  - Add the `warp.geometry.IsoSurfaceBase` interface for dense isosurface extraction, implemented by
+    `warp.geometry.IsoSurfaceMarchingCubes`
+    ([GH-1614](https://github.com/NVIDIA/warp/issues/1614)).
+- **Experimental**: Add cooperative CPU block execution for explicit `block_dim` values through 1024 with
+  `wp.config.enable_cpu_blocks` for CPU/CUDA block and tile equivalence testing. Execution with `block_dim > 1` can
+  currently be substantially slower than default CPU execution. CPU execution with `block_dim=1` remains the default
+  ([GH-1638](https://github.com/NVIDIA/warp/issues/1638)).
+- Add the `inline` parameter to `@wp.func` to balance function-call overhead against generated code size. `True`
+  replaces calls with the function body to eliminate call overhead; `False` keeps a separate function to limit code
+  duplication; `None` lets the compiler decide. The setting also applies to generated backward functions
+  ([GH-1849](https://github.com/NVIDIA/warp/issues/1849)).
+- Add CUDA APIC save/load support for `warp.sparse.bsr_from_triplets()`, compact and padded
+  `warp.sparse.bsr_set_from_triplets()`, compact `warp.sparse.bsr_assign()` and `warp.sparse.bsr_axpy()`, plus
+  graph-capturable `warp.sparse.bsr_mm()` paths that do not require reading the matrix block count back to the host
+  ([GH-1801](https://github.com/NVIDIA/warp/issues/1801)).
+- Add differentiable assignments and supported augmented assignments to composite components stored in arrays, such as
+  `out[i].x = src[i]`, `out[i][j] += value`, and `matrices[i][r, c] = value`
+  ([GH-1451](https://github.com/NVIDIA/warp/issues/1451)).
+- Add support for allocating `wp.vec4d` volumes with `wp.Volume.allocate()` and `wp.Volume.allocate_by_tiles()`
+  ([GH-1691](https://github.com/NVIDIA/warp/issues/1691)).
+- Expose `wp.Mesh.support_winding_number` to report whether a mesh was built with winding-number support
+  ([GH-1824](https://github.com/NVIDIA/warp/issues/1824)).
+- Support per-thread BVH and mesh queries from external CUDA kernels that use multidimensional thread blocks
+  ([GH-1864](https://github.com/NVIDIA/warp/issues/1864)).
+- Ship `warp.lib` and `warp-clang.lib` in Windows wheels and add `warp_clang.h` so native C++ applications can link to
+  Warp and warp-clang without resolving each entry point manually. Keep the native headers, import libraries, and DLLs
+  on the same Warp release ([GH-1888](https://github.com/NVIDIA/warp/issues/1888)).
+- Enable experimental CUDA source builds on Windows ARM64 with CUDA Toolkit 13.4 or newer. CMake builds also require
+  CMake 4.4 or newer.
+- Add the `WARP_ENABLE_MEMPOOLS_AT_INIT` environment variable. Set it to `0` before importing Warp to disable automatic
+  CUDA memory-pool initialization when another framework manages GPU allocations.
+
+### Removed
+
+- Remove the deprecated `warp.jax_experimental` namespace, its graph-cache default getter and setter, and the legacy
+  custom-call `warp.jax_experimental.jax_kernel()` implementation. Use the top-level Warp JAX APIs instead and pass
+  `graph_cache_max` to `wp.jax_callable()` ([GH-1904](https://github.com/NVIDIA/warp/issues/1904)).
+- Remove the deprecated `warp.config.verbose` and `warp.config.quiet` configuration flags. Use
+  `warp.config.log_level = warp.LOG_DEBUG` or `warp.config.log_level = warp.LOG_WARNING`, respectively
+  ([GH-1905](https://github.com/NVIDIA/warp/issues/1905)).
+- Remove the deprecated `wp.HashGridQueryH` and `wp.HashGridQueryD` runtime aliases. Use `wp.HashGridQuery` instead
+  ([GH-1906](https://github.com/NVIDIA/warp/issues/1906)).
+
+### Deprecated
+
+- Deprecate `wp.MarchingCubes`; import `warp.geometry` explicitly and use `warp.geometry.IsoSurfaceMarchingCubes`
+  instead. The top-level name still works during the deprecation period but warns when accessed. It now resolves to
+  `warp.geometry.IsoSurfaceMarchingCubes` itself rather than to a subclass, so `isinstance()` checks using either name
+  recognize the same instances. The legacy `domain_bounds_lower_corner` and `domain_bounds_upper_corner` constructor
+  arguments and attributes remain supported as deprecated aliases of `lower` and `upper`, respectively.
+- Deprecate the `*_tiled` spellings of the thread-block-parallel query built-ins: `wp.bvh_query_aabb_tiled()`,
+  `wp.bvh_query_ray_tiled()`, `wp.bvh_query_next_tiled()`, `wp.mesh_query_aabb_tiled()`, and
+  `wp.mesh_query_aabb_next_tiled()`. Use the `tile_*` spellings `wp.tile_bvh_query_aabb()`,
+  `wp.tile_bvh_query_ray()`, `wp.tile_bvh_query_next()`, `wp.tile_mesh_query_aabb()`, and
+  `wp.tile_mesh_query_aabb_next()`, which name the cooperative, block-synchronous behavior consistently with the other
+  tile primitives. Query behavior is unchanged and the deprecated spellings keep working; compiling a kernel that calls
+  one now emits a `DeprecationWarning` naming its replacement ([GH-1885](https://github.com/NVIDIA/warp/issues/1885)).
+- Deprecate `warp.geometry.IsoSurfaceMarchingCubes.extract_surface_marching_cubes()`; use
+  `warp.geometry.IsoSurfaceMarchingCubes.extract()` instead
+  ([GH-1614](https://github.com/NVIDIA/warp/issues/1614)).
+
+### Changed
+
+- **Breaking:** Build PyPI and nightly wheels for Linux and Windows with CUDA Toolkit 13.4. Require an NVIDIA
+  R580-series or newer driver and a Turing (`sm_75`) or newer GPU for CUDA acceleration. Keep CUDA 12 wheels available
+  from GitHub Releases with a `+cu12` version suffix ([GH-1955](https://github.com/NVIDIA/warp/issues/1955)).
+- **Breaking:** Reject sampling of `wp.uint32` and `wp.int32` textures by aborting the CPU process or triggering a CUDA
+  kernel trap. These dtypes remain supported for storage, copies, and interop. To reproduce the previous CPU-only
+  behavior, convert the data to `wp.float32` and normalize unsigned values to [0, 1] or signed values to [-1, 1] before
+  creating the texture
+  ([GH-1731](https://github.com/NVIDIA/warp/issues/1731)).
+- **Breaking:** Replace `AssertionError` and `ValueError` with more specific exception types for invalid inputs in JAX
+  FFI, optimizers, DLPack, OpenGL rendering, and `warp.fem.PointBasisSpace`. Update exception handlers accordingly
+  ([GH-1930](https://github.com/NVIDIA/warp/issues/1930)).
+- **Breaking:** Reject non-floating-point `dtype` arguments when constructing a quaternion from constant components.
+  Calls such as `wp.quaternion(1.0, 2.0, 3.0, 4.0, dtype=wp.int32)` previously created unsupported integer quaternions
+  and now fail at compile time. Use `wp.float16`, `wp.float32`, or `wp.float64`. Calls with runtime components already
+  required a floating-point `dtype`.
+- Make `wp.tile_ones()` default to `wp.float32` elements and make `wp.tile_full()` infer its element type from `value`
+  when `dtype` is omitted.
+- Prevent sparse topology operations from eagerly transferring the stored block count to the host. Call
+  `warp.sparse.BsrMatrix.nnz_sync()` when an exact host-side count is needed. The deprecated
+  `warp.sparse.BsrMatrix.copy_nnz_async()` remains available, but its pending transfer can be unsafe with multiple
+  streams or CUDA graph capture ([GH-1792](https://github.com/NVIDIA/warp/issues/1792)).
+- Speed up calls to Warp built-ins from Python ([GH-1983](https://github.com/NVIDIA/warp/issues/1983)).
+- Improve the performance of `wp.tile_matmul()` on CUDA devices. Eligible GEMMs can now use wider aligned shared-memory
+  accesses and specialize on the launch block size. When cuBLASDx rejects an eligible configuration, Warp warns and
+  falls back to the previous behavior ([GH-1938](https://github.com/NVIDIA/warp/issues/1938)).
+- Speed up AABB, ray, sphere, and capsule queries on `wp.Bvh` and AABB and sphere queries on `wp.Mesh`, especially for
+  BVHs built with `leaf_size > 1` and meshes built with `bvh_leaf_size > 1`
+  ([GH-1840](https://github.com/NVIDIA/warp/issues/1840), [GH-1843](https://github.com/NVIDIA/warp/issues/1843)).
+- Write APIC `.wrp` files using format version 16, which stores launch extents as unsigned 32-bit values. Readers accept
+  versions 13 through 16 and reject launch extents with the high bit set when reading older formats because their
+  intended values are ambiguous ([GH-1815](https://github.com/NVIDIA/warp/issues/1815)).
+- Move the isosurface example from `warp/examples/core/example_marching_cubes.py` to
+  `warp/examples/geometry/example_isosurface.py`
+  ([GH-1614](https://github.com/NVIDIA/warp/issues/1614)).
+- Prefix native APIC errors and warnings with `Warp APIC` to make their origin clear.
+
+### Fixed
+
+- Fix floor division for signed integers so `//` and `wp.floordiv()` round toward negative infinity, matching Python and
+  NumPy ([GH-1918](https://github.com/NVIDIA/warp/issues/1918)).
+- Avoid invalid CUDA kernels from NVRTC in CUDA 13.1 and newer by warning and using Warp optimization level 1 when level
+  0 is requested ([GH-1944](https://github.com/NVIDIA/warp/issues/1944)).
+- Fix kernel-level `enable_backward=True` failing to enable gradients through called `@wp.func` functions when backward
+  code generation is disabled at module scope ([GH-1861](https://github.com/NVIDIA/warp/issues/1861)).
+- Fix CUDA kernel symbol lookup errors when querying occupancy or switching block sizes for kernels with deferred
+  `wp.static()` expressions in helpers ([GH-1934](https://github.com/NVIDIA/warp/issues/1934)).
+- Fix Clang CUDA compilation failures in kernels that use array slicing
+  ([GH-1936](https://github.com/NVIDIA/warp/issues/1936)).
+- Fix building Warp from source paths containing spaces on Linux and macOS
+  ([GH-1925](https://github.com/NVIDIA/warp/issues/1925)).
+- Reject launches with a nonzero thread count when any extent represented by `wp.tid()` exceeds $2^{31}$, preventing
+  signed 32-bit thread coordinates from overflowing. Extents of exactly $2^{31}$ remain supported
+  ([GH-1815](https://github.com/NVIDIA/warp/issues/1815)).
+- Fix Python-scope calls to built-ins with multiple calling forms, including single-argument `wp.min()` and `wp.max()`
+  vector reductions and calls using overload-specific keyword arguments or default values
+  ([GH-1830](https://github.com/NVIDIA/warp/issues/1830)).
+- Fix `wp.quat_identity()` and `wp.transform_identity()` ignoring `dtype` when called from Python:
+  `wp.quat_identity(dtype=wp.float64)` handed back a single-precision quaternion. A non-floating-point `dtype` is now
+  rejected instead of ignored ([GH-1839](https://github.com/NVIDIA/warp/issues/1839)).
+- Fix built-in type stubs that caused static type checkers to reject valid `dtype` arguments or report incorrect return
+  types. Also fix type checking of omitted default arguments and Python literals passed to compatible Warp scalar
+  parameters ([GH-1729](https://github.com/NVIDIA/warp/issues/1729)).
+- Fix `wp.tile_arange()` dropping the final element when the range is not an exact multiple of the step. The element
+  count is now the ceiling of the span divided by the step, so `wp.tile_arange(0, 10, 3)` yields four elements instead
+  of three, and a range shorter than its step, such as `wp.tile_arange(0.3)`, yields one element instead of an empty
+  tile that failed to compile on CUDA ([GH-1774](https://github.com/NVIDIA/warp/issues/1774)).
+- Reject invalid `wp.tile_arange()` calls with clear errors, including non-constant arguments, an output type that is
+  not a numeric scalar, values that cannot be represented by the output type, a zero step, and empty or inverted ranges.
+- Reject invalid `wp.tile_randi()` and `wp.tile_randf()` ranges during code generation, including integer bounds outside
+  `wp.int32` and floating-point bounds that coincide at `wp.float32` precision.
+- Reject out-of-range axes passed to `wp.tile_squeeze()` while preserving valid negative axes
+  ([GH-1848](https://github.com/NVIDIA/warp/issues/1848)).
+- Fix `(scale * A) + B` and `(scale * A) - B` on BSR matrices applying the scale to `B` instead of `A`. Only the form
+  with the scaled expression on the left was affected; `B + (scale * A)` and `A += scale * B` were already correct
+  ([GH-1910](https://github.com/NVIDIA/warp/issues/1910)).
+- Fix FEM partitions and restrictions using stale node data after they are rebuilt
+  ([GH-1852](https://github.com/NVIDIA/warp/issues/1852)).
+- Fix incorrect FEM values when implicit fields, hexahedral meshes, or point-basis spaces with different evaluation
+  functions or options are used in the same program ([GH-1866](https://github.com/NVIDIA/warp/issues/1866)).
+- Fix `warp.fem.integrate()` raising `IndexError` for a flat scalar output array with a vector-valued test field, and
+  reject a two-dimensional scalar output whose last dimension does not match the node degrees of freedom instead of
+  writing past the end of each row ([GH-1912](https://github.com/NVIDIA/warp/issues/1912)).
+- Fix `warp/examples/fem/example_elastic_shape_optimization.py` on CPU so its vertices and loss change during
+  optimization ([GH-1832](https://github.com/NVIDIA/warp/issues/1832)).
+- Reject out-of-range vertex indices when constructing FEM meshes or rendering OpenGL meshes
+  ([GH-1873](https://github.com/NVIDIA/warp/issues/1873), [GH-1899](https://github.com/NVIDIA/warp/issues/1899)).
+- Fix incorrect base-level vector texture samples in functions that mix texture samples with different component counts
+  on CUDA architectures through `sm_89`
+  ([GH-1920](https://github.com/NVIDIA/warp/issues/1920)).
+- Accept custom vector types equivalent to supported voxel types in `wp.volume_sample_index()` and
+  `wp.volume_sample_grad_index()`, and fix `wp.volume_sample_grad()` and `wp.volume_sample_grad_index()` failing to
+  compile for `wp.vec4f` and `wp.vec4d` volume data ([GH-1691](https://github.com/NVIDIA/warp/issues/1691)).
+- Reject malformed NanoVDB volumes with invalid names, blind metadata, feature data ranges, tree topology, or
+  node references
+  ([GH-1887](https://github.com/NVIDIA/warp/issues/1887), [GH-1895](https://github.com/NVIDIA/warp/issues/1895)).
+- Reject dense scalar fields with fewer than two nodes on any axis in `warp.geometry.IsoSurfaceMarchingCubes`. Such a
+  field spans no cells and previously failed inside extraction with an opaque indexing error instead of a clear
+  `ValueError` ([GH-1614](https://github.com/NVIDIA/warp/issues/1614)).
+- Handle negative axes consistently in `wp.utils.array_sum()` and `wp.utils.array_inner()`
+  ([GH-1893](https://github.com/NVIDIA/warp/issues/1893)).
+- Make `wp.utils.array_inner()` reject input arrays with different shapes using `ValueError` instead of accepting
+  equal-size inputs or allowing mismatched arrays into axis-reduction logic
+  ([GH-1903](https://github.com/NVIDIA/warp/issues/1903)).
+- Make `wp.utils.array_scan()` raise a `RuntimeError` with the CUDA error when a device scan fails, instead of returning
+  with unwritten or partially written output ([GH-1894](https://github.com/NVIDIA/warp/issues/1894)).
+- Prevent invalid segmented-sort offsets from accessing memory outside the key and value buffers
+  ([GH-1870](https://github.com/NVIDIA/warp/issues/1870)).
+- Prevent `wp.utils.graph_coloring_balance()` from looping indefinitely, add the `max_iterations` parameter to bound
+  node recolorings, and warn when the iteration limit stops balancing
+  ([GH-1964](https://github.com/NVIDIA/warp/issues/1964)).
+- Reject graph-coloring edges with endpoint indices outside the node range instead of allowing out-of-bounds native
+  memory access, and report the invalid endpoints and valid range in the resulting Python exception
+  ([GH-1868](https://github.com/NVIDIA/warp/issues/1868)).
+- Preserve PyTorch storage bounds and aliasing when serializing APIC graphs that use tensor views
+  ([GH-1908](https://github.com/NVIDIA/warp/issues/1908)).
+- Reject `.wrp` capture files containing repeated-pattern memory fills whose byte spans overflow during validation
+  ([GH-1883](https://github.com/NVIDIA/warp/issues/1883)).
+- Preserve JAX varying-manual-axis metadata across Warp FFI calls so they compose with `jax.shard_map` and control-flow
+  transformations such as `jax.lax.scan` ([GH-1851](https://github.com/NVIDIA/warp/issues/1851)).
+- Allow zero-sized CPU arrays to convert through `__array_interface__` when using NumPy versions before 2.4
+  ([GH-1898](https://github.com/NVIDIA/warp/issues/1898)).
+
+### Documentation
+
+- Add a double-precision Warp FEM cantilever topology optimization example with a Solid Isotropic Material with
+  Penalization (SIMP) density filter, automatic-differentiation sensitivities, NLopt MMA optimization,
+  conjugate-gradient elasticity solves, automatic CUDA graph use, and live physical-density visualization
+  ([GH-1922](https://github.com/NVIDIA/warp/issues/1922)).
+- Add a differentiable fluid checkpointing example with a custom Jacobi backward pass that reduces pressure-solve
+  memory, and improve checkpoint segment sizing, memory reporting, and projection consistency in both fluid examples
+  ([GH-1963](https://github.com/NVIDIA/warp/issues/1963)).
+- Render module Warp functions in the `warp.geometry`, `warp.sparse`, and `warp.fem` API references with signatures,
+  capability tags, and source links instead of placeholder text, and group the functions into Python and kernel APIs.
+- Include default argument values in the generated signatures of built-in functions in the language reference, and drop
+  the docstring prose that only restated them ([GH-1729](https://github.com/NVIDIA/warp/issues/1729)).
+- Document the factorization conventions, numerical behavior, autodiff constraints, and practical usage of `wp.svd2()`,
+  `wp.svd3()`, and `wp.qr3()`. Clarify singularity, accuracy, and autodiff behavior for `wp.inverse()` and
+  `wp.inverse_approx()` ([GH-1857](https://github.com/NVIDIA/warp/issues/1857)).
+- Clarify the symmetry requirement, eigenpair convention, numerical behavior, and autodiff limitations of `wp.eig3()`
+  ([GH-1857](https://github.com/NVIDIA/warp/issues/1857)).
+- Drop the incorrect CUDA-only restriction from `wp.Volume.allocate()` and `wp.Volume.load_from_numpy()`, which work on
+  CPU devices too, and correct the list of value types their `bg_value` argument accepts.
+- Record explicit true or false values for each built-in's Kernel, Python and Differentiable properties in the reference
+  documentation for screen readers and documentation tools. Hide false values visually to preserve the page appearance
+  ([GH-1853](https://github.com/NVIDIA/warp/issues/1853)).
+- Document experimental Windows on Arm CUDA source builds with CUDA Toolkit 13.4 or newer and their current limitations.
+- Correct the documented argument names for `ExplicitGeometryPartition.rebuild()`, `fem.make_trial()`,
+  `fem.make_collocated_function_space()`, and `UsdRenderer.render_line_list()`, which listed parameters that those
+  functions do not accept.
+- Correct the generated function reference for `wp.transform_compose()` and `wp.transform_decompose()` so it no longer
+  shows `None` as the return type when a return annotation cannot be inferred from the declaration.
+
+## [1.17.0] - 2026-08-31
+
+### Added
+
+- Add `wp.bvh_query_sphere()` and `wp.bvh_query_capsule()` for Minkowski-offset broad-phase queries over BVH bounds.
+  Sphere queries use exact sphere-AABB overlap tests, while capsule queries are conservative and may return extra
+  candidates near bounding-box corners. Add `wp.mesh_query_sphere()` for finding mesh triangles that intersect a sphere
+  and `wp.mesh_get_bvh()` for querying a mesh's BVH directly
+  ([GH-1741](https://github.com/NVIDIA/warp/issues/1741)).
+- **Experimental**: Add APIs for compiling Warp modules for external C++ and CUDA consumers: `wp.ModuleBuildOptions`,
+  the `extra_build_options` module option, `wp.build_experimental.add_builtin()`,
+  `wp.build_experimental.add_native_type()`, external kernel entry-point ABIs, and AOT artifact paths. These APIs may
+  change without deprecation in a future release ([GH-1575](https://github.com/NVIDIA/warp/issues/1575)).
+- Add the `cuda_max_registers` and `enable_cuda_smem_spilling` parameters to `@wp.kernel` to control CUDA register
+  allocation and shared-memory spilling. `cuda_max_registers` takes effect in builds using CUDA Toolkit 12.4 or later.
+  `enable_cuda_smem_spilling` takes effect in builds using CUDA Toolkit 13.0 or later. LLVM CUDA compilation ignores
+  both parameters ([GH-1671](https://github.com/NVIDIA/warp/issues/1671)).
+- Support chained row indexing on matrix-dtype tiles, such as `tile[i, j, k][r]`, including reads, writes,
+  negative row indices, and adjoints ([GH-1028](https://github.com/NVIDIA/warp/issues/1028)).
+- Add `@wp.kernel(name=...)` to assign a custom name that Warp uses for kernel registration and as the base of generated
+  native entry-point names ([GH-1561](https://github.com/NVIDIA/warp/issues/1561)).
+- Add `wp.get_cuda_kernel_properties()` to inspect a CUDA kernel variant's per-thread register count
+  and local-memory use. Warp compiles the requested variant if necessary but does not launch it, and returns the
+  properties as a dictionary ([GH-1805](https://github.com/NVIDIA/warp/issues/1805)).
+- Add the optional `restart` parameter to `warp.optim.linear.cg()` and `warp.optim.linear.cr()` to periodically
+  recompute the true residual and reset the search direction, limiting drift
+  from finite-precision arithmetic ([GH-1708](https://github.com/NVIDIA/warp/issues/1708)).
+- Add native Windows ARM64 support for building Warp from source and running CPU kernels. CUDA is not yet supported on
+  Windows ARM64 ([GH-1755](https://github.com/NVIDIA/warp/issues/1755)).
+
+### Removed
+
+- Remove the previously deprecated implicit conversion of Python and Warp numeric scalars to vector, matrix, quaternion,
+  and transform kernel parameters and struct fields. Construct the expected composite value explicitly instead,
+  e.g. `wp.mat22(123)` ([GH-1721](https://github.com/NVIDIA/warp/issues/1721)).
+- Remove the deprecated `wp.Texture.copy_from_array()` and `wp.Texture.copy_to_array()` aliases; use
+  `wp.Texture.copy_from()` and `wp.Texture.copy_to()` instead ([GH-1722](https://github.com/NVIDIA/warp/issues/1722)).
+- Remove `wp.spatial_jacobian()` and `wp.spatial_mass()`. Although they were listed as built-ins, they were never
+  callable from kernels or Python ([GH-1768](https://github.com/NVIDIA/warp/issues/1768)).
+
+### Deprecated
+
+- Deprecate implicitly converting either NumPy numeric scalars or Boolean values from Python, NumPy, and Warp to vector,
+  matrix, quaternion, and transform kernel parameters and struct fields. Construct the expected composite value
+  explicitly instead, e.g. `wp.mat22(np.float32(123))` ([GH-1721](https://github.com/NVIDIA/warp/issues/1721)).
+
+### Changed
+
+- Upgrade Warp's embedded Clang/LLVM libraries to version 22.1.8 on all platforms.
+- Add `wp.MeshQuery` as the common base type for AABB and sphere mesh queries while keeping `wp.MeshQueryAABB` as the
+  concrete AABB query type. Allow kernels to select query kinds at runtime, pass the resulting `wp.BvhQuery` or
+  `wp.MeshQuery` values through functions, and iterate them. Make `wp.mesh_query_next()` the canonical iterator for AABB
+  and sphere mesh queries; `wp.mesh_query_aabb_next()` remains as an alias
+  ([GH-1741](https://github.com/NVIDIA/warp/issues/1741)).
+- Speed up constructing transforms in Python, especially `wp.transform()` with no arguments and copies of
+  an existing transform of the same type ([GH-1742](https://github.com/NVIDIA/warp/issues/1742)).
+- Switch downloads of Warp's prebuilt Clang/LLVM SDK for source builds from an NVIDIA package server to GitHub
+  Releases, and verify each archive against a pinned checksum.
+- Include the file and line number of the `wp.copy()` or `wp.array.assign()` call in array-overwrite warnings
+  when `wp.config.verify_autograd_array_access` is enabled ([GH-1727](https://github.com/NVIDIA/warp/issues/1727)).
+
+### Fixed
+
+- Fix silently incorrect gradients when the source of a tape-recorded `wp.copy()`, `wp.clone()`, or
+  `wp.array.assign()` is read again later in the forward pass. For non-overlapping same-device arrays and contiguous
+  CPU-CUDA copies with matching numeric dtypes, gradients now accumulate into the source without propagating to
+  overwritten destination values. Unsupported copy patterns now emit a warning
+  ([GH-1728](https://github.com/NVIDIA/warp/issues/1728)).
+- Fix false-positive array-overwrite warnings from `wp.config.verify_autograd_array_access` when reusing arrays
+  after `wp.Tape.backward()` or `wp.Tape.reset()` ([GH-1727](https://github.com/NVIDIA/warp/issues/1727)).
+- Fix several CUDA graph-capture issues in `wp.utils.radix_sort_pairs()` and `wp.utils.segmented_sort_pairs()`:
+  scratch-buffer growth during capture could corrupt the CUDA context or prevent graph instantiation; growth after
+  capture could invalidate previously captured graphs; concurrently launched graphs could race over shared scratch
+  storage; and sorts in conditional body graphs or on devices without memory pool support could fail or invalidate
+  capture ([GH-1373](https://github.com/NVIDIA/warp/issues/1373)).
+- Reduce CPU memory use in multithreaded applications, especially on Windows, by allocating radix-sort scratch space
+  only on threads that use CPU sorting ([GH-1820](https://github.com/NVIDIA/warp/issues/1820)).
+- Fix storage underallocation in `wp.empty()` and `wp.zeros()` for custom-strided layouts with gaps. Newly allocated
+  arrays now reject negative strides and stride counts that do not
+  match the number of dimensions ([GH-1703](https://github.com/NVIDIA/warp/issues/1703)).
+- Reject zero-step slicing of Warp arrays at Python scope, during kernel code generation, and at kernel runtime.
+  Previously, a zero step could raise an internal `AssertionError`
+  or produce incorrect results ([GH-1684](https://github.com/NVIDIA/warp/issues/1684)).
+- Fix incorrect gradients from ternary expressions whose branches read array elements, such as
+  `arr[i] / term[i] if flag else arr[i]` ([GH-1736](https://github.com/NVIDIA/warp/issues/1736)).
+- Fix incorrect gradient propagation to values overwritten by scalar assignments to matrix-dtype tiles.
+- Fix incorrect `wp.Texture2D` and `wp.Texture3D` sampling from optimized CUDA 12 CUBIN modules when texture handles
+  vary across lanes on Hopper and newer GPUs ([GH-1811](https://github.com/NVIDIA/warp/issues/1811)).
+- Prevent `wp.jax_kernel()` and `wp.jax_callable()` from reusing cached JAX FFI wrappers when calls use different
+  `in_out_argnames` values or, for `wp.jax_callable()`, different `stage_in_argnames` or `stage_out_argnames` values
+  ([GH-1215](https://github.com/NVIDIA/warp/issues/1215)).
+- Fix `wp.transform(...)` at Python scope silently returning an all-zero transform for unsupported arguments. Scalar
+  inputs now fill all seven components, invalid inputs raise `TypeError`, and keyword arguments passed alongside all
+  seven positional components are no longer ignored ([GH-1742](https://github.com/NVIDIA/warp/issues/1742)).
+- Fix scalar construction with `wp.transform(value)` inside kernels. It now fills all seven components with `value`
+  instead of failing during compilation ([GH-1814](https://github.com/NVIDIA/warp/issues/1814)).
+- Fix same-dtype transform copy construction inside kernels, such as `wp.transform(other)`. Cross-dtype copies remain
+  unsupported and now report a clear error ([GH-1814](https://github.com/NVIDIA/warp/issues/1814)).
+- Improve dot-product accuracy in CUDA batched iterative solvers by using segmented tree reductions to limit
+  floating-point accumulation error as subproblem size grows. This improvement applies automatically. Add the optional
+  `max_batch_length` argument to `warp.optim.linear.LinearOperator` and `warp.optim.linear.aslinearoperator()` to skip
+  redundant reduction levels when the maximum number of scalar degrees of freedom in any subproblem is known
+  ([GH-1700](https://github.com/NVIDIA/warp/issues/1700)).
+- Fix the device-side iteration-count array returned by `warp.optim.linear.gmres()` and restart-enabled
+  `warp.optim.linear.cg()` and `warp.optim.linear.cr()` when `check_every=0` and a CUDA graph-captured cycle performs
+  multiple iterations. The array now reports the actual number of
+  completed solver iterations ([GH-1707](https://github.com/NVIDIA/warp/issues/1707)).
+- Prevent reusable solver states from allocating device memory on every solve. States returned by
+  `warp.optim.linear.cg()`, `warp.optim.linear.cr()`, `warp.optim.linear.bicgstab()`, and
+  `warp.optim.linear.gmres()` with `run=False` now allocate the required memory once when created, allowing repeated
+  solves during CUDA graph capture.
+- Fix `warp.sparse.bsr_compress(..., topology="compact")` on CUDA treating unused trailing storage as active blocks,
+  which could incorrectly append those blocks
+  to the matrix's last row ([GH-1769](https://github.com/NVIDIA/warp/issues/1769)).
+- Fix intermittent missing-kernel failures and cold-start hangs on the CPU after several modules are loaded
+  concurrently using the `max_workers` option of `wp.force_load()`
+  or `wp.load_module()` ([GH-1705](https://github.com/NVIDIA/warp/issues/1705)).
+- Propagate module compilation and loading failures from parallel `wp.force_load()` and `wp.load_module()` calls
+  instead of returning successfully ([GH-1749](https://github.com/NVIDIA/warp/issues/1749)).
+- Prevent Warp builds that share a kernel cache from reusing CPU kernels
+  compiled with a different LLVM version ([GH-1759](https://github.com/NVIDIA/warp/issues/1759)).
+- Limit the symbols exported by macOS `libwarp-clang.dylib` to Warp's native API
+  and required JIT-debugger symbols ([GH-1758](https://github.com/NVIDIA/warp/issues/1758)).
+- Fix `wp.load_aot_module()` failing to find ahead-of-time binaries when the module already had `strip_hash=True`
+  and the load call omitted `strip_hash`. Omitting the argument now preserves the existing module setting
+  instead of resetting it to `False` ([GH-1730](https://github.com/NVIDIA/warp/issues/1730)).
+- Fix kernels using lambdas or other Python callables with `wp.map()` or `wp.utils.create_warp_function()` being
+  recompiled in every new process. Generated callable identities are now stable across processes, allowing persistent
+  kernel cache reuse and preventing redundant cache entries ([GH-1696](https://github.com/NVIDIA/warp/issues/1696)).
+- Improve persistent CUDA compilation-cache reuse across processes when kernels are
+  discovered in different orders ([GH-1738](https://github.com/NVIDIA/warp/issues/1738)).
+- Fix kernel build failures being reported only once; later launches
+  now report the same error ([GH-1713](https://github.com/NVIDIA/warp/issues/1713)).
+- Fix `wp.Tape.backward()` failing with CUDA error 719 for tile kernels in debug mode when the same module also
+  contained `wp.float16` or `wp.bfloat16` vector or matrix code, even if that code
+  was never launched ([GH-1809](https://github.com/NVIDIA/warp/issues/1809)).
+- Fix `wp.autograd.gradcheck()` and `wp.autograd.jacobian_fd()` producing incorrect results for Python functions
+  that mutate array inputs, and prevent `wp.autograd.jacobian()` from leaving those inputs modified. All three
+  functions now accept `restore_inputs`, which defaults to `True` and restores top-level Warp array inputs before each
+  evaluation and before returning ([GH-1726](https://github.com/NVIDIA/warp/issues/1726)).
+- Fix autograd utilities mishandling `enable_backward=False`: `warp.autograd.jacobian()` now rejects kernels disabled
+  at either module or kernel scope, `warp.autograd.gradcheck_tape()` skips them, and `warp.autograd.jacobian_fd()`
+  works with backward-disabled kernels because it uses only
+  forward launches ([GH-1718](https://github.com/NVIDIA/warp/issues/1718)).
+- Fix kernel compilation failures in `wp.autograd.gradcheck()`, `wp.autograd.jacobian_fd()`, and
+  `wp.autograd.gradcheck_tape()` when input and output arrays use different floating-point precisions, such as
+  `wp.float32` inputs with a `wp.float64` output ([GH-1726](https://github.com/NVIDIA/warp/issues/1726)).
+- Allow `wp.fabricarray` and `wp.indexedfabricarray` values
+  to be used as fields in `@wp.struct` types ([GH-1818](https://github.com/NVIDIA/warp/issues/1818)).
+- Raise a `TypeError` when a Warp array assigned to an `@wp.struct` field does not match the dimensionality
+  declared by the field's annotation. This applies to regular, indexed, Fabric, and indexed Fabric arrays.
+- Reject one-dimensional launch extents greater than `2**31` when a kernel uses scalar `wp.tid()`,
+  preventing the signed 32-bit thread index from wrapping. The validation applies to `wp.launch()`,
+  `wp.Launch.set_dim()`, recorded launches, and JAX integration ([GH-1799](https://github.com/NVIDIA/warp/issues/1799)).
+- Improve CUDA shared-memory overflow errors for tile kernels launched with `wp.launch_tiled()`. Errors now report the
+  kernel's usable dynamic shared-memory budget and the relevant `block_dim`, and appear on every failed launch instead
+  of degrading to a generic CUDA error after the first attempt ([GH-1701](https://github.com/NVIDIA/warp/issues/1701)).
+- Fix `wp.capture_begin(..., apic=False)` causing some host applications to retain caller frames
+  and large caller-owned objects after the first CUDA graph capture. Warp now loads its API Capture (APIC)
+  implementation for CUDA captures only when `apic=True` ([GH-1829](https://github.com/NVIDIA/warp/issues/1829)).
+
+### Documentation
+
+- Add a guide to reducing compilation and startup time, covering measurement, cache reuse, module organization,
+  parallel and ahead-of-time compilation, and development-time tradeoffs
+  ([GH-1499](https://github.com/NVIDIA/warp/issues/1499)).
+- Document safe `wp.Tape` integration in custom `torch.autograd.Function` implementations,
+  including zero-copy tensor aliasing, external gradient-buffer ownership, repeated backward calls, `gradcheck`,
+  and CUDA stream handling ([GH-1737](https://github.com/NVIDIA/warp/issues/1737)).
+- Correct the differentiability guide's workaround for dynamic loops in `@wp.func`. Return loop accumulators
+  to the calling kernel, and perform operations whose derivatives depend on their final values there,
+  to avoid incorrect gradients ([GH-1754](https://github.com/NVIDIA/warp/issues/1754)).
+- Document how `wp.config.launch_array_access_mode` controls cross-device Warp array validation for kernel launches.
+  Explain why the default `RELAXED` mode can allow inaccessible arrays to crash a kernel, what `CHECKED` can verify, and
+  which valid cross-device accesses `STRICT` rejects ([GH-1693](https://github.com/NVIDIA/warp/issues/1693)).
+- Document how Warp calculates the shared-memory requirement of tile kernels and how to restructure a kernel that
+  exceeds the device limit. Cover owning versus non-owning tiles, loop unrolling, backward generation, static per-block
+  reservations, and `block_dim`, and correct the
+  documented overflow error ([GH-1699](https://github.com/NVIDIA/warp/issues/1699)).
+- Add `warp/examples/core/example_fdtd_3d.py`, a 3-D finite-difference time-domain (FDTD) simulation of a Luneburg lens
+  that collimates waves from a point source ([GH-1772](https://github.com/NVIDIA/warp/issues/1772)).
+- Correct the API Capture (APIC) documentation: `wp.capture_if()` and `wp.capture_while()` require
+  Python callback bodies for CPU capture and CUDA capture with `apic=True`; `wp.Graph.get_param_ptr()` returns
+  a host address for CPU graphs; and `.wrp` files store an APIC operation stream rather than
+  a prebuilt CUDA graph ([GH-1639](https://github.com/NVIDIA/warp/issues/1639)).
+- Restore missing `Python` badges to built-in overloads that can be called from Python scope while leaving
+  kernel-only overloads unmarked ([GH-1825](https://github.com/NVIDIA/warp/issues/1825)).
+
 ## [1.16.0] - 2026-08-03
 
 ### Added
@@ -1002,7 +2062,7 @@
 ### Changed
 
 - Extend `wp.tile_map()` to support user-defined functions with up to 8 input tiles, beyond the previous unary and binary
-  operations ([GH-1077](https://github.com/NVIDIA/warp/pull/1077)).
+  operations ([GH-1077](https://github.com/NVIDIA/warp/issues/1077)).
 - Improve `wp.map()` performance by caching kernels for repeated calls with the same function and similar input arguments
   ([GH-1108](https://github.com/NVIDIA/warp/issues/1108)).
 - Support converting between vector, matrix, and scalar types in `array.view()`
@@ -1122,7 +2182,7 @@
 
 - Remove `warp.sim` module and related examples. This module has been superseded by the Newton library, a separate
   package with a new API. For migration guidance, see the
-  [Newton migration guide](https://newton-physics.github.io/newton/migration.html) and the original GitHub announcement
+  [Newton migration guide](https://newton-physics.github.io/newton/latest/migration.html) and the original GitHub announcement
   ([GH-735](https://github.com/NVIDIA/warp/discussions/735)).
 - Remove support for passing lists, tuples, and other non-Warp array arguments when calling built-ins at the Python
   scope (deprecated since v0.11.0). Use explicit type constructors instead (e.g., `wp.normalize([1.0, 2.0, 3.0])`
@@ -1431,7 +2491,7 @@
 
 - Deprecate the `warp.sim` module (planned for removal in v1.10). It will be superseded by the upcoming Newton library,
   a separate package with a new API. Migrating will require code changes; a future guide will be provided
-  ([current draft](https://newton-physics.github.io/newton/migration.html)). See the GitHub announcement for details
+  ([current draft](https://newton-physics.github.io/newton/latest/migration.html)). See the GitHub announcement for details
   ([GH-735](https://github.com/NVIDIA/warp/discussions/735)).
 - Deprecate the `wp.matrix(pos, quat, scale)` built-in function. Use `wp.transform_compose()` instead
   ([GH-576](https://github.com/NVIDIA/warp/issues/576)).
@@ -1576,7 +2636,7 @@
 ### Added
 
 - Support JAX foreign function interface (FFI)
-  ([docs](https://nvidia.github.io/warp/stable/user_guide/interoperability/jax.html#generic-ffi-callbacks),
+  ([docs](https://nvidia.github.io/warp/v1.13/user_guide/interoperability_jax.html#generic-ffi-callbacks),
   [GH-511](https://github.com/NVIDIA/warp/issues/511)).
 - Support Python/SASS correlation in Nsight Compute reports by emitting `#line` directives in CUDA-C code.
   This setting is controlled by `wp.config.line_directives` and is `True` by default.
@@ -1723,7 +2783,7 @@
 - Add an implicit tile synchronization whenever a shared memory tile's data is reinitialized (e.g. in dynamic loops).
   This could result in lower performance.
 - `wp.Bvh` constructor now supports various construction algorithms via the `constructor` argument, including
-  `"sah"` (Surface Area Heuristics), `"median"`, and `"lbvh"` ([docs](https://nvidia.github.io/warp/stable/api_reference/_generated/warp.Bvh.html#warp.Bvh.__init__))
+  `"sah"` (Surface Area Heuristics), `"median"`, and `"lbvh"` ([docs](https://nvidia.github.io/warp/stable/api_reference/_generated/warp.Bvh.html#warp.Bvh))
 - Improve the query efficiency of `wp.Bvh` and `wp.Mesh`.
 - Improve memory consumption, compilation and runtime performance when using in-place vector/matrix assignments in
   kernels that have `enable_backward` set to `False` ([GH-332](https://github.com/NVIDIA/warp/issues/332)).
@@ -1921,7 +2981,7 @@
 - Fix a bug in which Python docstrings would be created as local function variables in generated code.
 - Fix a bug with autograd array access validation in functions from different modules.
 - Fix a rare crash during error reporting on some systems due to glibc mismatches.
-- Handle `--num_tiles 1` in `example_render_opengl.py` ([GH-306](https://github.com/NVIDIA/warp/issues/306)).
+- Handle `--num_tiles 1` in `example_render_opengl.py` ([GH-306](https://github.com/NVIDIA/warp/pull/306)).
 - Fix the computation of body contact forces in `FeatherstoneIntegrator` when bodies and particles collide.
 - Fix bug in `FeatherstoneIntegrator` where `eval_rigid_jacobian` could give incorrect results or reach an infinite
   loop when the body and joint indices were not in the same order. Added `Model.joint_ancestor` to fix the indexing
@@ -1946,7 +3006,7 @@
 
 - Bug fixes
   - Fix an aliasing issue with zero-copy array initialization from NumPy introduced in Warp 1.3.0.
-  - Fix `wp.Volume.load_from_numpy()` behavior when `bg_value` is a sequence of values ([GH-312](https://github.com/NVIDIA/warp/pull/312)).
+  - Fix `wp.Volume.load_from_numpy()` behavior when `bg_value` is a sequence of values ([GH-312](https://github.com/NVIDIA/warp/issues/312)).
 
 ## [1.3.2] - 2024-08-30
 
@@ -2377,7 +3437,7 @@
 - Fix for incorrect lower-case when setting USD stage "up_axis" in examples
 - Fix for incompatible gradient types when wrapping PyTorch tensor as a vector or matrix type
 - Fix for adding open edges when building cloth constraints from meshes in `wp.sim.ModelBuilder.add_cloth_mesh()`
-- Add support for `wp.fabricarray` to directly access Fabric data from Warp kernels, see <https://docs.omniverse.nvidia.com/kit/docs/usdrt/latest/docs/usdrt_prim_selection.html> for examples
+- Add support for `wp.fabricarray` to directly access Fabric data from Warp kernels, see <https://docs.omniverse.nvidia.com/kit/docs/usdrt.scenegraph/latest/usdrt_prim_selection.html> for examples
 - Add support for user defined gradient functions, see `@wp.func_replay`, and `@wp.func_grad` decorators
 - Add support for more OG attribute types in `omni.warp.from_omni_graph()`
 - Add support for creating NanoVDB `wp.Volume` objects from dense NumPy arrays
@@ -3011,7 +4071,12 @@
 
 - Initial publish for alpha testing
 
-[Unreleased]: https://github.com/NVIDIA/warp/compare/v1.16.0...HEAD
+[Unreleased]: https://github.com/NVIDIA/warp/compare/v1.20.1...HEAD
+[1.20.1]: https://github.com/NVIDIA/warp/releases/tag/v1.20.1
+[1.20.0]: https://github.com/NVIDIA/warp/releases/tag/v1.20.0
+[1.19.0]: https://github.com/NVIDIA/warp/releases/tag/v1.19.0
+[1.18.0]: https://github.com/NVIDIA/warp/releases/tag/v1.18.0
+[1.17.0]: https://github.com/NVIDIA/warp/releases/tag/v1.17.0
 [1.16.0]: https://github.com/NVIDIA/warp/releases/tag/v1.16.0
 [1.15.0]: https://github.com/NVIDIA/warp/releases/tag/v1.15.0
 [1.14.0]: https://github.com/NVIDIA/warp/releases/tag/v1.14.0

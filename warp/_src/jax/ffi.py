@@ -9,17 +9,21 @@ import inspect
 import operator
 import threading
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from enum import IntEnum
+from typing import Any
 
 import warp as wp
-from warp._src.codegen import _SCALAR_TID_MAX_EXTENT, get_full_arg_spec, make_full_qualified_name
+from warp._src.codegen import _TID_MAX_EXTENT, get_full_arg_spec, make_full_qualified_name
 from warp._src.context import (
     CudaMemcpyKind,
     _build_kernel_launch_bounds,
     _raise_cuda_launch_error,
+    _resolve_launch_block_dim,
+    _ResolvedBlockDim,
     _validate_cluster_launch,
     invoke,
+    invoke_cpu_blocks,
 )
 from warp._src.jax import get_jax_device
 from warp._src.logger import log_warning
@@ -37,7 +41,6 @@ from .xla_ffi import *
 _FFI_KERNEL_REGISTRY: dict[tuple, FfiKernel] = {}
 _FFI_DIFF_KERNEL_REGISTRY: dict[tuple, Callable] = {}
 _FFI_CALLABLE_REGISTRY: dict[tuple, FfiCallable] = {}
-_FFI_CALLBACK_REGISTRY: dict[str, ctypes.CFUNCTYPE] = {}
 _FFI_REGISTRY_LOCK = threading.Lock()
 
 # Lock when XLA invokes callbacks from multiple threads.
@@ -61,10 +64,8 @@ def check_jax_version():
     if jax.__version_info__ < (0, 5, 0):
         msg = (
             "This version of jax_kernel() requires JAX version 0.5.0 or higher, "
-            f"but installed JAX version is {jax.__version_info__}."
+            f"but installed JAX version is {jax.__version_info__}. Upgrade JAX to version 0.5.0 or newer."
         )
-        if jax.__version_info__ >= (0, 4, 25):
-            msg += " Please use warp.jax_experimental.custom_call.jax_kernel instead."
         raise RuntimeError(msg)
 
 
@@ -175,10 +176,7 @@ ModulePreloadMode = JaxModulePreloadMode
 
 def _get_ffi_block_dim(device, block_dim=None):
     """Resolve the FFI block dimension for ``device``."""
-    if device.is_cpu:
-        # Remove this override if CPU launches gain configurable block dimensions.
-        return 1
-    return 256 if block_dim is None else block_dim
+    return _resolve_launch_block_dim(device, block_dim)
 
 
 def _load_ffi_module(module, device, block_dim=None):
@@ -196,8 +194,8 @@ def _validate_ffi_kernel_launch_bounds(dim, kernel, block_dim=None) -> None:
     kernel.module.get_module_hash(cuda_block_dim)
     _build_kernel_launch_bounds(dim, kernel, cuda_block_dim)
 
-    leading_extent = dim[0] if dim else 1
-    if leading_extent > _SCALAR_TID_MAX_EXTENT and cuda_block_dim != 1:
+    tid_extents = dim[: kernel.adj.kernel_dim]
+    if any(extent > _TID_MAX_EXTENT for extent in tid_extents) and cuda_block_dim != 1:
         _build_kernel_launch_bounds(dim, kernel, 1)
 
 
@@ -309,7 +307,7 @@ class FfiKernel:
         in_out_argnames_list = in_out_argnames or []
         in_out_argnames = set(in_out_argnames_list)
         if len(in_out_argnames_list) != len(in_out_argnames):
-            raise AssertionError("in_out_argnames must not contain duplicate names")
+            raise ValueError("in_out_argnames must not contain duplicate names")
 
         self.num_kernel_args = len(kernel.adj.args)
         self.num_in_out = len(in_out_argnames)
@@ -339,7 +337,7 @@ class FfiKernel:
         for i in range(self.num_inputs, self.num_kernel_args):
             arg_name = kernel.adj.args[i].label
             if arg_name in in_out_argnames:
-                raise AssertionError(
+                raise ValueError(
                     f"Expected an output-only argument for argument {arg_name}."
                     " in_out arguments should be placed before output-only arguments."
                 )
@@ -378,10 +376,9 @@ class FfiKernel:
         if vmap_method is None:
             vmap_method = self.vmap_method
 
-        # output types
-        out_types = []
-
         # process inputs
+        array_input_values = []
+        in_out_type_specs = []
         static_inputs = {}
         for i in range(num_inputs):
             input_arg = self.input_args[i]
@@ -403,6 +400,7 @@ class FfiKernel:
                         raise TypeError(
                             f"Invalid inner dimensions for array argument '{input_arg.name}', expected {input_arg.dtype_shape}, got {input_value.shape[-input_arg.dtype_ndim :]}"
                         )
+                array_input_values.append(input_value)
             else:
                 # make sure scalar is not a traced variable, should be static
                 if isinstance(input_value, jax.core.Tracer):
@@ -410,9 +408,14 @@ class FfiKernel:
                 # stash the value to be retrieved by callback
                 static_inputs[input_arg.name] = input_arg.type(input_value)
 
-            # append in-out arg to output types
+            # Save in-out output types until metadata from every input is known.
             if input_arg.in_out:
-                out_types.append(get_jax_output_type(input_arg, input_value.shape))
+                in_out_type_specs.append((input_arg, input_value.shape))
+
+        output_type_metadata = get_jax_output_type_metadata(array_input_values)
+        out_types = [
+            get_jax_output_type(input_arg, dims, output_type_metadata) for input_arg, dims in in_out_type_specs
+        ]
 
         # launch dimensions
         infer_launch_dims = launch_dims is None
@@ -439,7 +442,7 @@ class FfiKernel:
                 dims = output_dims.get(output_arg.name)
                 if dims is None:
                     raise ValueError(f"Missing output dimensions for argument '{output_arg.name}'")
-                out_types.append(get_jax_output_type(output_arg, dims))
+                out_types.append(get_jax_output_type(output_arg, dims, output_type_metadata))
         else:
             if output_dims is None:
                 # use launch dimensions
@@ -448,7 +451,7 @@ class FfiKernel:
                 output_dims = (output_dims,)
             # assume same dimensions for all outputs
             for output_arg in self.output_args:
-                out_types.append(get_jax_output_type(output_arg, output_dims))
+                out_types.append(get_jax_output_type(output_arg, output_dims, output_type_metadata))
 
         call = jax.ffi.ffi_call(
             self.name,
@@ -502,8 +505,16 @@ class FfiKernel:
                 num_outputs = call_frame.contents.rets.size
                 outputs = ctypes.cast(call_frame.contents.rets.rets, ctypes.POINTER(ctypes.POINTER(XLA_FFI_Buffer)))
 
-                assert num_inputs == self.num_inputs
-                assert num_outputs == self.num_outputs
+                if num_inputs != self.num_inputs:
+                    return create_invalid_argument_ffi_error(
+                        call_frame.contents.api,
+                        f"Expected {self.num_inputs} JAX FFI input buffers, got {num_inputs}",
+                    )
+                if num_outputs != self.num_outputs:
+                    return create_invalid_argument_ffi_error(
+                        call_frame.contents.api,
+                        f"Expected {self.num_outputs} JAX FFI output buffers, got {num_outputs}",
+                    )
 
                 arg_refs = []
                 batch_size = None
@@ -588,14 +599,18 @@ class FfiKernel:
                         # roll batch size into the first launch dimension
                         launch_dims = (batch_size * launch_dims[0], *launch_dims[1:])
 
-                # Revalidate here because vmap can grow the leading extent at runtime.
+                # Revalidate here because vmap can grow an extent visible through wp.tid() at runtime.
                 launch_bounds = _build_kernel_launch_bounds(launch_dims, self.kernel, block_dim)
 
                 if platform == _FFI_PLATFORM_CPU:
                     hooks = module_exec.get_kernel_hooks(self.kernel)
                     if hooks.forward is None:
                         raise RuntimeError("Failed to find CPU kernel entry point")
-                    invoke(self.kernel, hooks, [launch_bounds, *arg_refs], adjoint=False)
+                    params = [launch_bounds, *arg_refs]
+                    if block_dim > 1:
+                        invoke_cpu_blocks(self.kernel, hooks, params, adjoint=False)
+                    else:
+                        invoke(self.kernel, hooks, params, adjoint=False)
                     return None
 
                 kernel_params = (ctypes.c_void_p * (1 + self.num_kernel_args))(
@@ -638,6 +653,25 @@ class FfiKernel:
 class FfiCallDesc:
     def __init__(self, static_inputs):
         self.static_inputs = static_inputs
+
+        # state for each CUDA device the call runs on
+        self.device_descs = {}
+
+    def for_device(self, device_ordinal):
+        """Return this call's state on one CUDA device.
+
+        The same call can run on several devices in one process, for example under ``jax.pmap`` or
+        ``jax.shard_map``. Each device needs its own graph capture and staging buffers.
+        """
+        device_desc = self.device_descs.get(device_ordinal)
+        if device_desc is None:
+            device_desc = FfiDeviceCallDesc()
+            self.device_descs[device_ordinal] = device_desc
+        return device_desc
+
+
+class FfiDeviceCallDesc:
+    def __init__(self):
         self.capture = None
 
         # staging arrays
@@ -663,8 +697,6 @@ class FfiCallDesc:
 
 
 class FfiCallable:
-    default_graph_cache_max: int | None = JAX_CALLABLE_DEFAULT_GRAPH_CACHE_MAX
-
     def __init__(
         self,
         func,
@@ -702,7 +734,7 @@ class FfiCallable:
         in_out_argnames_list = in_out_argnames or []
         in_out_argnames = set(in_out_argnames_list)
         if len(in_out_argnames_list) != len(in_out_argnames):
-            raise AssertionError("in_out_argnames must not contain duplicate names")
+            raise ValueError("in_out_argnames must not contain duplicate names")
 
         # get arguments and annotations
         argspec = get_full_arg_spec(func)
@@ -741,7 +773,7 @@ class FfiCallable:
                 self.args.append(arg)
 
             if arg.in_out and arg_idx >= self.num_inputs:
-                raise AssertionError(
+                raise ValueError(
                     f"Expected an output-only argument for argument {arg_name}."
                     " in_out arguments should be placed before output-only arguments."
                 )
@@ -795,10 +827,9 @@ class FfiCallable:
         if output_dims is None:
             output_dims = self.output_dims
 
-        # output types
-        out_types = []
-
         # process inputs
+        array_input_values = []
+        in_out_type_specs = []
         static_inputs = {}
         for i in range(num_inputs):
             input_arg = self.input_args[i]
@@ -820,6 +851,7 @@ class FfiCallable:
                         raise TypeError(
                             f"Invalid inner dimensions for array argument '{input_arg.name}', expected {input_arg.dtype_shape}, got {input_value.shape[-input_arg.dtype_ndim :]}"
                         )
+                array_input_values.append(input_value)
             else:
                 # make sure scalar is not a traced variable, should be static
                 if isinstance(input_value, jax.core.Tracer):
@@ -827,9 +859,14 @@ class FfiCallable:
                 # stash the value to be retrieved by callback
                 static_inputs[input_arg.name] = input_arg.type(input_value)
 
-            # append in-out arg to output types
+            # Save in-out output types until metadata from every input is known.
             if input_arg.in_out:
-                out_types.append(get_jax_output_type(input_arg, input_value.shape))
+                in_out_type_specs.append((input_arg, input_value.shape))
+
+        output_type_metadata = get_jax_output_type_metadata(array_input_values)
+        out_types = [
+            get_jax_output_type(input_arg, dims, output_type_metadata) for input_arg, dims in in_out_type_specs
+        ]
 
         # output shapes
         if isinstance(output_dims, dict):
@@ -838,7 +875,7 @@ class FfiCallable:
                 dims = output_dims.get(output_arg.name)
                 if dims is None:
                     raise ValueError(f"Missing output dimensions for argument '{output_arg.name}'")
-                out_types.append(get_jax_output_type(output_arg, dims))
+                out_types.append(get_jax_output_type(output_arg, dims, output_type_metadata))
         else:
             if output_dims is None:
                 if self.first_array_arg is None:
@@ -848,7 +885,7 @@ class FfiCallable:
                 output_dims = (output_dims,)
             # assume same dimensions for all outputs
             for output_arg in self.output_args:
-                out_types.append(get_jax_output_type(output_arg, output_dims))
+                out_types.append(get_jax_output_type(output_arg, output_dims, output_type_metadata))
 
         call = jax.ffi.ffi_call(
             self.name,
@@ -923,8 +960,16 @@ class FfiCallable:
                 num_outputs = call_frame.contents.rets.size
                 outputs = ctypes.cast(call_frame.contents.rets.rets, ctypes.POINTER(ctypes.POINTER(XLA_FFI_Buffer)))
 
-                assert num_inputs == self.num_inputs
-                assert num_outputs == self.num_outputs
+                if num_inputs != self.num_inputs:
+                    return create_invalid_argument_ffi_error(
+                        call_frame.contents.api,
+                        f"Expected {self.num_inputs} JAX FFI input buffers, got {num_inputs}",
+                    )
+                if num_outputs != self.num_outputs:
+                    return create_invalid_argument_ffi_error(
+                        call_frame.contents.api,
+                        f"Expected {self.num_outputs} JAX FFI output buffers, got {num_outputs}",
+                    )
 
                 if platform == _FFI_PLATFORM_CPU:
                     if self.graph_mode not in (JaxCallableGraphMode.NONE, JaxCallableGraphMode.JAX):
@@ -965,6 +1010,7 @@ class FfiCallable:
                 cuda_stream = get_stream_from_callframe(call_frame.contents)
                 device_ordinal = get_device_ordinal_from_callframe(call_frame.contents)
                 device = wp.get_cuda_device(device_ordinal)
+                device_desc = call_desc.for_device(device_ordinal)
 
                 if self.graph_mode == JaxCallableGraphMode.WARP:
                     # check if we already captured an identical call
@@ -986,22 +1032,22 @@ class FfiCallable:
                         return
 
                 elif self.graph_mode == JaxCallableGraphMode.WARP_STAGED_EX:
-                    if call_desc.capture is not None:
-                        graph_exec = call_desc.capture.graph.graph_exec
-                        context = call_desc.capture.graph.device.context
+                    if device_desc.capture is not None:
+                        graph_exec = device_desc.capture.graph.graph_exec
+                        context = device_desc.capture.graph.device.context
                         wp_memcpy_batch = wp._src.context.runtime.core.wp_memcpy_batch
 
                         # set source pointers for input memcopies
-                        for memcpy_idx, input_idx in enumerate(call_desc.input_memcpy_indices):
-                            call_desc.input_memcpy_srcs[memcpy_idx] = inputs[input_idx].contents.data
+                        for memcpy_idx, input_idx in enumerate(device_desc.input_memcpy_indices):
+                            device_desc.input_memcpy_srcs[memcpy_idx] = inputs[input_idx].contents.data
 
                         # copy inputs to staging buffers
                         if not wp_memcpy_batch(
                             context,
-                            call_desc.input_memcpy_dsts,
-                            call_desc.input_memcpy_srcs,
-                            call_desc.input_memcpy_sizes,
-                            call_desc.input_memcpy_count,
+                            device_desc.input_memcpy_dsts,
+                            device_desc.input_memcpy_srcs,
+                            device_desc.input_memcpy_sizes,
+                            device_desc.input_memcpy_count,
                             cuda_stream,
                         ):
                             raise RuntimeError(
@@ -1013,16 +1059,16 @@ class FfiCallable:
                             raise RuntimeError(f"Graph launch error: {wp._src.context.runtime.get_error_string()}")
 
                         # set destination pointers for output memcopies
-                        for memcpy_idx, output_idx in enumerate(call_desc.output_memcpy_indices):
-                            call_desc.output_memcpy_dsts[memcpy_idx] = outputs[output_idx].contents.data
+                        for memcpy_idx, output_idx in enumerate(device_desc.output_memcpy_indices):
+                            device_desc.output_memcpy_dsts[memcpy_idx] = outputs[output_idx].contents.data
 
                         # copy the outputs from staging buffers
                         if not wp_memcpy_batch(
                             context,
-                            call_desc.output_memcpy_dsts,
-                            call_desc.output_memcpy_srcs,
-                            call_desc.output_memcpy_sizes,
-                            call_desc.output_memcpy_count,
+                            device_desc.output_memcpy_dsts,
+                            device_desc.output_memcpy_srcs,
+                            device_desc.output_memcpy_sizes,
+                            device_desc.output_memcpy_count,
                             cuda_stream,
                         ):
                             raise RuntimeError(
@@ -1033,29 +1079,29 @@ class FfiCallable:
                         return
 
                 elif self.graph_mode == JaxCallableGraphMode.WARP_STAGED:
-                    if call_desc.capture is not None:
-                        graph_exec = call_desc.capture.graph.graph_exec
+                    if device_desc.capture is not None:
+                        graph_exec = device_desc.capture.graph.graph_exec
 
                         # set source pointers for input memcpy nodes
                         memcpy_idx = 0
-                        for input_idx in call_desc.input_memcpy_indices:
-                            call_desc.memcpy_srcs[memcpy_idx] = inputs[input_idx].contents.data
+                        for input_idx in device_desc.input_memcpy_indices:
+                            device_desc.memcpy_srcs[memcpy_idx] = inputs[input_idx].contents.data
                             memcpy_idx += 1
 
                         # set destination pointers for output memcpy nodes
-                        for output_idx in call_desc.output_memcpy_indices:
-                            call_desc.memcpy_dsts[memcpy_idx] = outputs[output_idx].contents.data
+                        for output_idx in device_desc.output_memcpy_indices:
+                            device_desc.memcpy_dsts[memcpy_idx] = outputs[output_idx].contents.data
                             memcpy_idx += 1
 
                         # update all memcpy nodes
                         if not wp._src.context.runtime.core.wp_cuda_graph_update_memcpy_batch(
                             graph_exec,
-                            call_desc.memcpy_nodes,
-                            call_desc.memcpy_dsts,
-                            call_desc.memcpy_srcs,
-                            call_desc.memcpy_sizes,
-                            call_desc.memcpy_kinds,
-                            len(call_desc.memcpy_nodes),
+                            device_desc.memcpy_nodes,
+                            device_desc.memcpy_dsts,
+                            device_desc.memcpy_srcs,
+                            device_desc.memcpy_sizes,
+                            device_desc.memcpy_kinds,
+                            len(device_desc.memcpy_nodes),
                         ):
                             raise RuntimeError(
                                 f"Failed to update graph memcpy batch: {wp._src.context.runtime.get_error_string()}"
@@ -1081,7 +1127,7 @@ class FfiCallable:
                             self.func(*arg_list)
 
                         # keep a reference to the capture object to prevent required modules getting unloaded
-                        call_desc.capture = capture
+                        device_desc.capture = capture
 
                     elif self.graph_mode == JaxCallableGraphMode.WARP:
                         # capturing with WARP
@@ -1101,15 +1147,15 @@ class FfiCallable:
                         wp_memcpy_batch = wp._src.context.runtime.core.wp_memcpy_batch
 
                         # prepare staging arrays and memcpy info
-                        self._prepare_staging(arg_list, call_desc)
+                        self._prepare_staging(arg_list, device_desc)
 
                         # copy inputs to staging arrays (including in-out arrays)
                         if not wp_memcpy_batch(
                             device.context,
-                            call_desc.input_memcpy_dsts,
-                            call_desc.input_memcpy_srcs,
-                            call_desc.input_memcpy_sizes,
-                            call_desc.input_memcpy_count,
+                            device_desc.input_memcpy_dsts,
+                            device_desc.input_memcpy_srcs,
+                            device_desc.input_memcpy_sizes,
+                            device_desc.input_memcpy_count,
                             cuda_stream,
                         ):
                             raise RuntimeError(
@@ -1125,10 +1171,10 @@ class FfiCallable:
                         # copy outputs from staging arrays (including in-out arrays)
                         if not wp_memcpy_batch(
                             device.context,
-                            call_desc.output_memcpy_dsts,
-                            call_desc.output_memcpy_srcs,
-                            call_desc.output_memcpy_sizes,
-                            call_desc.output_memcpy_count,
+                            device_desc.output_memcpy_dsts,
+                            device_desc.output_memcpy_srcs,
+                            device_desc.output_memcpy_sizes,
+                            device_desc.output_memcpy_count,
                             cuda_stream,
                         ):
                             raise RuntimeError(
@@ -1137,7 +1183,7 @@ class FfiCallable:
 
                         # save the capture for replays
                         # TODO: we should have a way of freeing this
-                        call_desc.capture = capture
+                        device_desc.capture = capture
 
                     elif self.graph_mode == JaxCallableGraphMode.WARP_STAGED:
                         # capturing with WARP using staging buffers and memcopies done inside of the graph
@@ -1146,11 +1192,11 @@ class FfiCallable:
                         )
 
                         # prepare staging arrays and memcpy info
-                        self._prepare_staging(arg_list, call_desc)
+                        self._prepare_staging(arg_list, device_desc)
 
                         # prepare graph memcpy nodes
-                        input_memcpy_count = call_desc.input_memcpy_count
-                        output_memcpy_count = call_desc.output_memcpy_count
+                        input_memcpy_count = device_desc.input_memcpy_count
+                        output_memcpy_count = device_desc.output_memcpy_count
                         input_memcpy_nodes = (ctypes.c_void_p * input_memcpy_count)()
                         output_memcpy_nodes = (ctypes.c_void_p * output_memcpy_count)()
 
@@ -1160,11 +1206,11 @@ class FfiCallable:
                             if not wp_cuda_graph_insert_memcpy_batch(
                                 device.context,
                                 cuda_stream,
-                                call_desc.input_memcpy_dsts,
-                                call_desc.input_memcpy_srcs,
-                                call_desc.input_memcpy_sizes,
-                                call_desc.input_memcpy_kinds,
-                                call_desc.input_memcpy_count,
+                                device_desc.input_memcpy_dsts,
+                                device_desc.input_memcpy_srcs,
+                                device_desc.input_memcpy_sizes,
+                                device_desc.input_memcpy_kinds,
+                                device_desc.input_memcpy_count,
                                 input_memcpy_nodes,
                             ):
                                 raise RuntimeError(
@@ -1178,11 +1224,11 @@ class FfiCallable:
                             if not wp_cuda_graph_insert_memcpy_batch(
                                 device.context,
                                 cuda_stream,
-                                call_desc.output_memcpy_dsts,
-                                call_desc.output_memcpy_srcs,
-                                call_desc.output_memcpy_sizes,
-                                call_desc.output_memcpy_kinds,
-                                call_desc.output_memcpy_count,
+                                device_desc.output_memcpy_dsts,
+                                device_desc.output_memcpy_srcs,
+                                device_desc.output_memcpy_sizes,
+                                device_desc.output_memcpy_kinds,
+                                device_desc.output_memcpy_count,
                                 output_memcpy_nodes,
                             ):
                                 raise RuntimeError(
@@ -1193,28 +1239,28 @@ class FfiCallable:
 
                         # concatenate input and output memcopy nodes so they can be updated in one call
                         num_nodes = input_memcpy_count + output_memcpy_count
-                        call_desc.memcpy_nodes = (ctypes.c_void_p * num_nodes)()
-                        call_desc.memcpy_srcs = (ctypes.c_void_p * num_nodes)()
-                        call_desc.memcpy_dsts = (ctypes.c_void_p * num_nodes)()
-                        call_desc.memcpy_sizes = (ctypes.c_size_t * num_nodes)()
-                        call_desc.memcpy_kinds = (ctypes.c_int * num_nodes)()
+                        device_desc.memcpy_nodes = (ctypes.c_void_p * num_nodes)()
+                        device_desc.memcpy_srcs = (ctypes.c_void_p * num_nodes)()
+                        device_desc.memcpy_dsts = (ctypes.c_void_p * num_nodes)()
+                        device_desc.memcpy_sizes = (ctypes.c_size_t * num_nodes)()
+                        device_desc.memcpy_kinds = (ctypes.c_int * num_nodes)()
                         for i in range(input_memcpy_count):
-                            call_desc.memcpy_nodes[i] = input_memcpy_nodes[i]
-                            call_desc.memcpy_srcs[i] = call_desc.input_memcpy_srcs[i]
-                            call_desc.memcpy_dsts[i] = call_desc.input_memcpy_dsts[i]
-                            call_desc.memcpy_sizes[i] = call_desc.input_memcpy_sizes[i]
-                            call_desc.memcpy_kinds[i] = call_desc.input_memcpy_kinds[i]
+                            device_desc.memcpy_nodes[i] = input_memcpy_nodes[i]
+                            device_desc.memcpy_srcs[i] = device_desc.input_memcpy_srcs[i]
+                            device_desc.memcpy_dsts[i] = device_desc.input_memcpy_dsts[i]
+                            device_desc.memcpy_sizes[i] = device_desc.input_memcpy_sizes[i]
+                            device_desc.memcpy_kinds[i] = device_desc.input_memcpy_kinds[i]
                         for i in range(output_memcpy_count):
                             j = input_memcpy_count + i
-                            call_desc.memcpy_nodes[j] = output_memcpy_nodes[i]
-                            call_desc.memcpy_srcs[j] = call_desc.output_memcpy_srcs[i]
-                            call_desc.memcpy_dsts[j] = call_desc.output_memcpy_dsts[i]
-                            call_desc.memcpy_sizes[j] = call_desc.output_memcpy_sizes[i]
-                            call_desc.memcpy_kinds[j] = call_desc.output_memcpy_kinds[i]
+                            device_desc.memcpy_nodes[j] = output_memcpy_nodes[i]
+                            device_desc.memcpy_srcs[j] = device_desc.output_memcpy_srcs[i]
+                            device_desc.memcpy_dsts[j] = device_desc.output_memcpy_dsts[i]
+                            device_desc.memcpy_sizes[j] = device_desc.output_memcpy_sizes[i]
+                            device_desc.memcpy_kinds[j] = device_desc.output_memcpy_kinds[i]
 
                         # save the capture for replays
                         # TODO: we should have a way of freeing this
-                        call_desc.capture = capture
+                        device_desc.capture = capture
 
                     else:
                         # not capturing
@@ -1228,7 +1274,7 @@ class FfiCallable:
 
         return None
 
-    def _prepare_staging(self, arg_list, call_desc):
+    def _prepare_staging(self, arg_list, device_desc):
         # create staging arrays
         input_callback_arrays = []
         input_staging_arrays = []
@@ -1266,48 +1312,48 @@ class FfiCallable:
 
         # prepare input memcpy batch
         input_memcpy_count = len(input_staging_arrays)
-        call_desc.input_memcpy_count = input_memcpy_count
-        call_desc.input_memcpy_indices = input_memcpy_indices
-        call_desc.input_memcpy_srcs = (ctypes.c_void_p * input_memcpy_count)()
-        call_desc.input_memcpy_dsts = (ctypes.c_void_p * input_memcpy_count)()
-        call_desc.input_memcpy_sizes = (ctypes.c_size_t * input_memcpy_count)()
-        call_desc.input_memcpy_kinds = (ctypes.c_int * input_memcpy_count)()
+        device_desc.input_memcpy_count = input_memcpy_count
+        device_desc.input_memcpy_indices = input_memcpy_indices
+        device_desc.input_memcpy_srcs = (ctypes.c_void_p * input_memcpy_count)()
+        device_desc.input_memcpy_dsts = (ctypes.c_void_p * input_memcpy_count)()
+        device_desc.input_memcpy_sizes = (ctypes.c_size_t * input_memcpy_count)()
+        device_desc.input_memcpy_kinds = (ctypes.c_int * input_memcpy_count)()
         for i in range(input_memcpy_count):
             size = input_staging_arrays[i].size * type_size_in_bytes(input_staging_arrays[i].dtype)
-            call_desc.input_memcpy_srcs[i] = input_callback_arrays[i].ptr
-            call_desc.input_memcpy_dsts[i] = input_staging_arrays[i].ptr
-            call_desc.input_memcpy_sizes[i] = size
-            call_desc.input_memcpy_kinds[i] = CudaMemcpyKind.D2D
+            device_desc.input_memcpy_srcs[i] = input_callback_arrays[i].ptr
+            device_desc.input_memcpy_dsts[i] = input_staging_arrays[i].ptr
+            device_desc.input_memcpy_sizes[i] = size
+            device_desc.input_memcpy_kinds[i] = CudaMemcpyKind.D2D
 
         # prepare output memcpy batch
         output_memcpy_count = len(output_staging_arrays)
-        call_desc.output_memcpy_count = output_memcpy_count
-        call_desc.output_memcpy_indices = output_memcpy_indices
-        call_desc.output_memcpy_srcs = (ctypes.c_void_p * output_memcpy_count)()
-        call_desc.output_memcpy_dsts = (ctypes.c_void_p * output_memcpy_count)()
-        call_desc.output_memcpy_sizes = (ctypes.c_size_t * output_memcpy_count)()
-        call_desc.output_memcpy_kinds = (ctypes.c_int * output_memcpy_count)()
+        device_desc.output_memcpy_count = output_memcpy_count
+        device_desc.output_memcpy_indices = output_memcpy_indices
+        device_desc.output_memcpy_srcs = (ctypes.c_void_p * output_memcpy_count)()
+        device_desc.output_memcpy_dsts = (ctypes.c_void_p * output_memcpy_count)()
+        device_desc.output_memcpy_sizes = (ctypes.c_size_t * output_memcpy_count)()
+        device_desc.output_memcpy_kinds = (ctypes.c_int * output_memcpy_count)()
         for i in range(output_memcpy_count):
             size = output_staging_arrays[i].size * type_size_in_bytes(output_staging_arrays[i].dtype)
-            call_desc.output_memcpy_srcs[i] = output_staging_arrays[i].ptr
-            call_desc.output_memcpy_dsts[i] = output_callback_arrays[i].ptr
-            call_desc.output_memcpy_sizes[i] = size
-            call_desc.output_memcpy_kinds[i] = CudaMemcpyKind.D2D
+            device_desc.output_memcpy_srcs[i] = output_staging_arrays[i].ptr
+            device_desc.output_memcpy_dsts[i] = output_callback_arrays[i].ptr
+            device_desc.output_memcpy_sizes[i] = size
+            device_desc.output_memcpy_kinds[i] = CudaMemcpyKind.D2D
 
         # hang on to the staging arrays to prevent GC
         # TODO: we should have a way of freeing this
-        call_desc.input_staging_arrays = input_staging_arrays
-        call_desc.output_staging_arrays = output_staging_arrays
-        call_desc.static_staging_arrays = static_staging_arrays
+        device_desc.input_staging_arrays = input_staging_arrays
+        device_desc.output_staging_arrays = output_staging_arrays
+        device_desc.static_staging_arrays = static_staging_arrays
 
-        if wp.config.verbose:
+        if wp.config.log_level <= wp.LOG_DEBUG:
             # print some stats
             total_input_size = 0
             for i in range(input_memcpy_count):
-                total_input_size += int(call_desc.input_memcpy_sizes[i])
+                total_input_size += int(device_desc.input_memcpy_sizes[i])
             total_output_size = 0
             for i in range(output_memcpy_count):
-                total_output_size += int(call_desc.output_memcpy_sizes[i])
+                total_output_size += int(device_desc.output_memcpy_sizes[i])
             print("FFI graph staging stats:")
             print(f"  input memcpy indices: {input_memcpy_indices}")
             print(f"  output memcpy indices: {output_memcpy_indices}")
@@ -1381,11 +1427,14 @@ def jax_kernel(
         enable_backward: Enable automatic differentiation for this kernel.
         has_side_effect: Whether the custom call has side effects. When True,
             the FFI call will be executed even when the outputs are not used.
-        block_dim: Specify the number of threads per block for CUDA execution.
-            When ``None``, CUDA uses 256 threads per block. CPU execution always
-            uses one thread per block. The value is fixed when the wrapper is
-            constructed and is shared by forward and adjoint launches when
-            ``enable_backward=True``.
+        block_dim: Specify the number of threads per block. ``None`` selects
+            256 on CUDA. On CPU, it selects 256 when
+            :attr:`warp.config.enable_cpu_blocks` is ``True`` and 1
+            otherwise. Explicit CPU block dimensions greater than one are
+            honored when the setting is enabled. The requested value is fixed
+            when the wrapper is constructed. When ``enable_backward=True``,
+            the CPU block configuration is also captured at construction so
+            forward and adjoint launches use the same effective block dimension.
 
     Limitations:
         - All kernel arguments must be contiguous arrays or scalars.
@@ -1492,7 +1541,15 @@ def jax_kernel(
     # Reuse `hashable_launch_dims` (computed above for the cache key path)
     # so 1-D integer and sequence forms are normalized identically.
     _user_launch_dims = hashable_launch_dims if launch_dims is not None else None
-    _launch_block_dim = 256 if block_dim is None else block_dim
+    _launch_block_dim = block_dim
+    _cpu_blocks_enabled = wp.config.enable_cpu_blocks
+
+    def _resolve_block_dim():
+        # Validate on the actual callback device before marking the value as
+        # resolved, so later configuration changes cannot alter either launch.
+        return _ResolvedBlockDim(
+            _resolve_launch_block_dim(wp.get_device(), _launch_block_dim, enable_cpu_blocks=_cpu_blocks_enabled)
+        )
 
     def _resolve_launch_dims(call_args):
         if _user_launch_dims is not None:
@@ -1518,7 +1575,7 @@ def jax_kernel(
             dim=_resolve_launch_dims(args),
             inputs=args[:num_inputs],
             outputs=args[num_inputs:],
-            block_dim=_launch_block_dim,
+            block_dim=_resolve_block_dim(),
         )
 
     # update forward signature and annotations so jax_callable() sees a fully annotated function
@@ -1572,7 +1629,7 @@ def jax_kernel(
             adj_inputs=grad_in,
             adj_outputs=grad_out,
             adjoint=True,
-            block_dim=_launch_block_dim,
+            block_dim=_resolve_block_dim(),
         )
 
     # Build the backward wrapper signature expected by jax_callable
@@ -1704,6 +1761,7 @@ def jax_kernel(
         # value map to the same key.
         _user_launch_dims,
         block_dim,
+        _cpu_blocks_enabled,
     )
 
     if static_args:
@@ -1887,20 +1945,6 @@ def jax_callable(
     return callable
 
 
-def get_jax_callable_default_graph_cache_max():
-    """
-    Get the maximum size of the graph cache for graphs captured using ``JaxCallableGraphMode.WARP``, unlimited if ``None``.
-    """
-    return FfiCallable.default_graph_cache_max
-
-
-def set_jax_callable_default_graph_cache_max(cache_max: int | None):
-    """
-    Set the maximum size of the graph cache for graphs captured using ``JaxCallableGraphMode.WARP``, unlimited if ``None``.
-    """
-    FfiCallable.default_graph_cache_max = cache_max
-
-
 def clear_jax_callable_graph_cache(callable: FfiCallable | None = None):
     """Clear the graph cache of the given callable or all callables if ``None``."""
 
@@ -1911,85 +1955,6 @@ def clear_jax_callable_graph_cache(callable: FfiCallable | None = None):
         with _FFI_REGISTRY_LOCK:
             for callable in _FFI_CALLABLE_REGISTRY.values():
                 callable.captures.clear()
-
-
-###############################################################################
-#
-# Generic FFI callbacks for Python functions of the form
-# func(inputs, outputs, attrs, ctx)
-#
-###############################################################################
-
-
-def register_ffi_callback(name: str, func: Callable, graph_compatible: bool = True) -> None:
-    """Create a JAX callback from a Python function.
-
-    The Python function must have the form ``func(inputs, outputs, attrs, ctx)``.
-
-    NOTE: This is an experimental feature under development.
-
-    Args:
-        name: A unique FFI callback name.
-        func: The Python function to call.
-        graph_compatible: Whether the function can be called during CUDA graph capture.
-    """
-
-    check_jax_version()
-    jax = _get_jax()
-
-    # TODO check that the name is not already registered
-
-    def ffi_callback(call_frame):
-        try:
-            extension = call_frame.contents.extension_start
-            # On the first call, XLA runtime will query the API version and traits
-            # metadata using the |extension| field. Let us respond to that query
-            # if the metadata extension is present.
-            if extension:
-                # Try to set the version metadata.
-                if extension.contents.type == XLA_FFI_Extension_Type.Metadata:
-                    metadata_ext = ctypes.cast(extension, ctypes.POINTER(XLA_FFI_Metadata_Extension))
-                    metadata_ext.contents.metadata.contents.api_version.major_version = 0
-                    metadata_ext.contents.metadata.contents.api_version.minor_version = 1
-                    if graph_compatible:
-                        # Turn on CUDA graphs for this handler.
-                        metadata_ext.contents.metadata.contents.traits = (
-                            XLA_FFI_Handler_TraitsBits.COMMAND_BUFFER_COMPATIBLE
-                        )
-                    return None
-
-            # Lock is required to prevent race conditions when callback is invoked
-            # from multiple threads, like with pmap.
-            with _FFI_CALLBACK_LOCK:
-                attrs = decode_attrs(call_frame.contents.attrs)
-
-                input_count = call_frame.contents.args.size
-                inputs = ctypes.cast(call_frame.contents.args.args, ctypes.POINTER(ctypes.POINTER(XLA_FFI_Buffer)))
-                inputs = [FfiBuffer(inputs[i].contents) for i in range(input_count)]
-
-                output_count = call_frame.contents.rets.size
-                outputs = ctypes.cast(call_frame.contents.rets.rets, ctypes.POINTER(ctypes.POINTER(XLA_FFI_Buffer)))
-                outputs = [FfiBuffer(outputs[i].contents) for i in range(output_count)]
-
-                ctx = ExecutionContext(call_frame.contents)
-
-                func(inputs, outputs, attrs, ctx)
-
-        except Exception as e:
-            print(traceback.format_exc())
-            return create_ffi_error(
-                call_frame.contents.api, XLA_FFI_Error_Code.UNKNOWN, f"FFI callback error: {type(e).__name__}: {e}"
-            )
-
-        return None
-
-    FFI_CCALLFUNC = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.POINTER(XLA_FFI_CallFrame))
-    callback_func = FFI_CCALLFUNC(ffi_callback)
-    with _FFI_REGISTRY_LOCK:
-        _FFI_CALLBACK_REGISTRY[name] = callback_func
-    ffi_ccall_address = ctypes.cast(callback_func, ctypes.c_void_p)
-    ffi_capsule = jax.ffi.pycapsule(ffi_ccall_address.value)
-    _register_gpu_ffi_target(jax, name, ffi_capsule)
 
 
 ###############################################################################
@@ -2018,7 +1983,51 @@ def get_warp_shape(arg, dims):
         return dims
 
 
-def get_jax_output_type(arg, dims):
+def get_jax_output_type_metadata(input_values: Iterable[Any]) -> dict[str, Any]:
+    """Build output metadata from the union of array inputs' varying manual axes."""
+    jax = _get_jax()
+    # Older supported JAX releases cannot expose or attach type metadata to output descriptors.
+    if not hasattr(jax, "typeof") or not hasattr(jax.ShapeDtypeStruct, "update"):
+        return {}
+
+    # JAX cannot inspect FFI output dependencies, so conservatively propagate
+    # every array input's varying manual axes to every output.
+    varying_axes: set[Any] = set()
+    uses_manual_axis_type = False
+    fallback_jax_mesh = None
+    for input_value in input_values:
+        input_type = jax.typeof(input_value)
+        manual_axis_type = getattr(input_type, "manual_axis_type", None)
+        if manual_axis_type is not None:
+            uses_manual_axis_type = True
+            input_vma = manual_axis_type.varying
+        else:
+            input_vma = getattr(input_type, "vma", None)
+
+        if input_vma:
+            varying_axes.update(input_vma)
+            fallback_jax_mesh = input_type.sharding.mesh
+
+    if not varying_axes:
+        return {}
+
+    vma = frozenset(varying_axes)
+    if uses_manual_axis_type:
+        metadata = {"manual_axis_type": jax.sharding.ManualAxisType(varying=vma)}
+    else:
+        metadata = {"vma": vma}
+
+    # JAX FFI outputs with VMA metadata also require compatible sharding for
+    # the active JAX manual mesh. See https://github.com/jax-ml/jax/issues/38551.
+    if hasattr(jax.sharding, "get_abstract_mesh"):
+        jax_mesh = jax.sharding.get_abstract_mesh()
+    else:
+        jax_mesh = fallback_jax_mesh
+    metadata["sharding"] = jax.sharding.NamedSharding(jax_mesh, jax.sharding.PartitionSpec())
+    return metadata
+
+
+def get_jax_output_type(arg, dims, metadata: dict[str, Any] | None = None):
     jax = _get_jax()
 
     if isinstance(dims, int):
@@ -2029,18 +2038,21 @@ def get_jax_output_type(arg, dims):
     if arg.dtype_ndim > 0:
         # vector/matrix array
         if ndim == arg.warp_ndim:
-            return jax.ShapeDtypeStruct((*dims, *arg.dtype_shape), arg.jax_scalar_type)
+            dims = (*dims, *arg.dtype_shape)
         elif ndim == arg.jax_ndim:
             # make sure inner dimensions match
             inner_dims = dims[-arg.dtype_ndim :]
             for i in range(arg.dtype_ndim):
                 if inner_dims[i] != arg.dtype_shape[i]:
                     raise ValueError(f"Invalid output dimensions for argument '{arg.name}': {dims}")
-            return jax.ShapeDtypeStruct(dims, arg.jax_scalar_type)
         else:
             raise ValueError(f"Invalid output dimensions for argument '{arg.name}': {dims}")
     else:
         # scalar array
         if ndim != arg.warp_ndim:
             raise ValueError(f"Invalid output dimensions for argument '{arg.name}': {dims}")
-        return jax.ShapeDtypeStruct(dims, arg.jax_scalar_type)
+
+    output_type = jax.ShapeDtypeStruct(dims, arg.jax_scalar_type)
+    if metadata:
+        output_type = output_type.update(**metadata)
+    return output_type

@@ -21,7 +21,9 @@ Additional Submodules
 These modules must be explicitly imported (e.g., ``import warp.autograd``).
 
 - :mod:`warp.autograd`
+- :mod:`warp.experimental`
 - :mod:`warp.fem`
+- :mod:`warp.geometry`
 - :mod:`warp.optim`
 - :mod:`warp.render`
 - :mod:`warp.sparse`
@@ -257,6 +259,7 @@ Runtime
 
    clear_kernel_cache
    clear_lto_cache
+   get_cpu_kernel_cache_key
    init
    is_cpu_available
    is_cubql_available
@@ -276,6 +279,7 @@ Kernel Programming
    WarpCodegenKeyError
    WarpCodegenTypeError
    WarpCodegenValueError
+   WarpDeterminismError
    address_of
    func
    func_grad
@@ -299,6 +303,7 @@ Kernel Execution
    Kernel
    Launch
    Module
+   ModuleBuildOptions
    get_cuda_kernel_properties
    get_suggested_block_size
    launch
@@ -313,6 +318,8 @@ Automatic Differentiation
    :toctree: _generated
 
    Tape
+   JetSpace
+   JetSpace2
 
 Device Management
 -----------------
@@ -332,6 +339,7 @@ Device Management
    get_cuda_toolkit_version
    get_device
    get_devices
+   get_libmathdx_version
    get_preferred_device
    is_device_available
    map_cuda_device
@@ -429,6 +437,7 @@ Graph Management
    capture_if
    capture_launch
    capture_load
+   capture_load_from_bytes
    capture_save
    capture_while
    is_conditional_graph_supported
@@ -630,5 +639,4 @@ Misc
    :nosignatures:
    :toctree: _generated
 
-   MarchingCubes
    RegisteredGLBuffer

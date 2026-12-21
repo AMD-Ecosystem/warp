@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2022 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
 import ctypes
 import ctypes.util
 import functools
@@ -9,11 +10,13 @@ import importlib.util
 import io
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
 import xml.etree.ElementTree as ET
+from collections.abc import Mapping
 
 
 def _normalize_direct_test_sys_path():
@@ -43,6 +46,23 @@ import warp as wp  # noqa: E402
 
 pxr = importlib.util.find_spec("pxr")
 USD_AVAILABLE = pxr is not None
+
+
+@contextlib.contextmanager
+def suppress_native_error_output():
+    """Suppress native ``stderr`` output while preserving the recorded diagnostic.
+
+    Native output originates in C, so :func:`contextlib.redirect_stderr` cannot
+    intercept it. The diagnostic remains available through
+    :meth:`warp._src.context.Runtime.get_error_string`.
+    """
+    core = wp._src.context.runtime.core
+    saved_error_output_enabled = core.wp_is_error_output_enabled()
+    try:
+        core.wp_set_error_output_enabled(False)
+        yield
+    finally:
+        core.wp_set_error_output_enabled(saved_error_output_enabled)
 
 
 def make_isolated_kernel(func, **kwargs):
@@ -83,7 +103,7 @@ except OSError:
 
 
 def get_selected_cuda_test_devices(mode: str | None = None):
-    """Returns a list of CUDA devices according the selected ``mode`` behavior.
+    """Return CUDA devices according to the selected ``mode`` behavior.
 
     If ``mode`` is ``None``, the ``global test_mode`` value will be used and
     this list will be a subset of the devices returned from ``get_test_devices()``.
@@ -124,8 +144,15 @@ def get_selected_cuda_test_devices(mode: str | None = None):
     return selected_cuda_devices
 
 
+def get_cpu_test_devices():
+    """Return a list containing the CPU test device when available."""
+    if wp.is_cpu_available():
+        return [wp.get_device("cpu")]
+    return []
+
+
 def get_test_devices(mode: str | None = None):
-    """Returns a list of devices based on the mode selected.
+    """Return devices based on the selected mode.
 
     Args:
         mode: The testing mode to specify which devices to include. If not provided or ``None``, the
@@ -143,14 +170,12 @@ def get_test_devices(mode: str | None = None):
 
     if mode == "basic":
         # only run on CPU and first GPU device
-        if wp.is_cpu_available():
-            devices.append(wp.get_device("cpu"))
+        devices.extend(get_cpu_test_devices())
         if wp.is_cuda_available():
             devices.append(wp.get_device("cuda:0"))
     elif mode == "unique" or mode == "unique_or_2x":
         # run on CPU and a subset of GPUs
-        if wp.is_cpu_available():
-            devices.append(wp.get_device("cpu"))
+        devices.extend(get_cpu_test_devices())
         devices.extend(get_selected_cuda_test_devices(mode))
     elif mode == "all":
         # run on all devices
@@ -159,6 +184,46 @@ def get_test_devices(mode: str | None = None):
         raise ValueError(f"Unknown test mode selected: {mode}")
 
     return devices
+
+
+CUTILE_SKIP_REASON = "Requires cuda.tile_preview and a supported tileiras"
+"""Skip message shared by every test that needs the cuTile foreign-function toolchain."""
+
+CUTILE_WINDOWS_SKIP_REASON = "cuTile compiles fail intermittently on Windows while cleaning up temporary toolkit links"
+"""Skip message for tests that compile cuTile kernels on Windows.
+
+On Windows, ``cuda.tile_preview`` works around ``tileiras`` not finding nvJitLink in the pip CUDA
+toolkit by hard-linking the toolkit into a temporary directory for every compile. Deleting that
+directory can fail while a linked executable such as ``ptxas.exe`` is still in use, and the error
+fails the compile. Remove these skips once ``cuda.tile_preview`` tolerates that cleanup failure.
+"""
+
+
+@functools.cache
+def cutile_available() -> bool:
+    """Return True if ``cuda.tile`` and ``cuda.tile_preview`` are importable (no GPU or ``tileiras`` needed)."""
+    try:
+        return all(importlib.util.find_spec(m) is not None for m in ("cuda.tile", "cuda.tile_preview"))
+    except (ImportError, ValueError):
+        return False
+
+
+@functools.cache
+def cutile_toolchain_available() -> bool:
+    """Return True if ``cuda.tile_preview`` is importable and a supported ``tileiras`` is findable.
+
+    ``tileiras`` is resolved the way the bridge resolves it (``WARP_TILEIR_TOOLCHAIN``, the
+    ``nvidia-cuda-tileiras`` wheel, then ``PATH``) and must meet the bridge's release floor.
+    """
+    if not cutile_available():
+        return False
+    import warp._src.cutile as _cutile  # noqa: PLC0415
+
+    try:
+        _cutile._check_tileiras_release(_cutile._find_tileiras())
+    except RuntimeError:
+        return False
+    return True
 
 
 def get_cuda_test_devices(mode=None):
@@ -189,6 +254,11 @@ def get_cuda_device_pair_with_mempool_access_support(devices=None):
 
     cuda_devices = [device for device in devices if device.is_cuda]
     for target_device in cuda_devices:
+        # The tests that use this pair allocate under ``ScopedMempool(target, True)`` and expect pooled
+        # memory. HIP keeps regular allocations off the async pool even when the pool is enabled (the pool
+        # serves graph-capture allocations only), so memory-pool access does not apply to such a device.
+        if target_device.mempool_enabled_allocator is not target_device.mempool_allocator:
+            continue
         for peer_device in cuda_devices:
             if target_device != peer_device and wp.is_mempool_access_supported(target_device, peer_device):
                 return target_device, peer_device
@@ -316,6 +386,36 @@ class StdOutCapture(StreamCapture):
         super().__init__("stdout")
 
 
+# ID of the first test in this process to see each end-of-test synchronization error, keyed by error text
+_first_test_ids_by_sync_error = {}
+
+
+def synchronize_after_test(test, test_failed=False):
+    """Flush device output and report CUDA errors from work a test left outstanding.
+
+    The error is raised only if ``test_failed`` is ``False``, so it never replaces the
+    test's own outcome. A CUDA fault leaves the context unusable, so every later
+    synchronization in the process fails with the same error. Those repeats name the
+    first test that saw the error, and a different error is reported as a new one.
+    """
+    # Skip while an interrupt propagates so Ctrl-C does not wait on a stuck kernel
+    propagating = sys.exc_info()[1]
+    if propagating is not None and not isinstance(propagating, Exception):
+        return
+
+    try:
+        wp.synchronize()
+    except Exception as error:
+        first_test_id = _first_test_ids_by_sync_error.get(str(error))
+        if first_test_id is None:
+            _first_test_ids_by_sync_error[str(error)] = test.id()
+            if not test_failed:
+                raise
+            print(f"CUDA synchronization after test '{test.id()}' failed: {error}", file=sys.stderr)
+        elif not test_failed:
+            raise RuntimeError(f"{error} (first failed after test '{first_test_id}')") from None
+
+
 class CheckOutput:
     def __init__(self, test):
         self.test = test
@@ -333,13 +433,14 @@ class CheckOutput:
         self.capture.begin()
 
     def __exit__(self, exc_type, exc_value, traceback):
-        # ensure any stdout output is flushed
-        wp.synchronize()
+        try:
+            synchronize_after_test(self.test, test_failed=exc_type is not None)
+        finally:
+            s = self.capture.end()
+            if s != "":
+                print(s.rstrip())
 
-        s = self.capture.end()
         if s != "":
-            print(s.rstrip())
-
             # fail if test produces unexpected output (e.g.: from wp.expect_eq() builtins)
             # we allow strings starting of the form "Module xxx load on device xxx"
             # for lazy loaded modules
@@ -347,7 +448,7 @@ class CheckOutput:
                 [line for line in s.splitlines() if not (line.startswith("Module") and "load on device" in line)]
             )
 
-            if filtered_s.strip():
+            if exc_type is None and filtered_s.strip():
                 self.test.fail(f"Unexpected output:\n'{s.rstrip()}'")
 
 
@@ -364,19 +465,185 @@ def assert_np_equal(result: np.ndarray, expect: np.ndarray, tol=0.0):
         np.testing.assert_array_equal(result, expect)
 
 
+def run_python_subprocess(
+    source: str,
+    *args: str,
+    timeout: float = 60,
+    hide_gpu: bool = False,
+    env_updates: Mapping[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run Python source in a child interpreter with test-safe process settings.
+
+    Use this helper when the child process's exit status or output is part of
+    the test assertion. Use ``run_test_in_subprocess()`` instead when a test
+    simply needs an isolated interpreter and is expected to pass.
+
+    Crash dump collection is suppressed before ``source`` imports Warp: POSIX
+    core dumps are disabled, while Windows Error Reporting is configured not to
+    collect expected child-process failures. Set ``hide_gpu`` for CPU-only
+    children so they do not enumerate CUDA devices or create CUDA contexts.
+
+    Args:
+        source: Python source passed to the child interpreter with ``-c``.
+        *args: Arguments exposed to ``source`` through ``sys.argv[1:]``.
+        timeout: Maximum number of seconds to wait for the child.
+        hide_gpu: Whether to hide GPUs from the child by setting
+            ``CUDA_VISIBLE_DEVICES`` to an empty string.
+        env_updates: Environment variables to add or replace in the inherited
+            child environment.
+
+    Returns:
+        The completed child process with captured text output.
+
+    Raises:
+        subprocess.TimeoutExpired: If the child exceeds ``timeout``. Any
+            partial captured output is written to the parent process first.
+    """
+    env = os.environ.copy()
+    if env_updates:
+        env.update(env_updates)
+    if hide_gpu:
+        env["CUDA_VISIBLE_DEVICES"] = ""
+
+    if sys.platform == "win32":
+        source = (
+            "import ctypes as _ctypes;"
+            "_SEM_FAILCRITICALERRORS=0x0001;"
+            "_SEM_NOGPFAULTERRORBOX=0x0002;"
+            "_ctypes.windll.kernel32.SetErrorMode(_SEM_FAILCRITICALERRORS | _SEM_NOGPFAULTERRORBOX);\n"
+            f"{source}"
+        )
+    elif os.name == "posix":
+        source = f"import resource as _resource; _resource.setrlimit(_resource.RLIMIT_CORE, (0, 0));\n{source}"
+
+    try:
+        return subprocess.run(
+            [sys.executable, "-u", "-c", source, *args],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=env,
+        )
+    except subprocess.TimeoutExpired as error:
+        for stream_name, output in (("stdout", error.stdout), ("stderr", error.stderr)):
+            if not output:
+                continue
+            if isinstance(output, bytes):
+                output_text = output.decode(errors="replace")
+            else:
+                output_text = output
+            print(
+                f"Subprocess {stream_name} before timeout:\n{output_text}",
+                file=sys.stderr,
+                end="" if output_text.endswith("\n") else "\n",
+            )
+        raise
+
+
+def _get_importable_test_id(test: unittest.TestCase) -> str:
+    """Return the test ID with a ``__main__`` module replaced by its importable name.
+
+    Running a test file by path names its module ``__main__``, which a child
+    interpreter cannot import. Recover the module name from ``python -m`` or
+    from the file's location relative to the directory holding the ``warp``
+    package. Return the test ID unchanged when neither is available.
+    """
+    test_id = test.id()
+    main_prefix = "__main__."
+    if not test_id.startswith(main_prefix):
+        return test_id
+
+    main_module = sys.modules["__main__"]
+    main_spec = getattr(main_module, "__spec__", None)
+    if main_spec is not None and main_spec.name:
+        module_name = main_spec.name
+    else:
+        main_file = getattr(main_module, "__file__", None)
+        if main_file is None:
+            return test_id
+        package_parent = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        try:
+            relative_path = os.path.relpath(os.path.abspath(main_file), package_parent)
+        except ValueError:
+            # Windows paths on different drives have no relative path.
+            return test_id
+        if relative_path.startswith(os.pardir):
+            return test_id
+        module_name = os.path.splitext(relative_path)[0].replace(os.sep, ".")
+
+    return f"{module_name}.{test_id[len(main_prefix) :]}"
+
+
+def run_test_in_subprocess(
+    test: unittest.TestCase,
+    *,
+    timeout: float = 600,
+    hide_gpu: bool = False,
+    env_updates: Mapping[str, str] | None = None,
+) -> bool:
+    """Run an expected-to-pass test in an isolated child interpreter.
+
+    Call this at the start of a test and return from the test when it returns
+    ``True``. Use ``run_python_subprocess()`` instead when the child is expected
+    to fail or when its output is part of the assertion.
+
+    Args:
+        test: The current test case.
+        timeout: Maximum number of seconds to wait for the child.
+        hide_gpu: Whether to hide GPUs from the child by setting
+            ``CUDA_VISIBLE_DEVICES`` to an empty string.
+        env_updates: Environment variables to add or replace in the inherited
+            child environment.
+
+    Returns:
+        ``True`` in the parent after the child passes and ``False`` in the child
+        so the caller can execute the test body there.
+    """
+
+    test_id = _get_importable_test_id(test)
+    isolation_env = "WARP_ISOLATED_TEST_ID"
+    if os.environ.get(isolation_env) == test_id:
+        return False
+
+    child_env_updates = dict(env_updates or {})
+    child_env_updates[isolation_env] = test_id
+    result = run_python_subprocess(
+        "import unittest as _unittest; _unittest.main(module=None)",
+        test_id,
+        timeout=timeout,
+        hide_gpu=hide_gpu,
+        env_updates=child_env_updates,
+    )
+    if result.returncode != 0:
+        test.fail(
+            f"Isolated test process exited with code {result.returncode}.\n"
+            f"stdout:\n{result.stdout}\n"
+            f"stderr:\n{result.stderr}"
+        )
+
+    return True
+
+
 # if check_output is True any output to stdout will be treated as an error
-def create_test_func(func, device, check_output, device_check=None, **kwargs):
+def create_test_func(func, device, check_output, device_check=None, enable_cpu_blocks=False, **kwargs):
     # pass args to func
     @functools.wraps(func)
     def test_func(self):
-        if device_check is not None:
-            device_check(self, device)
+        previous_enable_cpu_blocks = wp.config.enable_cpu_blocks
+        if enable_cpu_blocks:
+            wp.config.enable_cpu_blocks = True
+        try:
+            if device_check is not None:
+                device_check(self, device)
 
-        if check_output:
-            with CheckOutput(self):
+            if check_output:
+                with CheckOutput(self):
+                    func(self, device, **kwargs)
+            else:
                 func(self, device, **kwargs)
-        else:
-            func(self, device, **kwargs)
+        finally:
+            wp.config.enable_cpu_blocks = previous_enable_cpu_blocks
 
     return test_func
 
@@ -387,7 +654,7 @@ def skip_test_func(self):
 
 
 def sanitize_identifier(s):
-    """replace all non-identifier characters with '_'"""
+    """Replace all non-identifier characters with underscores."""
 
     s = str(s)
     if s.isidentifier():
@@ -480,7 +747,7 @@ def write_junit_results(
     tests_skipped: int,
     test_duration: float,
 ):
-    """Write a JUnit XML from our report data
+    """Write a JUnit XML from our report data.
 
     The report file is needed for GitLab to add test reports in merge requests.
     """
@@ -508,7 +775,7 @@ def write_junit_results(
             failure = ET.SubElement(test_case, "failure", message=str(test_data[4]))
             failure.text = str(test_data[5])  # Stacktrace
         elif test_status == "ERROR":
-            error = ET.SubElement(test_case, "error")
+            error = ET.SubElement(test_case, "error", message=str(test_data[4]))
             error.text = str(test_data[5])  # Stacktrace
         elif test_status == "SKIP":
             skip = ET.SubElement(test_case, "skipped")
@@ -537,6 +804,9 @@ class ParallelJunitTestResult(unittest.TextTestResult):
         super(unittest.TextTestResult, self).startTest(test)
 
     def stopTest(self, test):
+        # addSuccess() already reported CUDA errors from passing tests. For any other
+        # outcome, keep it and only note the error so later failures can name this test.
+        synchronize_after_test(test, test_failed=True)
         super().stopTest(test)
         # Force garbage collection of CPU-side allocations to reduce peak
         # host RSS in parallel test runs.
@@ -554,6 +824,13 @@ class ParallelJunitTestResult(unittest.TextTestResult):
         self.test_record.append((test.__class__.__name__, test._testMethodName, duration, code, message, details))
 
     def addSuccess(self, test):
+        # Runs after tearDown() and cleanups, so a CUDA error from work the test left
+        # outstanding fails the test that caused it
+        try:
+            synchronize_after_test(test)
+        except Exception:
+            self.addError(test, sys.exc_info())
+            return
         super(unittest.TextTestResult, self).addSuccess(test)
         self._add_helper(test, ".", "ok")
         self._record_test(test, "OK")

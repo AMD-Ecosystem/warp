@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import weakref
 from functools import cache
@@ -12,7 +13,7 @@ from numpy import eye
 
 import warp as wp
 import warp._src.utils
-from warp._src.logger import log_warning
+from warp._src import sparse_multi_rhs as _multi_rhs
 from warp._src.types import (
     Array,
     Cols,
@@ -34,6 +35,7 @@ __all__ = [
     "BSR_STATUS_ROW_CAPACITY_EXCEEDED",
     "BSR_STATUS_SUCCESS",
     "BsrMatrix",
+    "BsrTripletMap",
     "bsr_assign",
     "bsr_axpy",
     "bsr_axpy_work_arrays",
@@ -51,6 +53,7 @@ __all__ = [
     "bsr_row_index",
     "bsr_scale",
     "bsr_set_diag",
+    "bsr_set_from_mapped_values",
     "bsr_set_from_triplets",
     "bsr_set_identity",
     "bsr_set_transpose",
@@ -92,12 +95,114 @@ def _mark_apic_deferred_nnz_update(bsr: BsrMatrix, apic_capture) -> None:
     BsrMatrix.__setattr__(bsr, "_apic_deferred_nnz_capture", apic_capture)
 
 
-def _warn_masked_arg_deprecated(func_name: str):
-    log_warning(
-        f"The `masked` argument to {func_name}() is deprecated; pass topology='masked' instead.",
-        category=DeprecationWarning,
-        stacklevel=3,
-    )
+# TODO: Specialize retained storage by reduction mode. An atomic-only map needs
+# to retain only triplet_blocks; the grouped triplet offsets and indices can
+# remain setup scratch. Keep this optimization in the generic sparse map builder
+# rather than adding another FEM-specific connectivity-map path.
+class BsrTripletMap:
+    """Reusable mapping from COO triplets to an existing BSR topology.
+
+    Build this mapping with :func:`bsr_set_from_triplets` through its
+    ``build_mapping`` argument, then update the matrix values with
+    :func:`bsr_set_from_mapped_values`. Every map caches a triplet-to-block
+    lookup for atomic accumulation and block-grouped triplet indices for
+    atomic-free gather reduction.
+
+    Constructing a map preallocates its storage. Passing it as ``build_mapping``
+    then rebuilds it in place, without allocating as long as its capacity covers
+    the triplet count. This allows, for instance, allocating the storage outside
+    of a CUDA graph capture and building the map within it, so that the map
+    does not depend on the graph's lifetime.
+
+    The map is built without host synchronization, so its arrays are sized by
+    the triplet count, which is an upper bound on the destination block count.
+    The actual block count is read on the device from the destination offsets.
+
+    The destination matrix topology must remain unchanged while the map is in
+    use. Its numerical values may be replaced freely.
+
+    Args:
+        capacity: Number of triplets to preallocate storage for. The storage
+          grows as needed when the map is built for more triplets.
+        device: Device on which to allocate the storage.
+    """
+
+    def __init__(self, capacity: int = 0, device: wp.DeviceLike = None):
+        self.triplet_count = 0
+        """Number of input triplets the map was last built for."""
+        self._storage = BsrTripletMap._allocate_storage(capacity, wp.get_device(device))
+        self._dest_nrow = None
+        self._dest_ncol = None
+        self._dest_offsets_ptr = None
+        self._dest_columns_ptr = None
+        self._dest_row_counts_ptr = None
+
+    @staticmethod
+    def _allocate_storage(capacity: int, device) -> tuple[wp.array, wp.array, wp.array]:
+        return tuple(wp.empty(shape=(capacity,), dtype=wp.int32, device=device) for _ in range(3))
+
+    @property
+    def device(self) -> wp._src.context.Device:
+        """Device on which the map storage is allocated."""
+        return self._storage[0].device
+
+    @property
+    def capacity(self) -> int:
+        """Number of triplets the map can be built for without reallocating its storage."""
+        return self._storage[0].shape[0]
+
+    @staticmethod
+    def _view(array: wp.array, count: int) -> wp.array:
+        if count == array.shape[0]:
+            return array
+        if count == 0:
+            return wp.empty(shape=(0,), dtype=array.dtype, device=array.device)
+        return array[:count]
+
+    @property
+    def _block_ends(self) -> wp.array:
+        """End offset in ``_triplet_indices`` of the triplet range of each destination block."""
+        return BsrTripletMap._view(self._storage[0], self.triplet_count)
+
+    @property
+    def _triplet_indices(self) -> wp.array:
+        """Triplet indices grouped by destination block, in the order used by :func:`bsr_set_from_triplets` to sum them."""
+        return BsrTripletMap._view(self._storage[1], self.triplet_count)
+
+    @property
+    def _triplet_blocks(self) -> wp.array:
+        """Destination block index of each triplet, or ``-1`` for discarded triplets."""
+        return BsrTripletMap._view(self._storage[2], self.triplet_count)
+
+    def _reserve(self, triplet_count: int):
+        if triplet_count > self.capacity:
+            self._storage = BsrTripletMap._allocate_storage(triplet_count, self.device)
+
+    def _bind(self, dest: BsrMatrix, triplet_count: int):
+        self.triplet_count = triplet_count
+        self._dest_nrow = dest.nrow
+        self._dest_ncol = dest.ncol
+        self._dest_offsets_ptr = dest.offsets.ptr
+        self._dest_columns_ptr = dest.columns.ptr
+        self._dest_row_counts_ptr = 0 if dest.row_counts is None else dest.row_counts.ptr
+
+    def validate(self, dest: BsrMatrix) -> None:
+        """Raise if ``dest`` dimensions or topology storage differ from those recorded by this map.
+
+        This check compares dimensions and array identities only. It cannot detect
+        topology data modified in place.
+        """
+        if self._dest_offsets_ptr is None:
+            raise ValueError("The triplet map has not been built; pass it to bsr_set_from_triplets() first")
+        row_counts_ptr = 0 if dest.row_counts is None else dest.row_counts.ptr
+        if (
+            dest.nrow != self._dest_nrow
+            or dest.ncol != self._dest_ncol
+            or dest.offsets.ptr != self._dest_offsets_ptr
+            or dest.columns.ptr != self._dest_columns_ptr
+            or row_counts_ptr != self._dest_row_counts_ptr
+        ):
+            raise ValueError("Destination BSR topology storage differs from that used to build the triplet map")
 
 
 class BsrMatrix(Generic[_BlockType]):
@@ -108,9 +213,12 @@ class BsrMatrix(Generic[_BlockType]):
     Attributes:
         nrow (int): Number of rows of blocks.
         ncol (int): Number of columns of blocks.
-        nnz (int):  Upper bound for the number of stored blocks, used for
-          dimensioning launches. For compact matrices this is also the number
-          of active non-zero blocks. See also :meth:`nnz_sync`.
+        nnz (int): Host-side upper bound on the number of stored block slots
+          used by sparse operations, including for dimensioning launches.
+          Topology-changing operations may leave this larger than the active
+          block count, even for compact matrices. The backing arrays may have
+          additional allocated capacity. Call :meth:`nnz_sync` before using
+          ``nnz`` as an exact count.
         offsets (Array[int]): Array of size at least ``1 + nrow`` such that the
           start and capacity end indices of row ``r`` are ``offsets[r]`` and
           ``offsets[r+1]``, respectively.
@@ -121,9 +229,14 @@ class BsrMatrix(Generic[_BlockType]):
           ``row_counts`` is ``None``, in which case all storage in each row is
           active.
         columns (Array[int]): Array of size at least equal to ``nnz`` containing
-          block column indices.
+          block column indices. Entries outside active row ranges are not part
+          of the matrix and may be uninitialized. Matrices built by
+          ``warp.sparse`` store each row's columns in increasing order, and its
+          operations assume that order; keep it when filling these arrays directly.
         values (Array[BlockType]): Array of size at least equal to ``nnz``
-          containing block values.
+          containing block values. Entries outside active row ranges are not
+          part of the matrix and may be uninitialized. Active entries may also
+          be uninitialized after topology-only or structure-only operations.
     """
 
     @property
@@ -170,7 +283,26 @@ class BsrMatrix(Generic[_BlockType]):
         return values_view
 
     def uncompress_rows(self, out: wp.array = None) -> wp.array:
-        """Compute the row index for each non-zero block from the compressed row offsets."""
+        """Compute the row index for each stored block slot from the compressed row offsets.
+
+        For a compact matrix, use :meth:`nnz_sync` before treating the result as
+        COO row data:
+
+        .. code-block:: python
+
+            nnz = matrix.nnz_sync()
+            rows = matrix.uncompress_rows()[:nnz]
+
+        Args:
+            out: Optional one-dimensional integer output array with at least
+              ``nnz`` elements on the matrix's device.
+
+        Returns:
+            A one-dimensional integer array containing the row index for each stored block slot in its first
+            ``nnz`` elements. Entries outside active row ranges are ``-1``. If ``out`` is omitted, Warp
+            allocates an array of length ``nnz`` on the matrix's device. Otherwise, the function returns
+            ``out`` after updating its first ``nnz`` elements; any remaining elements are unchanged.
+        """
         if out is None:
             out = wp.empty(self.nnz, dtype=int, device=self.device)
 
@@ -185,14 +317,16 @@ class BsrMatrix(Generic[_BlockType]):
     def nnz_sync(self) -> int:
         """Synchronize the stored block upper bound from the device ``offsets`` array to the host.
 
-        Ensures that any ongoing transfer of ``offsets[nrow]`` from the device offsets array to the host has completed,
-        or, if none has been scheduled yet, starts a new transfer and waits for it to complete.
+        Copies ``offsets[nrow]`` from the device offsets array to the host and waits for the transfer to complete.
 
-        Then updates the host-side nnz upper bound to match ``offsets[nrow]``, and returns it. For compact matrices,
-        this is the active non-zero block count. For padded matrices, this is the total row-capacity storage size,
-        not necessarily the active non-zero block count.
+        The method then updates the host-side ``nnz`` upper bound to match ``offsets[nrow]``.
 
         See also :meth:`notify_nnz_changed`.
+
+        Returns:
+            The updated host-side ``nnz`` value. For compact matrices, this is the active stored block count.
+            For padded matrices, this is the total row-capacity storage size, not necessarily the active block
+            count.
 
         Raises:
             RuntimeError: If called during a live CUDA graph capture because
@@ -202,14 +336,51 @@ class BsrMatrix(Generic[_BlockType]):
               instead.
         """
 
+        with self._live_readback("nnz_sync", "Provide an explicit nnz_capacity for padded construction, or query"):
+            buf, event = self._setup_nnz_sync_transfer()
+            stream = wp.get_stream(self.device) if self.device.is_cuda else None
+            wp.copy(src=self.offsets, dest=buf, src_offset=self.nrow, count=1, stream=stream)
+
+            if event is not None:
+                stream.record_event(event, external=True)
+                wp.synchronize_event(event)
+            self.nnz = int(buf.numpy()[0])
+        return self.nnz
+
+    def mean_row_count_sync(self) -> float:
+        """Return the mean number of active stored blocks per row of blocks, synchronizing with the device.
+
+        For compact matrices, this reads the stored block count like :meth:`nnz_sync`, which it
+        also updates. For padded matrices, it sums the active block count of each row on the
+        device and reads back the total, so spare row capacity is not counted.
+
+        Returns:
+            The active stored block count divided by ``nrow``, or ``0.0`` for a matrix without rows.
+
+        Raises:
+            RuntimeError: If called during a live CUDA graph capture, which cannot read device values.
+            NotImplementedError: If called during CPU graph capture after a topology update has been
+              recorded.
+        """
+        if self.nrow == 0:
+            return 0.0
+        if self.row_counts is None:
+            return self.nnz_sync() / self.nrow
+        with self._live_readback("mean_row_count_sync", "Query"):
+            total = wp.zeros(1, dtype=int, device=self.device)
+            wp.launch(_bsr_sum_row_counts, self.nrow, [self.row_counts, total], device=self.device)
+            return int(total.numpy()[0]) / self.nrow
+
+    @contextlib.contextmanager
+    def _live_readback(self, method: str, advice: str):
+        """Run a device-to-host readback outside any CPU graph recording, rejecting CUDA captures."""
         if self.device.is_capturing and not self.device.is_cpu:
             raise RuntimeError(
-                "BsrMatrix.nnz_sync() cannot read the block count during a live CUDA graph "
-                "capture because it requires a device-to-host readback. Provide an explicit "
-                "nnz_capacity for padded construction, or query the count outside the capture."
+                f"BsrMatrix.{method}() cannot read the block count during a live CUDA graph "
+                f"capture because it requires a device-to-host readback. {advice} the count outside the capture."
             )
 
-        # A nnz readback reads the current value "now". Under a CPU APIC capture
+        # A readback reads the current value "now". Under a CPU APIC capture
         # the host copy/readback would otherwise be recorded (deferred), leaving
         # the readback buffer uninitialized, so pause recording around it so it
         # runs live and returns the real value.
@@ -220,22 +391,15 @@ class BsrMatrix(Generic[_BlockType]):
         if apic_graph is not None and apic_graph.device.is_cpu and apic_graph.device == self.device:
             if getattr(self, "_apic_deferred_nnz_capture", None) is apic_graph._apic_capture:
                 raise NotImplementedError(
-                    "BsrMatrix.nnz_sync() cannot read a topology update recorded during CPU APIC capture. "
-                    "Call nnz_sync() after graph replay or avoid the readback inside the capture."
+                    f"BsrMatrix.{method}() cannot read a topology update recorded during CPU APIC capture. "
+                    f"Call {method}() after graph replay or avoid the readback inside the capture."
                 )
             paused_graph = capture_pause(device=self.device)
         try:
-            buf, event = self._nnz_transfer_if_any()
-            if buf is None:
-                buf, event = self._copy_nnz_async()
-
-            if event is not None:
-                wp.synchronize_event(event)
-            self.nnz = int(buf.numpy()[0])
+            yield
         finally:
             if paused_graph is not None:
                 capture_resume(paused_graph, device=self.device)
-        return self.nnz
 
     def status_sync(self) -> int:
         """Return the asynchronous sparse status code, synchronizing if needed.
@@ -298,14 +462,13 @@ class BsrMatrix(Generic[_BlockType]):
         matrices.
 
         Args:
-            nnz: New non-zero block count upper bound. If omitted, read from
+            nnz: New stored block count upper bound. If omitted, read from
               ``offsets[nrow]`` unless `nnz_capacity` is provided. The caller
               is responsible for ensuring it is greater or equal to ``offsets[nrow]``.
             nnz_capacity: Optional storage pre-allocation size. If omitted,
               default to `nnz`. The caller is responsible for ensuring it is greater
               or equal to the true ``offsets[nrow]`` value.
         """
-        self._copy_nnz_async()
         if nnz is None:
             if nnz_capacity is None:
                 self.nnz_sync()
@@ -314,42 +477,16 @@ class BsrMatrix(Generic[_BlockType]):
 
         _bsr_ensure_fits(self, nnz=nnz, capacity=nnz_capacity)
 
-    def copy_nnz_async(self) -> None:
-        """Start the asynchronous transfer of ``offsets[nrow]`` from the device offsets array to host.
-
-        Deprecated; prefer :meth:`notify_nnz_changed` instead, which will make sure to resize arrays if necessary.
-        """
-        log_warning(
-            "The `copy_nnz_async` method is deprecated and will be removed in a future version. Prefer `notify_nnz_changed` instead.",
-            category=DeprecationWarning,
-            stacklevel=2,
-        )
-        self._copy_nnz_async()
-
-    def _copy_nnz_async(self) -> tuple[wp.array, wp.Event]:
-        buf, event = self._setup_nnz_transfer()
-        if buf is not None:
-            stream = wp.get_stream(self.device) if self.device.is_cuda else None
-            wp.copy(src=self.offsets, dest=buf, src_offset=self.nrow, count=1, stream=stream)
-            if event is not None:
-                stream.record_event(event, external=True)
-        return buf, event
-
-    def _setup_nnz_transfer(self) -> tuple[wp.array, wp.Event]:
-        buf, event = self._nnz_transfer_if_any()
+    def _setup_nnz_sync_transfer(self) -> tuple[wp.array, wp.Event | None]:
+        buf, event = getattr(self, "_nnz_sync_transfer", (None, None))
         if buf is not None:
             return buf, event
 
         buf, event = _allocate_transfer_buf(self.device)
-        if buf is not None:
-            # buf may still be None if device is currently capturing
-            BsrMatrix.__setattr__(self, "_nnz_transfer", (buf, event))
-            weakref.finalize(self, _redeem_transfer_buf, self.device, buf, event)
+        BsrMatrix.__setattr__(self, "_nnz_sync_transfer", (buf, event))
+        weakref.finalize(self, _redeem_transfer_buf, self.device, buf, event)
 
         return buf, event
-
-    def _nnz_transfer_if_any(self) -> tuple[wp.array, wp.Event]:
-        return getattr(self, "_nnz_transfer", (None, None))
 
     def _ensure_status(self) -> wp.array:
         status = self._status_if_any()
@@ -448,12 +585,6 @@ def _allocate_transfer_buf(device):
     if pool:
         return pool.pop()
 
-    # A CUDA captured stream cannot allocate a fresh transfer buffer mid-capture
-    # (the pooled path handles that). A CPU APIC capture allocates host memory
-    # safely, so let it fall through and complete the readback.
-    if device.is_capturing and not device.is_cpu:
-        return None, None
-
     buf = wp.empty(dtype=int, shape=(1,), device="cpu", pinned=device.is_cuda)
     event = wp.Event(device) if device.is_cuda else None
     all_.append((buf, event))  # keep a reference to the buffer and event, prevent garbage collection before redeem
@@ -477,7 +608,10 @@ def bsr_matrix_t(dtype: BlockType):
         ncol: int
         """Number of columns of blocks."""
         nnz: int
-        """Upper bound for the number of non-zeros."""
+        """Host-side upper bound on stored block slots. The backing arrays may be larger.
+
+        See :meth:`BsrMatrix.nnz_sync`.
+        """
         offsets: wp.array(dtype=int)
         """Array of size at least ``1 + nrow``."""
         row_counts: wp.array(dtype=int)
@@ -503,6 +637,11 @@ def bsr_matrix_t(dtype: BlockType):
         )
 
     return _struct_cache[key]
+
+
+@wp.kernel(enable_backward=False)
+def _bsr_sum_row_counts(row_counts: wp.array[int], total: wp.array[int]):
+    wp.atomic_add(total, 0, row_counts[wp.tid()])
 
 
 @wp.kernel(enable_backward=False)
@@ -580,7 +719,8 @@ def _bsr_set_zero_topology(
         if row_capacity is not None:
             if is_array(row_capacity):
                 bsr.offsets[:1].zero_()
-                warp._src.utils.array_scan(row_capacity, bsr.offsets[1:], inclusive=True)
+                # offsets may be longer than nrow + 1 after shrinking
+                warp._src.utils.array_scan(row_capacity, bsr.offsets[1 : bsr.nrow + 1], inclusive=True)
                 nnz = None
             else:
                 wp.launch(
@@ -838,16 +978,30 @@ def _optional_ctypes_pointer(array: wp.array | None, ctype):
     return None if array is None else ctypes.cast(array.ptr, ctypes.POINTER(ctype))
 
 
-def _optional_ctypes_event(event: wp.Event | None):
-    return None if event is None else event.cuda_event
-
-
 def _bsr_status_message(status: int) -> str:
     if status == _BSR_STATUS_SUCCESS:
         return "success"
     if status == _BSR_STATUS_ROW_CAPACITY_EXCEEDED:
         return "row capacity exceeded"
     return f"unknown status {status}"
+
+
+def _bsr_track_native_compress(src: BsrMatrix, values: wp.array | None, compact: bool) -> None:
+    """Register the arrays a native compression accesses with the active APIC capture, if any.
+
+    Under CPU capture, the native call records the compression instead of running it, so a compact
+    compression leaves the block count unknown until replay.
+    """
+    from warp._src.context import _get_apic_capture_for_device  # noqa: PLC0415
+
+    apic_capture = _get_apic_capture_for_device(src.device)
+    if apic_capture is None:
+        return
+
+    for array in (src.offsets, src.row_counts, src.columns, values):
+        apic_capture.track_array(array)
+    if compact and src.device.is_cpu:
+        _mark_apic_deferred_nnz_update(src, apic_capture)
 
 
 def _bsr_try_native_compress_inplace(src: BsrMatrix, prune_numerical_zeros: bool, compact: bool = False) -> str | None:
@@ -872,10 +1026,11 @@ def _bsr_try_native_compress_inplace(src: BsrMatrix, prune_numerical_zeros: bool
 
     scalar_values = src.scalar_values
     zero_value_mask = _zero_value_masks.get(src.scalar_type, 0) if prune_numerical_zeros else 0
-    nnz_buf, nnz_event = src._setup_nnz_transfer() if compact else (None, None)
+    _bsr_track_native_compress(src, scalar_values, compact)
     with wp.ScopedDevice(src.device):
         native_func(
             src.nrow,
+            src.ncol,
             src.block_size,
             type_size_in_bytes(src.scalar_type),
             scalar_type_code,
@@ -888,8 +1043,6 @@ def _bsr_try_native_compress_inplace(src: BsrMatrix, prune_numerical_zeros: bool
             ctypes.cast(src.columns.ptr, ctypes.POINTER(ctypes.c_int32)),
             ctypes.c_void_p(scalar_values.ptr),
             True,  # compress_values
-            _optional_ctypes_pointer(nnz_buf, ctype=ctypes.c_int32),
-            _optional_ctypes_event(nnz_event),
         )
 
     return None
@@ -933,10 +1086,11 @@ def _bsr_try_native_compress_indices_inplace(
     except AttributeError:
         return "requires native symbolic compression support"
 
-    nnz_buf, nnz_event = src._setup_nnz_transfer() if compact else (None, None)
+    _bsr_track_native_compress(src, values_to_prune, compact)
     with wp.ScopedDevice(src.device):
         native_func(
             src.nrow,
+            src.ncol,
             block_size,
             scalar_size,
             scalar_type_code,
@@ -949,8 +1103,6 @@ def _bsr_try_native_compress_indices_inplace(
             ctypes.cast(src.columns.ptr, ctypes.POINTER(ctypes.c_int32)),
             _optional_ctypes_pointer(values_to_prune, ctype=ctypes.c_int32),
             False,  # compress_values
-            _optional_ctypes_pointer(nnz_buf, ctype=ctypes.c_int32),
-            _optional_ctypes_event(nnz_event),
         )
 
     return None
@@ -992,25 +1144,48 @@ def _bsr_set_from_triplets_native(
     dest_offsets: wp.array,
     dest_row_counts: wp.array | None,
     dest_columns: wp.array,
-    nnz_buf: wp.array | None,
-    nnz_event: wp.Event | None,
 ) -> None:
     from warp._src.context import _get_apic_capture_for_device, runtime  # noqa: PLC0415
 
     device = dest.device
-
-    # from_triplets does a host nnz readback (bsr_offsets[row_count]) after its own
-    # offset kernels, which cannot be captured into a CUDA graph and cannot be
-    # recorded into the APIC byte stream for replay. Reject under a CUDA APIC
-    # capture at this native choke point so direct and internal callers (bsr_mm,
-    # bsr_axpy, ...) are all caught before the device function runs. The CPU path
-    # records APIC_OP_BSR_FROM_TRIPLETS and is unaffected.
     apic_capture = _get_apic_capture_for_device(device)
-    if device.is_cuda and apic_capture is not None:
-        raise NotImplementedError(
-            "APIC capture does not support bsr_set_from_triplets() on CUDA arrays: it requires a host nnz "
-            "readback that cannot be captured. Build the BSR topology outside the captured region."
-        )
+
+    # Empty compact topology still needs a recordable operation on CPU, where
+    # APIC capture defers work instead of executing it. A native call with no
+    # triplets emits no semantic record, while zero_() is captured on both CPU
+    # and CUDA.
+    if nnz == 0:
+        if not masked:
+            dest_offsets.zero_()
+            if dest_row_counts is not None:
+                dest_row_counts.zero_()
+            if device.is_cpu and apic_capture is not None:
+                _mark_apic_deferred_nnz_update(dest, apic_capture)
+        return
+
+    if apic_capture is not None:
+        if summed_triplet_offsets is None and summed_triplet_indices is None:
+            summed_triplet_offsets = wp.empty(shape=(nnz,), dtype=wp.int32, device=device)
+            summed_triplet_indices = wp.empty(shape=(nnz,), dtype=wp.int32, device=device)
+        elif summed_triplet_offsets is None or summed_triplet_indices is None:
+            raise RuntimeError("APIC capture requires both summed-triplet work arrays")
+
+        # Register every semantic input and output before the native recorder
+        # resolves their pointers, including capture-scoped scratch allocations.
+        for array in (
+            rows,
+            columns,
+            values,
+            count,
+            summed_triplet_offsets,
+            summed_triplet_indices,
+            dest_offsets,
+            dest_row_counts,
+            dest_columns,
+        ):
+            apic_capture.track_array(array)
+        if device.is_cpu:
+            _mark_apic_deferred_nnz_update(dest, apic_capture)
 
     if device.is_cpu:
         native_func = runtime.core.wp_bsr_matrix_from_triplets_host
@@ -1037,8 +1212,6 @@ def _bsr_set_from_triplets_native(
             ctypes.cast(dest_offsets.ptr, ctypes.POINTER(ctypes.c_int32)),
             _optional_ctypes_pointer(dest_row_counts, ctype=ctypes.c_int32),
             ctypes.cast(dest_columns.ptr, ctypes.POINTER(ctypes.c_int32)),
-            _optional_ctypes_pointer(nnz_buf, ctype=ctypes.c_int32),
-            _optional_ctypes_event(nnz_event),
         )
 
 
@@ -1141,6 +1314,38 @@ def _bsr_set_from_triplets_masked_values(
         wp.atomic_add(bsr_values, block, i, j, values[triplet, i, j])
 
 
+@wp.kernel(module="unique")
+def _bsr_set_from_mapped_values_atomic(
+    triplet_blocks: wp.array(dtype=int),
+    triplet_values: wp.array3d(dtype=Any),
+    bsr_values: wp.array3d(dtype=Any),
+):
+    triplet, i, j = wp.tid()
+    block = triplet_blocks[triplet]
+    if block >= 0:
+        wp.atomic_add(bsr_values, block, i, j, triplet_values[triplet, i, j])
+
+
+@wp.kernel(enable_backward=False)
+def _bsr_set_triplet_blocks_from_summed(
+    row_count: int,
+    bsr_offsets: wp.array(dtype=int),
+    summed_triplet_offsets: wp.array(dtype=int),
+    summed_triplet_indices: wp.array(dtype=int),
+    triplet_blocks: wp.array(dtype=int),
+):
+    block = wp.tid()
+
+    # Launched over the triplet count; the actual block count is only known on device
+    if block >= bsr_offsets[row_count]:
+        return
+
+    beg = 0 if block == 0 else summed_triplet_offsets[block - 1]
+    end = summed_triplet_offsets[block]
+    for index in range(beg, end):
+        triplet_blocks[summed_triplet_indices[index]] = block
+
+
 @wp.kernel(enable_backward=False)
 def _bsr_set_from_triplets_padded_scatter_compact_topology(
     compact_offsets: wp.array(dtype=int),
@@ -1208,9 +1413,9 @@ def bsr_set_from_triplets(
     values: Array[Scalar | BlockType[Rows, Cols, Scalar]] | None = None,
     count: Array[int] | None = None,
     prune_numerical_zeros: bool = True,
-    masked: bool = False,
     topology: Literal["compact", "masked", "padded"] | None = None,
-):
+    build_mapping: BsrTripletMap | bool | None = None,
+) -> BsrTripletMap | None:
     """Fill a BSR matrix with values defined by coordinate-oriented (COO) triplets, discarding existing blocks.
 
     The first dimension of the three input arrays must match and indicates the number of COO triplets.
@@ -1219,31 +1424,51 @@ def bsr_set_from_triplets(
         dest: Sparse matrix to populate.
         rows: Row index for each non-zero.
         columns: Columns index for each non-zero.
-        values: Block values for each non-zero. Must be either a one-dimensional array with data type identical
-          to the ``dest`` matrix's block type, or a 3d array with data type equal to the ``dest`` matrix's scalar type.
+        values: Block values for each non-zero. Must be contiguous and either a one-dimensional array with data type
+          identical to the ``dest`` matrix's block type, or a 3d array with data type equal to the ``dest`` matrix's
+          scalar type.
           If ``None``, the values array of the resulting matrix will be allocated but uninitialized.
         count: Single-element array indicating the number of triplets. If ``None``, the number of triplets is determined from the shape of
           ``rows`` and ``columns`` arrays.
         prune_numerical_zeros: If ``True``, will ignore the zero-valued blocks.
-        masked: Deprecated. Use ``topology="masked"`` instead. If ``True``,
-          ignore blocks that are not existing non-zeros of ``dest``.
         topology: Optional topology policy. ``"compact"`` keeps the existing
-          compact rebuild behavior, ``"masked"`` is equivalent to
-          the deprecated ``masked=True``, and ``"padded"`` writes the compacted triplet
+          compact rebuild behavior, ``"masked"`` updates only existing non-zero
+          blocks of ``dest``, and ``"padded"`` writes the compacted triplet
           topology into existing destination row capacity and records capacity
           overflow in ``dest.status_sync()``.
+        build_mapping: If ``True``, build and return a new reusable mapping from
+          the input entries to the compact destination blocks, see :class:`BsrTripletMap`.
+          If a :class:`BsrTripletMap`, rebuild that mapping in place, reusing its
+          storage, and return it. This is only supported for ``topology="compact"``
+          and requires ``prune_numerical_zeros=False``.
+
+    Returns:
+        The built :class:`BsrTripletMap` when ``build_mapping`` is provided; otherwise ``None``.
     """
     if topology is None:
-        topology = "masked" if masked else "compact"
+        topology = "compact"
     elif topology not in ("compact", "masked", "padded"):
         raise ValueError(f"Unsupported topology policy: {topology}")
-    elif masked and topology != "masked":
-        raise ValueError("Cannot pass masked=True with a non-masked topology policy")
-
-    if masked:
-        _warn_masked_arg_deprecated("bsr_set_from_triplets")
 
     masked = topology == "masked"
+
+    if build_mapping is None or build_mapping is False:
+        mapping = None
+    elif build_mapping is True:
+        mapping = BsrTripletMap(device=dest.device)
+    elif isinstance(build_mapping, BsrTripletMap):
+        mapping = build_mapping
+        if mapping.device != dest.device:
+            raise ValueError(
+                f"Mapping and destination must reside on the same device, got {mapping.device} and {dest.device}"
+            )
+    else:
+        raise TypeError(f"build_mapping must be None, a bool or a BsrTripletMap, got {type(build_mapping)}")
+
+    if mapping is not None and topology != "compact":
+        raise ValueError('build_mapping requires topology="compact"')
+    if mapping is not None and prune_numerical_zeros:
+        raise ValueError("build_mapping requires prune_numerical_zeros=False")
 
     if rows.device != columns.device or rows.device != dest.device:
         raise ValueError(
@@ -1268,7 +1493,7 @@ def bsr_set_from_triplets(
         if count.dtype != wp.int32:
             raise TypeError("Count array must be of type int32")
 
-    # Accept either array1d(dtype) or contiguous array3d(scalar_type) as values
+    # Accept either contiguous array1d(dtype) or contiguous array3d(scalar_type) as values
     if values is not None:
         if values.device != rows.device:
             raise ValueError(f"Values and rows must reside on the same device, got {values.device} and {rows.device}")
@@ -1296,13 +1521,15 @@ def bsr_set_from_triplets(
         else:
             raise ValueError(f"Number of dimension for values array should be 1 or 3, got {values.ndim}")
 
-        if prune_numerical_zeros and not values.is_contiguous:
-            raise ValueError("Values array should be contiguous for numerical zero pruning")
+        if not values.is_contiguous:
+            raise ValueError("Values array must be contiguous")
 
     nnz = rows.shape[0]
     if nnz == 0:
         bsr_set_zero(dest, topology=topology)
-        return
+        if mapping is not None:
+            mapping._bind(dest, 0)
+        return mapping
 
     if topology == "padded":
         _bsr_ensure_independent_row_counts(dest, preserve_row_counts=False)
@@ -1316,27 +1543,16 @@ def bsr_set_from_triplets(
         from warp._src.context import _get_apic_capture_for_device  # noqa: PLC0415
 
         apic_capture = _get_apic_capture_for_device(device) if device.is_cpu else None
-        cpu_apic_capture = apic_capture is not None
 
         compact_offsets = wp.empty(shape=(dest.nrow + 1,), dtype=wp.int32, device=device)
         compact_columns = wp.empty(shape=(nnz,), dtype=wp.int32, device=device)
-        needs_summed_triplets = values is not None or cpu_apic_capture
+        needs_summed_triplets = values is not None or apic_capture is not None
         summed_triplet_offsets = (
             wp.empty(shape=(nnz,), dtype=wp.int32, device=device) if needs_summed_triplets else None
         )
         summed_triplet_indices = (
             wp.empty(shape=(nnz,), dtype=wp.int32, device=device) if needs_summed_triplets else None
         )
-        if cpu_apic_capture:
-            apic_capture.track_array(rows)
-            apic_capture.track_array(columns)
-            apic_capture.track_array(values)
-            apic_capture.track_array(summed_triplet_offsets)
-            apic_capture.track_array(summed_triplet_indices)
-            apic_capture.track_array(compact_offsets)
-            apic_capture.track_array(compact_columns)
-            apic_capture.track_array(count)
-
         _bsr_set_from_triplets_native(
             dest,
             rows,
@@ -1351,8 +1567,6 @@ def bsr_set_from_triplets(
             compact_offsets,
             None,
             compact_columns,
-            None,
-            None,
         )
 
         compact_blocks = (
@@ -1392,7 +1606,7 @@ def bsr_set_from_triplets(
                     ],
                 )
 
-        return
+        return None
 
     if masked:
         dest.values.zero_()
@@ -1423,36 +1637,23 @@ def bsr_set_from_triplets(
     scalar_type = dest.scalar_type
     zero_value_mask = _zero_value_masks.get(scalar_type, 0) if prune_numerical_zeros and values is not None else 0
 
-    apic_capture = None
-    cpu_apic_capture = False
-    if device.is_cpu:
-        from warp._src.context import _get_apic_capture_for_device  # noqa: PLC0415
+    from warp._src.context import _get_apic_capture_for_device  # noqa: PLC0415
 
-        apic_capture = _get_apic_capture_for_device(device)
-        cpu_apic_capture = apic_capture is not None
-
-    nnz_buf, nnz_event = dest._setup_nnz_transfer()
-    needs_summed_triplets = values is not None or cpu_apic_capture
-    summed_triplet_offsets = wp.empty(shape=(nnz,), dtype=wp.int32, device=device) if needs_summed_triplets else None
-    summed_triplet_indices = wp.empty(shape=(nnz,), dtype=wp.int32, device=device) if needs_summed_triplets else None
-
-    if device.is_cpu:
-        # On CPU the topology build dispatches to wp_bsr_matrix_from_triplets_host,
-        # which records an APIC_OP_BSR_FROM_TRIPLETS op under capture. Track the
-        # input/output base regions first so the recorded op references real
-        # region IDs (matches the sort / runlength_encode tracking).
-        if cpu_apic_capture:
-            apic_capture.track_array(rows)
-            apic_capture.track_array(columns)
-            apic_capture.track_array(values)
-            apic_capture.track_array(summed_triplet_offsets)
-            apic_capture.track_array(summed_triplet_indices)
-            apic_capture.track_array(dest.offsets)
-            apic_capture.track_array(dest.columns)
-            apic_capture.track_array(dest.row_counts)
-            apic_capture.track_array(count)
-            apic_capture.track_array(nnz_buf)
-            _mark_apic_deferred_nnz_update(dest, apic_capture)
+    apic_capture = _get_apic_capture_for_device(device)
+    if mapping is not None:
+        # The summed triplet arrays are retained by the mapping for gather reduction
+        mapping._reserve(nnz)
+        summed_triplet_offsets, summed_triplet_indices, triplet_blocks = (
+            BsrTripletMap._view(array, nnz) for array in mapping._storage
+        )
+    else:
+        needs_summed_triplets = values is not None or apic_capture is not None
+        summed_triplet_offsets = (
+            wp.empty(shape=(nnz,), dtype=wp.int32, device=device) if needs_summed_triplets else None
+        )
+        summed_triplet_indices = (
+            wp.empty(shape=(nnz,), dtype=wp.int32, device=device) if needs_summed_triplets else None
+        )
 
     _bsr_set_from_triplets_native(
         dest,
@@ -1468,8 +1669,6 @@ def bsr_set_from_triplets(
         dest.offsets,
         dest.row_counts,
         dest.columns,
-        nnz_buf,
-        nnz_event,
     )
 
     if values is not None:
@@ -1490,6 +1689,93 @@ def bsr_set_from_triplets(
     if not masked:
         _bsr_set_compact_row_counts(dest)
 
+    if mapping is not None:
+        # The native sort already grouped triplets by destination block, in the order used to
+        # accumulate their values; only the triplet-to-block lookup is missing. Launch over the
+        # triplet count, which bounds the block count, so that no host synchronization is required.
+        triplet_blocks.fill_(-1)
+        wp.launch(
+            _bsr_set_triplet_blocks_from_summed,
+            dim=nnz,
+            device=device,
+            inputs=[dest.nrow, dest.offsets, summed_triplet_offsets, summed_triplet_indices, triplet_blocks],
+        )
+        mapping._bind(dest, nnz)
+
+    return mapping
+
+
+def bsr_set_from_mapped_values(
+    dest: BsrMatrix[BlockType[Rows, Cols, Scalar]],
+    mapping: BsrTripletMap,
+    values: Array[Scalar | BlockType[Rows, Cols, Scalar]],
+    reduction: Literal["gather", "atomic"] = "gather",
+) -> None:
+    """Set BSR values using a precomputed value-to-topology mapping.
+
+    Unlike :func:`bsr_set_from_triplets`, this function does no symbolic
+    topology work. ``reduction="gather"`` assigns one thread per destination
+    block coefficient and is atomic-free; it sums duplicate entries in the same
+    order as :func:`bsr_set_from_triplets`. ``reduction="atomic"`` assigns one
+    thread per input value coefficient.
+
+    The gather launch is dimensioned by the host-side ``dest.nnz`` upper bound.
+    Calling :meth:`BsrMatrix.nnz_sync` once after building the map, outside of
+    graph capture, tightens that bound for all subsequent calls.
+
+    Args:
+        dest: Matrix whose topology was used to build ``mapping``.
+        mapping: Reusable map built by :func:`bsr_set_from_triplets` through its ``build_mapping`` argument.
+        values: Contiguous array containing the current numerical value for every mapped input.
+        reduction: Numerical duplicate-reduction strategy.
+    """
+    if not isinstance(mapping, BsrTripletMap):
+        raise TypeError("Mapping must be a BsrTripletMap")
+    mapping.validate(dest)
+    if values.device != dest.device:
+        raise ValueError(
+            f"Values and destination must reside on the same device, got {values.device} and {dest.device}"
+        )
+    if values.shape[0] != mapping.triplet_count:
+        raise ValueError(f"Values must contain {mapping.triplet_count} triplets, got first dimension {values.shape[0]}")
+    if not values.is_contiguous:
+        raise ValueError("Values array must be contiguous")
+    if values.ndim == 1:
+        if not types_equal(values.dtype, dest.values.dtype):
+            raise ValueError(
+                f"Values array type must correspond to the destination block type, got "
+                f"{type_repr(values.dtype)} and {type_repr(dest.values.dtype)}"
+            )
+    elif values.ndim == 3:
+        if values.shape[1:] != dest.block_shape or type_scalar_type(values.dtype) != dest.scalar_type:
+            raise ValueError(
+                f"Values trailing shape and scalar type must match destination blocks {dest.block_shape} "
+                f"of {type_repr(dest.scalar_type)}"
+            )
+    else:
+        raise ValueError(f"Number of dimensions for values must be one or three, got {values.ndim}")
+    if reduction not in ("gather", "atomic"):
+        raise ValueError(f"Unsupported mapped reduction '{reduction}', expected 'gather' or 'atomic'")
+
+    values_3d = _as_3d_array(values, dest.block_shape)
+    if reduction == "gather":
+        wp.launch(
+            _bsr_accumulate_triplet_values,
+            dim=(min(dest.nnz, mapping.triplet_count), *dest.block_shape),
+            device=dest.device,
+            inputs=[dest.nrow, mapping._block_ends, mapping._triplet_indices, values_3d, dest.offsets],
+            outputs=[dest.scalar_values],
+        )
+    else:
+        dest.values[: dest.nnz].zero_()
+        wp.launch(
+            _bsr_set_from_mapped_values_atomic,
+            dim=(mapping.triplet_count, *dest.block_shape),
+            device=dest.device,
+            inputs=[mapping._triplet_blocks, values_3d],
+            outputs=[dest.scalar_values],
+        )
+
 
 def bsr_from_triplets(
     rows_of_blocks: int,
@@ -1506,14 +1792,29 @@ def bsr_from_triplets(
     allocate with :func:`bsr_zeros` using ``row_capacity`` and then call :func:`bsr_set_from_triplets`
     with ``topology="padded"``.
 
+    This function sums duplicate coordinates. When ``prune_numerical_zeros=True``, it omits zero-valued input
+    blocks.
+
+    Use :func:`bsr_copy` to copy a matrix or change its scalar type or block shape. Use :func:`bsr_compress`
+    to pack active blocks into compact storage and optionally prune explicit zeros. Neither operation requires
+    converting the matrix back to COO.
+
     Args:
         rows_of_blocks: Number of rows of blocks.
         cols_of_blocks: Number of columns of blocks.
         rows: Row index for each non-zero.
         columns: Columns index for each non-zero.
-        values: Block values for each non-zero. Must be either a one-dimensional array with data type identical
-          to the ``dest`` matrix's block type, or a 3d array with data type equal to the ``dest`` matrix's scalar type.
+        values: Block values for each non-zero. Must be contiguous and either a one-dimensional array with data type
+          identical to the matrix block type, or a 3d array with data type equal to the matrix scalar type.
         prune_numerical_zeros: If ``True``, will ignore the zero-valued blocks.
+
+    Returns:
+        A compact BSR matrix containing the summed triplets. The matrix can have fewer active blocks than
+        input triplets, while ``nnz`` initially remains equal to the input array length. Call
+        :meth:`BsrMatrix.nnz_sync` to obtain the exact compact count before slicing ``columns`` and
+        ``values``. Entries beyond the active count are not part of the matrix and may be uninitialized.
+        If nonzero duplicate blocks sum to zero, the matrix retains an active explicit-zero block until
+        it is pruned by :func:`bsr_compress`.
     """
 
     if values.ndim == 3:
@@ -1534,10 +1835,12 @@ def bsr_compress(
     prune_numerical_zeros: bool = True,
     inplace: bool = False,
     topology: Literal["compact", "padded"] | None = None,
+    structure_only: bool = False,
 ) -> BsrMatrix[BlockType[Rows, Cols, Scalar]]:
     """Compress the active blocks of ``src`` and return ``src``.
 
-    Slack entries outside ``offsets[row]:offsets[row] + row_counts[row]`` are ignored. When
+    Slack entries outside ``offsets[row]:offsets[row] + row_counts[row]`` are ignored, as are
+    blocks whose column index is negative or not less than ``src.ncol``. When
     ``inplace=False``, the topology is rebuilt natively from active row and
     column data, and values are accumulated with differentiable Warp kernels.
     When ``inplace=True``, entries are sorted and coalesced independently
@@ -1563,6 +1866,10 @@ def bsr_compress(
           ``"compact"``. ``"padded"`` preserves existing row capacity; it
           cannot report row-capacity overflow because compression never
           increases the active block count.
+        structure_only: If ``True``, sort and coalesce only the active
+          column indices, without reading or moving values. This always works
+          in place and invalidates the association between existing values and
+          columns. ``prune_numerical_zeros`` and ``inplace`` are ignored.
     """
 
     if not isinstance(src, BsrMatrix):
@@ -1572,6 +1879,27 @@ def bsr_compress(
         topology = "compact"
     elif topology not in ("compact", "padded"):
         raise ValueError(f"Unsupported topology policy: {topology}")
+
+    if structure_only:
+        compact = topology == "compact"
+        if not compact:
+            _bsr_ensure_independent_row_counts(src)
+        native_error = (
+            _bsr_try_native_compress_indices_inplace(
+                src,
+                values=None,
+                prune_numerical_zeros=False,
+                compact=compact,
+            )
+            if src.nrow > 0
+            else None
+        )
+        if native_error is not None:
+            raise RuntimeError(f"bsr_compress(..., structure_only=True) {native_error}")
+
+        if compact:
+            _bsr_set_compact_row_counts(src)
+        return src
 
     if inplace:
         compact = topology == "compact"
@@ -1699,13 +2027,13 @@ class _BsrScalingExpression(_BsrExpression):
 
     # Overloaded math operators
     def __add__(self, y):
-        return bsr_axpy(y, bsr_copy(self.mat), alpha=self.scale)
+        return bsr_axpy(y, bsr_copy(self.mat), beta=self.scale)
 
     def __radd__(self, x):
         return bsr_axpy(x, bsr_copy(self.mat), beta=self.scale)
 
     def __sub__(self, y):
-        return bsr_axpy(y, bsr_copy(self.mat), alpha=-self.scale)
+        return bsr_axpy(y, bsr_copy(self.mat), alpha=-1.0, beta=self.scale)
 
     def __rsub__(self, x):
         return bsr_axpy(x, bsr_copy(self.mat), beta=-self.scale)
@@ -2220,7 +2548,6 @@ def bsr_assign(
     dest: BsrMatrix[BlockType[Rows, Cols, Scalar]],
     src: BsrMatrixOrExpression[BlockType[Any, Any, Any]],
     structure_only: bool = False,
-    masked: bool = False,
     topology: Literal["compact", "masked", "padded"] | None = None,
 ):
     """Copy the content of the ``src`` BSR matrix to ``dest``.
@@ -2232,10 +2559,8 @@ def bsr_assign(
       structure_only: If ``True``, only the non-zero indices are copied, and uninitialized value storage is allocated
         to accommodate at least ``src.nnz`` blocks. If ``structure_only`` is ``False``, values are also copied with implicit
         casting if the two matrices use distinct scalar types.
-      masked: Deprecated. Use ``topology="masked"`` instead. If ``True``, keep
-        the non-zero topology of ``dest`` unchanged.
       topology: Optional topology policy. ``"compact"`` keeps the existing
-        compact rebuild behavior, ``"masked"`` is equivalent to the deprecated ``masked=True``,
+        compact rebuild behavior, ``"masked"`` keeps the non-zero topology of ``dest`` unchanged,
         and ``"padded"`` copies each source row into existing destination row
         capacity without changing ``dest.offsets`` and records capacity
         overflow in ``dest.status_sync()``.
@@ -2247,14 +2572,9 @@ def bsr_assign(
         raise ValueError("Source and destination matrices must reside on the same device")
 
     if topology is None:
-        topology = "masked" if masked else "compact"
+        topology = "compact"
     elif topology not in ("compact", "masked", "padded"):
         raise ValueError(f"Unsupported topology policy: {topology}")
-    elif masked and topology != "masked":
-        raise ValueError("Cannot pass masked=True with a non-masked topology policy")
-
-    if masked:
-        _warn_masked_arg_deprecated("bsr_assign")
 
     masked = topology == "masked"
 
@@ -2367,7 +2687,6 @@ def bsr_assign(
             _bsr_ensure_fits(dest, nnz=nnz_alloc)
 
             # Compute destination offsets from triplets
-            nnz_buf, nnz_event = dest._setup_nnz_transfer()
             _bsr_set_from_triplets_native(
                 dest=dest,
                 rows=dest_rows,
@@ -2382,8 +2701,6 @@ def bsr_assign(
                 dest_offsets=dest.offsets,
                 dest_row_counts=None,
                 dest_columns=dest.columns,
-                nnz_buf=nnz_buf,
-                nnz_event=nnz_event,
             )
             _bsr_set_compact_row_counts(dest)
 
@@ -2597,7 +2914,6 @@ def _bsr_transpose_values(
 def bsr_set_transpose(
     dest: BsrMatrix[BlockType[Cols, Rows, Scalar]],
     src: BsrMatrixOrExpression[BlockType[Rows, Cols, Scalar]],
-    masked: bool = False,
     topology: Literal["compact", "masked", "padded"] | None = None,
 ):
     """Assign the transposed matrix ``src`` to matrix ``dest``.
@@ -2605,11 +2921,9 @@ def bsr_set_transpose(
     Args:
         dest: Sparse matrix to populate.
         src: Sparse matrix to transpose.
-        masked: Deprecated. Use ``topology="masked"`` instead. If ``True``,
-          keep the non-zero topology of ``dest`` unchanged.
         topology: Optional topology policy. ``"compact"`` keeps the existing
-          compact rebuild behavior, ``"masked"`` is equivalent to
-          the deprecated ``masked=True``, and ``"padded"`` writes the transposed active
+          compact rebuild behavior, ``"masked"`` keeps the non-zero topology of
+          ``dest`` unchanged, and ``"padded"`` writes the transposed active
           topology into existing destination row capacity and records capacity
           overflow in ``dest.status_sync()``.
     """
@@ -2617,14 +2931,9 @@ def bsr_set_transpose(
     src, src_scale = _extract_matrix_and_scale(src)
 
     if topology is None:
-        topology = "masked" if masked else "compact"
+        topology = "compact"
     elif topology not in ("compact", "masked", "padded"):
         raise ValueError(f"Unsupported topology policy: {topology}")
-    elif masked and topology != "masked":
-        raise ValueError("Cannot pass masked=True with a non-masked topology policy")
-
-    if masked:
-        _warn_masked_arg_deprecated("bsr_set_transpose")
 
     masked = topology == "masked"
 
@@ -2787,7 +3096,6 @@ def bsr_set_transpose(
                 None,  # status
             )
 
-            dest._copy_nnz_async()
             _bsr_set_compact_row_counts(dest)
 
     wp.launch(
@@ -3303,7 +3611,6 @@ def bsr_axpy(
     y: BsrMatrix[BlockType[Rows, Cols, Scalar]] | None = None,
     alpha: Scalar = 1.0,
     beta: Scalar = 1.0,
-    masked: bool = False,
     work_arrays: bsr_axpy_work_arrays | None = None,
     topology: Literal["compact", "masked", "padded"] | None = None,
 ) -> BsrMatrix[BlockType[Rows, Cols, Scalar]]:
@@ -3316,14 +3623,12 @@ def bsr_axpy(
         y: Mutable second operand and output matrix. If ``y`` is not provided, it will be allocated and treated as zero.
         alpha: Uniform scaling factor for ``x``.
         beta: Uniform scaling factor for ``y``.
-        masked: Deprecated. Use ``topology="masked"`` instead. If ``True``,
-          keep the non-zero topology of ``y`` unchanged.
         work_arrays: In most cases, this function will require the use of temporary storage.
           This storage can be reused across calls by passing an instance of
           :class:`bsr_axpy_work_arrays` in ``work_arrays``.
         topology: Optional topology policy. ``"compact"`` keeps the existing
-          compact rebuild behavior, ``"masked"`` is equivalent to
-          the deprecated ``masked=True``, and ``"padded"`` writes the result topology into
+          compact rebuild behavior, ``"masked"`` keeps the non-zero topology of
+          ``y`` unchanged, and ``"padded"`` writes the result topology into
           existing destination row capacity and records capacity overflow in
           ``y.status_sync()``.
     """
@@ -3332,14 +3637,9 @@ def bsr_axpy(
     alpha *= x_scale
 
     if topology is None:
-        topology = "masked" if masked else "compact"
+        topology = "compact"
     elif topology not in ("compact", "masked", "padded"):
         raise ValueError(f"Unsupported topology policy: {topology}")
-    elif masked and topology != "masked":
-        raise ValueError("Cannot pass masked=True with a non-masked topology policy")
-
-    if masked:
-        _warn_masked_arg_deprecated("bsr_axpy")
 
     masked = topology == "masked"
 
@@ -3517,8 +3817,6 @@ def bsr_axpy(
         _bsr_ensure_fits(y, nnz=sum_nnz)
 
         old_y_nnz = y_nnz
-        nnz_buf, nnz_event = y._setup_nnz_transfer()
-
         _bsr_set_from_triplets_native(
             dest=y,
             rows=work_arrays._sum_rows,
@@ -3533,8 +3831,6 @@ def bsr_axpy(
             dest_offsets=y.offsets,
             dest_row_counts=None,
             dest_columns=y.columns,
-            nnz_buf=nnz_buf,
-            nnz_event=nnz_event,
         )
         _bsr_set_compact_row_counts(y)
 
@@ -3838,9 +4134,10 @@ def make_bsr_mm_compute_values_tiled_outer(subblock_rows, subblock_cols, block_d
         col_count = (block_end - block_beg) * block_depth
 
         mm_col = mm_cols[mm_block]
+        # Column indices are nonnegative and block depth is positive, so truncating division is exact.
         if use_triplets:
             for col in range(lane, col_count, tile_size):
-                tpl_block = col // wp.static(block_depth)
+                tpl_block = col / wp.static(block_depth)
                 block_col = col - tpl_block * wp.static(block_depth)
                 tpl_block += block_beg
 
@@ -3853,7 +4150,7 @@ def make_bsr_mm_compute_values_tiled_outer(subblock_rows, subblock_cols, block_d
                     )
         else:
             for col in range(lane, col_count, tile_size):
-                x_block = col // wp.static(block_depth)
+                x_block = col / wp.static(block_depth)
                 block_col = col - x_block * wp.static(block_depth)
                 x_block += block_beg
 
@@ -3868,7 +4165,8 @@ def make_bsr_mm_compute_values_tiled_outer(subblock_rows, subblock_cols, block_d
         mm_val = wp.tile_sum(wp.tile(lane_val, preserve_type=True))[0]
 
         for coef in range(lane, wp.static(subblock_cols * subblock_rows), tile_size):
-            br = coef // subblock_cols
+            # Coefficient indices are nonnegative and the column count is positive.
+            br = coef / subblock_cols
             bc = coef - br * subblock_cols
             if br < brow_count and bc < bcol_count:
                 mm_values[mm_block, br + brow_off, bc + bcol_off] += mm_val[br, bc] * alpha
@@ -4054,6 +4352,20 @@ def _bsr_mm_add_scaled_existing_values(
     )
 
 
+def _validate_tile_size(device: wp._src.context.Device, tile_size: int) -> None:
+    """Raise if ``device`` can't run an explicitly requested ``tile_size`` threads per block.
+
+    CPU launches run one thread per block unless ``wp.config.enable_cpu_blocks`` is set,
+    and the tiled kernels need every lane of a tile in the same block.
+    """
+    if tile_size > 0 and wp._src.context._resolve_launch_block_dim(device, tile_size) != tile_size:
+        raise ValueError(
+            f"tile_size={tile_size} needs {tile_size} threads per block, but CPU launches run one thread "
+            "per block unless wp.config.enable_cpu_blocks is True. Enable it, or pass tile_size=0 to "
+            "choose automatically or a negative tile_size to disable tiles."
+        )
+
+
 def _bsr_mm_compute_values_dispatch(
     x: BsrMatrix,
     y: BsrMatrix,
@@ -4075,6 +4387,7 @@ def _bsr_mm_compute_values_dispatch(
     device = z.device
     max_subblock_dim = 12
     if tile_size > 0:
+        # bsr_mm() already rejected tile sizes the device can't run.
         use_tiles = True
     elif tile_size < 0:
         use_tiles = False
@@ -4164,7 +4477,6 @@ def bsr_mm(
     z: BsrMatrix[BlockType[Rows, Cols, Scalar]] | None = None,
     alpha: Scalar = 1.0,
     beta: Scalar = 0.0,
-    masked: bool = False,
     work_arrays: bsr_mm_work_arrays | None = None,
     reuse_topology: bool = False,
     tile_size: int = 0,
@@ -4188,8 +4500,6 @@ def bsr_mm(
         z: Mutable affine operand and result matrix. If ``z`` is not provided, it will be allocated and treated as zero.
         alpha: Uniform scaling factor for the ``x @ y`` product
         beta: Uniform scaling factor for ``z``
-        masked: Deprecated. Use ``topology="masked"`` instead. If ``True``,
-          keep the non-zero topology of ``z`` unchanged.
         work_arrays: In most cases, this function will require the use of temporary storage.
           This storage can be reused across calls by passing an instance of
           :class:`bsr_mm_work_arrays` in ``work_arrays``.
@@ -4201,13 +4511,20 @@ def bsr_mm(
         max_new_nnz: If provided, the maximum number of non-zeros for the matrix-matrix product result
            (not counting the existing non-zeros in ``z``).
         tile_size: If a positive integer, use tiles of this size to compute the matrix-matrix product.
-          If negative, disable tile-based computation. Defaults to ``0``, which determines whether to
-          use tiles using using an heuristic based on the matrix shape and number of non-zeros..
+          On CPU, values greater than ``1`` require :attr:`warp.config.enable_cpu_blocks` and otherwise
+          raise a :class:`ValueError`. If negative, disable tile-based computation. Defaults to ``0``,
+          which determines whether to use tiles using a heuristic based on the matrix shape and number of non-zeros.
         topology: Optional topology policy. ``"compact"`` keeps the existing
-          compact rebuild behavior, ``"masked"`` is equivalent to
-          the deprecated ``masked=True``, and ``"padded"`` writes the result topology into
+          compact rebuild behavior, ``"masked"`` keeps the non-zero topology of
+          ``z`` unchanged, and ``"padded"`` writes the result topology into
           existing destination row capacity and records capacity overflow in
           ``z.status_sync()``.
+
+    When recorded on a :class:`warp.Tape`, the product is differentiable with respect to the values of ``x``,
+    ``y`` and the input ``z``, restricted to their respective non-zero topologies. Differentiating a product in
+    which ``z`` aliases ``x`` or ``y`` is not supported. While a tape is recording, a product that rebuilds the
+    topology of ``z`` (any ``topology`` other than ``"masked"``) first moves ``z`` to new ``offsets``,
+    ``columns`` and ``row_counts`` arrays, so that products recorded earlier keep reading the previous ones.
     """
 
     x, x_scale = _extract_matrix_and_scale(x)
@@ -4215,19 +4532,187 @@ def bsr_mm(
     y, y_scale = _extract_matrix_and_scale(y)
     alpha *= y_scale
 
+    tape = wp._src.context.runtime.tape
+    if tape is None:
+        return _bsr_mm_forward(x, y, z, alpha, beta, work_arrays, reuse_topology, tile_size, max_new_nnz, topology)
+
+    if z is not None and z.requires_grad and (z == x or z == y):
+        raise NotImplementedError(
+            "Differentiating bsr_mm() with an output matrix 'z' that aliases 'x' or 'y' is not supported; "
+            "pass a separate output matrix"
+        )
+
+    z_in = None
+    if z is not None and topology != "masked":
+        if beta != 0.0 and z.values.retain_grad:
+            # The output and input adjoints of z may share storage with different block layouts
+            raise NotImplementedError(
+                "Differentiating bsr_mm() with a nonzero 'beta' is not supported when the values of 'z' have "
+                "retain_grad=True"
+            )
+        # The product rebuilds the topology of z. Move z to copies of its topology arrays so that the
+        # originals stay valid for operations recorded earlier and for the adjoint of the input z.
+        z_in = _bsr_capture(z)
+        with _ScopedTapePause():
+            z.offsets = wp.clone(z.offsets)
+            z.columns = wp.clone(z.columns)
+            if z.row_counts is not None:
+                z.row_counts = wp.clone(z.row_counts)
+
+    # The product kernels are not differentiable; launch them off the tape and record a custom adjoint.
+    with _ScopedTapePause():
+        z = _bsr_mm_forward(x, y, z, alpha, beta, work_arrays, reuse_topology, tile_size, max_new_nnz, topology)
+
+    if z.requires_grad:
+        _bsr_mm_record_adjoint(tape, x, y, z, z_in if beta != 0.0 else None, alpha, beta)
+
+    return z
+
+
+@wp.kernel(enable_backward=False)
+def _bsr_mm_input_values_adjoint_kernel(
+    beta: Any,
+    z_in_row_count: int,
+    z_in_offsets: wp.array[int],
+    z_in_row_counts: wp.array[int],
+    z_in_columns: wp.array[int],
+    z_offsets: wp.array[int],
+    z_row_counts: wp.array[int],
+    z_columns: wp.array[int],
+    z_values_adj: wp.array[Any],
+    z_in_values_adj: wp.array[Any],
+):
+    # Gather beta * adjoint of the output block at the coordinates of each input block of z.
+    block = wp.tid()
+
+    row = bsr_row_index(z_in_offsets, z_in_row_count, block, z_in_row_counts)
+    if row == -1:
+        return
+
+    out_block = bsr_block_index(row, z_in_columns[block], z_offsets, z_columns, z_row_counts)
+    if out_block != -1:
+        z_in_values_adj[block] += beta * z_values_adj[out_block]
+
+
+def _bsr_mm_record_adjoint(
+    tape: wp.Tape,
+    x: BsrMatrix,
+    y: BsrMatrix,
+    z: BsrMatrix,
+    z_in: tuple | None,
+    alpha: float,
+    beta: float,
+):
+    """Record the adjoint of ``z := alpha * x @ y + beta * z`` on ``tape``.
+
+    Args:
+        tape: Tape receiving the adjoint.
+        x: Left operand.
+        y: Right operand.
+        z: Result matrix. Its gradient is consumed and replaced by the gradient of the input ``z``.
+        z_in: Captured topology and values of the input ``z`` (see :func:`_bsr_capture`) if the product
+          changed the topology of ``z`` and ``beta`` is nonzero, ``None`` otherwise.
+        alpha: Scaling factor of the product, including any scaling of ``x`` and ``y``.
+        beta: Scaling factor of the input ``z``.
+    """
+    # Like kernel inputs, the arrays are captured by reference. Products that rebuild a matrix
+    # topology move it to new arrays first, so the captured ones are not overwritten.
+    x_mat, y_mat = x, y
+    x, y, z = _bsr_capture(x), _bsr_capture(y), _bsr_capture(z)
+    x_values, y_values, z_values = x[-1], y[-1], z[-1]
+    alpha = float(alpha)
+    beta = float(beta)
+
+    def backward():
+        with _ScopedTapePause():
+            z_adj = _bsr_view(z, z_values.grad)
+
+            if alpha != 0.0:
+                # The adjoints of x and y are the products with the adjoint of z, restricted to their topologies
+                if x_values.grad is not None:
+                    x_adj = _bsr_view(x, x_values.grad)
+                    bsr_mm(
+                        z_adj,
+                        bsr_transposed(_bsr_view(y, source=y_mat)),
+                        x_adj,
+                        alpha=alpha,
+                        beta=1.0,
+                        topology="masked",
+                    )
+                if y_values.grad is not None:
+                    y_adj = _bsr_view(y, y_values.grad)
+                    bsr_mm(
+                        bsr_transposed(_bsr_view(x, source=x_mat)),
+                        z_adj,
+                        y_adj,
+                        alpha=alpha,
+                        beta=1.0,
+                        topology="masked",
+                    )
+
+            if z_in is None:
+                # Unchanged topology: the adjoint of the input z is the scaled adjoint of the output
+                _scale_adjoint(z_values.grad, _consumed_adjoint_scale(z_values, beta))
+                return
+
+            # The input values of z may share storage with the output values, so gather from a copy
+            z_nnz = z[2]
+            z_values_adj = wp.clone(z_values.grad[:z_nnz]) if z_nnz > 0 else None
+            z_values.grad.zero_()
+
+            z_in_nrow, _, z_in_nnz, z_in_offsets, z_in_row_counts, z_in_columns, z_in_values = z_in
+            if z_values_adj is not None and z_in_nnz > 0 and z_in_values.grad is not None:
+                wp.launch(
+                    kernel=_bsr_mm_input_values_adjoint_kernel,
+                    device=z_in_values.device,
+                    dim=z_in_nnz,
+                    inputs=[
+                        type_scalar_type(z_values.dtype)(beta),
+                        z_in_nrow,
+                        z_in_offsets,
+                        z_in_row_counts,
+                        z_in_columns,
+                        z[3],
+                        z[4],
+                        z[5],
+                        z_values_adj,
+                    ],
+                    outputs=[z_in_values.grad],
+                )
+
+    arrays = [a for a in (x_values, y_values, z_values) if a.grad is not None]
+    if z_in is not None and z_in[-1] is not z_values:
+        arrays.append(z_in[-1])
+    tape.record_func(backward, arrays=arrays)
+    if wp.config.verify_autograd_array_access:
+        z_values.mark_write(operation="bsr_mm()")
+        for a in (x_values, y_values, None if z_in is None else z_in[-1]):
+            if a is not None:
+                a.mark_read()
+
+
+def _bsr_mm_forward(
+    x: BsrMatrix,
+    y: BsrMatrix,
+    z: BsrMatrix | None,
+    alpha,
+    beta,
+    work_arrays: bsr_mm_work_arrays | None,
+    reuse_topology: bool,
+    tile_size: int,
+    max_new_nnz: int | None,
+    topology: Literal["compact", "masked", "padded"] | None,
+) -> BsrMatrix:
+    """Compute ``z := alpha * x @ y + beta * z`` for unscaled matrices without recording on a tape."""
+
     if topology is None:
-        topology = "masked" if masked else "compact"
+        topology = "compact"
     elif topology not in ("compact", "masked", "padded"):
         raise ValueError(f"Unsupported topology policy: {topology}")
-    elif masked and topology != "masked":
-        raise ValueError("Cannot pass masked=True with a non-masked topology policy")
 
-    if masked:
-        _warn_masked_arg_deprecated("bsr_mm")
+    masked = topology == "masked"
 
-    if topology == "masked":
-        masked = True
-    elif topology != "compact" and reuse_topology:
+    if topology == "padded" and reuse_topology:
         raise ValueError("reuse_topology is only supported with topology='compact'")
 
     if z is None:
@@ -4269,6 +4754,7 @@ def bsr_mm(
         )
 
     device = z.values.device
+    _validate_tile_size(device, tile_size)
 
     if topology == "padded":
         status = z._ensure_status()
@@ -4422,7 +4908,7 @@ def bsr_mm(
             kernel=make_bsr_mm_count_coeffs(count_tile_size),
             device=device,
             dim=(z.nrow, count_tile_size),
-            block_dim=count_tile_size if count_tile_size > 1 else 256,
+            block_dim=count_tile_size if count_tile_size > 1 else None,
             inputs=[
                 y.ncol,
                 copied_z_nnz,
@@ -4443,7 +4929,7 @@ def bsr_mm(
         else:
             # Get back total counts on host -- we need a synchronization here
             # Use pinned buffer from z, we are going to need it later anyway
-            nnz_buf, _ = z._setup_nnz_transfer()
+            nnz_buf, _ = z._setup_nnz_sync_transfer()
             stream = wp.get_stream(device) if device.is_cuda else None
             wp.copy(dest=nnz_buf, src=work_arrays._mm_block_counts, src_offset=x.nnz, count=1, stream=stream)
             if device.is_cuda:
@@ -4511,7 +4997,6 @@ def bsr_mm(
         if z.columns.shape[0] < mm_nnz:
             z.columns = wp.empty(shape=(mm_nnz,), dtype=int, device=device)
 
-        nnz_buf, nnz_event = z._setup_nnz_transfer()
         summed_triplet_offsets = wp.empty(shape=(mm_nnz,), dtype=wp.int32, device=device)
         summed_triplet_indices = wp.empty(shape=(mm_nnz,), dtype=wp.int32, device=device)
 
@@ -4529,8 +5014,6 @@ def bsr_mm(
             dest_offsets=z.offsets,
             dest_row_counts=None,
             dest_columns=z.columns,
-            nnz_buf=nnz_buf,
-            nnz_event=nnz_event,
         )
         _bsr_set_compact_row_counts(z)
 
@@ -4660,7 +5143,8 @@ def make_bsr_mv_tiled_kernel(tile_size: int):
             lane_sum = y.dtype(0)
 
             for col in range(lane, col_count, tile_size):
-                block = col // block_cols
+                # Both operands are nonnegative, so truncating division is equivalent to floor division.
+                block = col / block_cols
                 block_col = col - block * block_cols
                 block += block_beg
 
@@ -4706,6 +5190,172 @@ def make_bsr_mv_transpose_kernel(block_rows: int):
         wp.atomic_add(y, A_columns[block] * block_cols + subcol, alpha * col_sum)
 
     return bsr_mv_transpose_kernel
+
+
+@cache
+def make_bsr_mv_values_adjoint_kernel(transpose: bool):
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def bsr_mv_values_adjoint_kernel(
+        alpha: Any,
+        A_row_count: int,
+        A_offsets: wp.array[int],
+        A_row_counts: wp.array[int],
+        A_columns: wp.array[int],
+        x: wp.array[Any],
+        y_adj: wp.array[Any],
+        A_values_adj: wp.array3d[Any],
+    ):
+        # Accumulate the adjoint of the stored blocks of A for y = alpha * op(A) x,
+        # which is alpha * outer(y_adj, x) restricted to the topology of A.
+        block, subrow, subcol = wp.tid()
+
+        row = bsr_row_index(A_offsets, A_row_count, block, A_row_counts)
+        if row == -1:
+            return
+
+        block_rows = A_values_adj.shape[1]
+        block_cols = A_values_adj.shape[2]
+        col = A_columns[block]
+
+        if wp.static(transpose):
+            g = x[row * block_rows + subrow] * y_adj[col * block_cols + subcol]
+        else:
+            g = y_adj[row * block_rows + subrow] * x[col * block_cols + subcol]
+
+        A_values_adj[block, subrow, subcol] += alpha * g
+
+    return bsr_mv_values_adjoint_kernel
+
+
+class _ScopedTapePause:
+    """Suspend recording onto the active :class:`warp.Tape`, if any.
+
+    Sparse operations whose kernels are not differentiable launch them while
+    the tape is paused and record a custom adjoint with :meth:`warp.Tape.record_func`.
+    The paused tape is available as ``tape`` within the scope.
+    """
+
+    def __enter__(self):
+        runtime = wp._src.context.runtime
+        self.tape = runtime.tape
+        runtime.tape = None
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        wp._src.context.runtime.tape = self.tape
+
+
+def _bsr_capture(A: BsrMatrix) -> tuple:
+    """Capture the current topology and values arrays of ``A`` by reference, for use in a recorded adjoint."""
+    return (A.nrow, A.ncol, A.nnz, A.offsets, A.row_counts, A.columns, A.values)
+
+
+def _bsr_view(captured: tuple, values: wp.array | None = None, source: BsrMatrix | None = None) -> BsrMatrix:
+    """Return a matrix with a captured topology and either the captured or the given values.
+
+    Returns ``source`` itself if it still holds the captured arrays.
+    """
+    nrow, ncol, nnz, offsets, row_counts, columns, captured_values = captured
+    if values is None:
+        values = captured_values
+    if (
+        source is not None
+        and source.values is values
+        and source.offsets is offsets
+        and source.columns is columns
+        and source.row_counts is row_counts
+        and source.nnz == nnz
+    ):
+        return source
+    view = bsr_matrix_t(values.dtype)()
+    view.nrow = nrow
+    view.ncol = ncol
+    view.nnz = nnz
+    view.offsets = offsets
+    view.row_counts = row_counts
+    view.columns = columns
+    view.values = values
+    return view
+
+
+def _consumed_adjoint_scale(output: wp.array, beta: float) -> float:
+    """Return the factor that turns the adjoint of an overwritten output into the adjoint of its input value.
+
+    Like kernel adjoints of array writes, the incoming adjoint is consumed unless ``output.retain_grad`` is set.
+    """
+    return beta + 1.0 if output.retain_grad else beta
+
+
+def _scale_adjoint(adj: wp.array, beta: float) -> None:
+    """Scale an adjoint array in place, as required for the ``beta`` term of in-place affine operations."""
+    if beta == 0.0:
+        adj.zero_()
+    elif beta != 1.0:
+        beta = type_scalar_type(adj.dtype)(beta)
+        wp.launch(kernel=_bsr_scale_1d_kernel, device=adj.device, dim=adj.shape[0], inputs=[beta, adj])
+
+
+def _bsr_mv_record_adjoint(
+    tape: wp.Tape,
+    A: BsrMatrix,
+    x: wp.array,
+    x_values: wp.array,
+    y: wp.array,
+    alpha: float,
+    beta: float,
+    transpose: bool,
+):
+    """Record the adjoint of ``y := alpha * op(A) x + beta * y`` on ``tape``.
+
+    Args:
+        tape: Tape receiving the adjoint.
+        A: Matrix operand, possibly with padded row storage.
+        x: Vector operand as passed by the caller, whose gradient receives ``alpha * op(A)^T y.grad``.
+        x_values: Scalar view of the values of ``x`` read by the forward product. Views a copy of the
+          input ``y`` when ``x`` and ``y`` alias.
+        y: Result vector. Its gradient is consumed and replaced by ``beta * y.grad``.
+        alpha: Scaling factor of the product, including any scaling of ``A``.
+        beta: Scaling factor of the input ``y``.
+        transpose: Whether the forward product used the transpose of ``A``.
+    """
+    # Like kernel inputs, the arrays are captured by reference. Products that rebuild a matrix
+    # topology move it to new arrays first, so the captured ones are not overwritten.
+    A_nrow, _, A_nnz, A_offsets, A_row_counts, A_columns, A_values = captured_A = _bsr_capture(A)
+    block_shape = A.block_shape
+    scalar_type = A.scalar_type
+
+    def backward():
+        with _ScopedTapePause():
+            y_adj = _vec_array_view(y.grad, scalar_type, expected_scalar_count=y.size * type_size(y.dtype))
+            y_adj_scale = _consumed_adjoint_scale(y, beta)
+
+            # x may be uninitialized when alpha is zero, so do not read it
+            if A_values.grad is not None and A_nnz > 0 and alpha != 0.0:
+                wp.launch(
+                    kernel=make_bsr_mv_values_adjoint_kernel(transpose),
+                    device=A_values.device,
+                    dim=(A_nnz, *block_shape),
+                    inputs=[scalar_type(alpha), A_nrow, A_offsets, A_row_counts, A_columns, x_values, y_adj],
+                    outputs=[_as_3d_array(A_values.grad, block_shape)],
+                )
+
+            if x.grad is not None and alpha != 0.0:
+                A_view = _bsr_view(captured_A, source=A)
+                if x.grad.ptr == y.grad.ptr:
+                    # x and y alias: adj_y := alpha * op(A)^T adj_y + scale * adj_y
+                    bsr_mv(A_view, y.grad, y.grad, alpha=alpha, beta=y_adj_scale, transpose=not transpose)
+                    return
+                bsr_mv(A_view, y.grad, x.grad, alpha=alpha, beta=1.0, transpose=not transpose)
+
+            _scale_adjoint(y_adj, y_adj_scale)
+
+    tape.record_func(backward, arrays=[a for a in (A_values, x, y) if a.grad is not None])
+    if wp.config.verify_autograd_array_access:
+        y.mark_write(operation="bsr_mv()")
+        for a in (A_values, x, x_values, y if beta != 0.0 else None):
+            if a is not None:
+                a.mark_read()
 
 
 def _vec_array_view(array: wp.array, dtype: type, expected_scalar_count: int) -> wp.array:
@@ -4759,10 +5409,17 @@ def bsr_mv(
     transpose: bool = False,
     work_buffer: Array[Vector[Scalar, Rows] | Scalar] | None = None,
     tile_size: int = 0,
+    algorithm: Literal["auto", "loop", "rows", "columns"] = "auto",
 ) -> Array[Vector[Scalar, Rows] | Scalar]:
     """Perform the sparse matrix-vector product ``y := alpha * A * x + beta * y`` and return ``y``.
 
     The ``x`` and ``y`` vectors are allowed to alias.
+
+    ``x`` may also be a batch: a contiguous 2D array whose rows each hold one vector
+    with ``A``'s column dimension, for example of shape ``(count, A.shape[1])`` for a scalar
+    dtype. Each row is then multiplied independently, ``y[r] := alpha * A * x[r] + beta * y[r]``,
+    and ``y`` has one row per vector. A 2D array holding a single vector keeps its
+    single-vector meaning unless ``algorithm`` is set.
 
     Args:
         A: Read-only, left matrix operand of the matrix-vector product.
@@ -4773,10 +5430,41 @@ def bsr_mv(
         transpose: If ``True``, use the transpose of the matrix ``A``. In this case the result is **non-deterministic**.
         work_buffer: Temporary storage is required if and only if ``x`` and ``y`` are the same vector.
           If provided, the ``work_buffer`` array will be used for this purpose,
-          otherwise a temporary allocation will be performed.
-        tile_size: If a positive integer, use tiles of this size to compute the matrix-matrix product.
-          If negative, disable tile-based computation. Defaults to ``0``, which determines whether to
-          use tiles using using an heuristic based on the matrix shape and number of non-zeros..
+          otherwise a temporary allocation will be performed. For a batch with
+          ``algorithm="loop"``, its first output-vector-sized part serves each row in turn. With
+          ``"rows"`` or ``"columns"``, it is instead a contiguous
+          1D array of ``A``'s scalar type with at least ``count * A.shape[0]`` or
+          ``count * (A.shape[0] + A.shape[1])`` entries respectively, and reusing one avoids a
+          temporary allocation on every call.
+        tile_size: If a positive integer, use tiles of this size to compute the matrix-vector product.
+          On CPU, values greater than ``1`` require :attr:`warp.config.enable_cpu_blocks` and otherwise
+          raise a :class:`ValueError`. Ignored when ``transpose`` is ``True``. If negative, disable
+          tile-based computation. Defaults to ``0``, which determines whether to use tiles using a heuristic
+          based on the matrix shape and number of non-zeros.
+        algorithm: Kernel strategy for a batch of vectors:
+
+          - ``"loop"`` applies the single-vector product to each vector in turn. It supports every
+            matrix, device and ``transpose``.
+          - ``"rows"`` computes each result row directly: one thread per vector and scalar row, or
+            for square blocks on CUDA beyond two vectors, eight lanes per block row. It supports
+            square blocks.
+          - ``"columns"`` transposes the batch so that the vectors' entries are adjacent, reads each
+            matrix row once for up to eight vectors, and transposes back. It supports square blocks
+            on CUDA and needs scratch storage for both transposed operands.
+          - ``"auto"`` selects a strategy without synchronizing. It uses ``"loop"`` for a single
+            vector, for ``transpose``, when any operand requires gradients, and on CUDA for block
+            shapes other than 1x1 and 3x3. Otherwise it uses ``"rows"`` on CPU and for CSR matrices
+            on CUDA, and for 3x3 BSR on CUDA ``"rows"`` up to four vectors and ``"columns"`` beyond.
+            It cannot see how many entries each row stores, so pin ``"columns"`` for CSR matrices
+            with long or irregular rows, which can be several times faster from four vectors.
+
+          Explicit choices always run the named strategy and raise :class:`ValueError` where it is
+          unsupported, including for operands that require gradients, since ``"rows"`` and
+          ``"columns"`` are forward-only. A single vector requires ``"auto"`` or ``"loop"``.
+
+    When recorded on a :class:`warp.Tape`, the product is differentiable with respect to ``x``, the input ``y``
+    and the values of ``A``, restricted to its non-zero topology. For a batch of vectors, ``"auto"`` and
+    ``"loop"`` are differentiable; ``"rows"`` and ``"columns"`` are forward-only.
     """
 
     A, A_scale = _extract_matrix_and_scale(A)
@@ -4789,11 +5477,29 @@ def bsr_mv(
         block_shape = A.block_shape
         nrow, ncol = A.nrow, A.ncol
 
+    _multi_rhs.validate(algorithm)
+    # Rows that each hold a full vector form a batch; a single row keeps its single-vector
+    # meaning unless a strategy is requested.
+    batched = (
+        x.ndim == 2
+        and x.shape[1] * type_size(x.dtype) == ncol * block_shape[1]
+        and (x.shape[0] > 1 or algorithm != "auto")
+    )
+    if batched and y is None:
+        y = wp.empty(
+            shape=(x.shape[0], nrow * block_shape[0]),
+            device=A.values.device,
+            dtype=A.scalar_type,
+            requires_grad=x.requires_grad or A.requires_grad,
+        )
+        beta = 0.0
     if y is None:
         # If no output array is provided, allocate one for convenience
         y_vec_len = block_shape[0]
         y_dtype = A.scalar_type if y_vec_len == 1 else wp.types.vector(length=y_vec_len, dtype=A.scalar_type)
-        y = wp.empty(shape=(nrow,), device=A.values.device, dtype=y_dtype, requires_grad=x.requires_grad)
+        y = wp.empty(
+            shape=(nrow,), device=A.values.device, dtype=y_dtype, requires_grad=x.requires_grad or A.requires_grad
+        )
         beta = 0.0
 
     alpha = A.scalar_type(alpha)
@@ -4804,6 +5510,53 @@ def bsr_mv(
         raise ValueError(
             f"A, x, and y must reside on the same device, got {A.values.device}, {x.device} and {y.device}"
         )
+
+    # The transposed product never uses tiles.
+    if not transpose:
+        _validate_tile_size(device, tile_size)
+
+    if batched:
+        _bsr_mv_batch(A, x, y, alpha, beta, transpose, work_buffer, tile_size, algorithm, nrow, ncol, block_shape)
+        return y
+    if algorithm not in ("auto", "loop"):
+        raise ValueError(f"algorithm={algorithm!r} requires a 2D batch of vectors")
+
+    tape = wp._src.context.runtime.tape
+    if tape is None:
+        _bsr_mv_launch(A, x, y, alpha, beta, transpose, work_buffer, tile_size, block_shape, nrow, ncol, device)
+        return y
+
+    # The product kernels are not differentiable; launch them off the tape and record a custom adjoint.
+    with _ScopedTapePause():
+        x_values = x
+        if y.grad is not None and x.ptr == y.ptr:
+            # The backward pass needs the input values of y, which the product overwrites
+            x_values = wp.clone(x, requires_grad=False)
+        x_values = _bsr_mv_launch(
+            A, x_values, y, alpha, beta, transpose, work_buffer, tile_size, block_shape, nrow, ncol, device
+        )
+
+    if y.grad is not None:
+        _bsr_mv_record_adjoint(tape, A, x, x_values, y, alpha.value, beta.value, transpose)
+
+    return y
+
+
+def _bsr_mv_launch(
+    A: BsrMatrix,
+    x: wp.array,
+    y: wp.array,
+    alpha,
+    beta,
+    transpose: bool,
+    work_buffer: wp.array | None,
+    tile_size: int,
+    block_shape: tuple[int, int],
+    nrow: int,
+    ncol: int,
+    device: wp.DeviceLike,
+) -> wp.array:
+    """Launch the forward kernels of :func:`bsr_mv` and return the scalar view of the ``x`` values they read."""
 
     if x.ptr == y.ptr:
         # Aliasing case, need temporary storage
@@ -4871,4 +5624,75 @@ def bsr_mv(
             inputs=[alpha, A.offsets, A.row_counts, A.columns, A.scalar_values, x_view, beta, y_view],
         )
 
-    return y
+    return x_view
+
+
+def _batch_view(array, count, scalar_count, scalar_type, name):
+    """View a contiguous batch as a ``(count, scalar_count)`` array of ``scalar_type``."""
+    if array.ndim != 2 or array.shape[0] != count or array.shape[1] * type_size(array.dtype) != scalar_count:
+        raise ValueError(
+            f"Expected '{name}' with {count} rows of {scalar_count} scalars, got shape {array.shape} "
+            f"of type {type_repr(array.dtype)}"
+        )
+    if type_scalar_type(array.dtype) != scalar_type:
+        raise ValueError(f"Incompatible scalar types for '{name}', expected {type_repr(scalar_type)}")
+    if not array.is_contiguous:
+        raise ValueError(f"'{name}' must be contiguous")
+    if array.dtype != scalar_type:
+        array = array.view(scalar_type)
+    return array.reshape((count, scalar_count))
+
+
+def _bsr_mv_batch(A, x, y, alpha, beta, transpose, work_buffer, tile_size, algorithm, nrow, ncol, block_shape):
+    count = x.shape[0]
+    device = A.values.device
+    alpha, beta = float(alpha.value), float(beta.value)
+    x_rows = _batch_view(x, count, ncol * block_shape[1], A.scalar_type, "x")
+    y_rows = _batch_view(y, count, nrow * block_shape[0], A.scalar_type, "y")
+    if algorithm == "auto" and tile_size != 0:
+        # Tile sizes are a single-vector feature.
+        algorithm = "loop"
+    # Gradients only matter for products recorded on a tape.
+    recording = wp._src.context.runtime.tape is not None
+    requires_grad = recording and (A.requires_grad or x.requires_grad or y.requires_grad)
+    algorithm = _multi_rhs.resolve(algorithm, A, count, device, transpose, requires_grad)
+    if algorithm == "loop":
+        # Each aliased row needs exactly one row of scratch. The rows are scalar views, so view
+        # a vector-valued buffer as scalars too, as the single-vector product accepts it.
+        row_buffer = None
+        if work_buffer is not None:
+            row_buffer = work_buffer.flatten()
+            if row_buffer.dtype != A.scalar_type and type_scalar_type(row_buffer.dtype) == A.scalar_type:
+                row_buffer = row_buffer.view(A.scalar_type).flatten()
+            row_buffer = row_buffer[: y_rows.shape[1]]
+        for r in range(count):
+            bsr_mv(A, x_rows[r], y_rows[r], alpha, beta, transpose, row_buffer, tile_size)
+        return
+    if tile_size != 0:
+        raise ValueError(f"tile_size applies to algorithm='loop', not {algorithm!r}")
+    needed = _multi_rhs.scratch_size(algorithm, A, count)
+    if work_buffer is None:
+        work_buffer = wp.empty(needed, dtype=A.scalar_type, device=device)
+    elif (
+        work_buffer.ndim != 1
+        or work_buffer.dtype != A.scalar_type
+        or not work_buffer.is_contiguous
+        or work_buffer.size < needed
+    ):
+        raise ValueError(
+            f"algorithm={algorithm!r} needs a contiguous 1D work buffer of {type_repr(A.scalar_type)} "
+            f"with at least {needed} entries"
+        )
+    _multi_rhs.product(algorithm, A, x_rows, y_rows, y_rows, alpha, beta, work_buffer)
+
+
+# register API functions so they appear in the documentation
+
+wp._src.context.register_api_function(
+    bsr_block_index,
+    module="warp.sparse",
+)
+wp._src.context.register_api_function(
+    bsr_row_index,
+    module="warp.sparse",
+)

@@ -23,6 +23,7 @@ import unittest
 import numpy as np
 
 import warp as wp
+import warp._src.context as context
 from warp.tests.unittest_utils import add_function_test, get_test_devices
 
 
@@ -106,6 +107,81 @@ def test_save_load_array_scan_replay_with_updated_input(test, device):
     np.testing.assert_allclose(actual.numpy(), expected)
 
 
+@wp.kernel
+def decrement_counter_kernel(counter: wp.array[wp.int32]):
+    counter[0] = counter[0] - 1
+
+
+def _save_load_array_scan_temp_storage(test, device, conditional):
+    """Capture scans that use caller-provided storage, then replay live and after save/load."""
+    if conditional and device.is_cuda and not wp.is_conditional_graph_supported():
+        test.skipTest("Conditional graph nodes not supported")
+
+    sizes = (129, 4097)
+    original = [(np.arange(n) % 5).astype(np.int32) for n in sizes]
+    updated = [np.random.default_rng(n).integers(0, 9, size=n).astype(np.int32) for n in sizes]
+
+    srcs = [wp.array(v, dtype=wp.int32, device=device) for v in original]
+    dsts = [wp.zeros_like(src) for src in srcs]
+    # Held in a list so the buffer can be released before the loaded graph replays.
+    nbytes = wp.utils.array_scan_temp_storage_size(max(sizes), wp.int32, device)
+    temps = [wp.empty(nbytes, dtype=wp.uint8, device=device)]
+    counter = wp.zeros(1, dtype=wp.int32, device=device)
+
+    def scans():
+        for src, dst in zip(srcs, dsts, strict=True):
+            wp.utils.array_scan(src, dst, inclusive=False, temp_storage=temps[0])
+
+    def body():
+        scans()
+        wp.launch(decrement_counter_kernel, dim=1, inputs=[counter], device=device)
+
+    wp.load_module(device=device)
+    with wp.ScopedCapture(device=device, apic=True, force_module_load=False) as capture:
+        if conditional:
+            counter.fill_(1)
+            wp.capture_while(counter, while_body=body)
+        else:
+            scans()
+
+    wp.capture_launch(capture.graph)
+    for values, dst in zip(original, dsts, strict=True):
+        np.testing.assert_array_equal(dst.numpy(), np.cumsum(values) - values)
+
+    if conditional and device.is_hip:
+        # HIP emulates conditionals at capture time only; a loaded graph is rebuilt natively
+        test.skipTest("Rebuilding loaded conditional graphs needs native conditional nodes (not available on HIP)")
+
+    inputs = {f"src{i}": src for i, src in enumerate(srcs)}
+    outputs = {f"dst{i}": dst for i, dst in enumerate(dsts)}
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = os.path.join(tmpdir, "scan_temp_storage")
+        wp.capture_save(capture.graph, path, inputs=inputs, outputs=outputs)
+
+        # The saved graph does not reference the caller's buffer, so replay
+        # must work after that buffer is gone.
+        temps.clear()
+
+        loaded = wp.capture_load(path, device=device)
+        for i, values in enumerate(updated):
+            loaded.set_param(f"src{i}", wp.array(values, dtype=wp.int32, device=device))
+        wp.capture_launch(loaded)
+
+        for i, values in enumerate(updated):
+            actual = wp.empty_like(dsts[i])
+            loaded.get_param(f"dst{i}", actual)
+            np.testing.assert_array_equal(actual.numpy(), np.cumsum(values) - values)
+
+
+def test_save_load_array_scan_temp_storage(test, device):
+    _save_load_array_scan_temp_storage(test, device, conditional=False)
+
+
+def test_save_load_array_scan_temp_storage_capture_while(test, device):
+    """Scans in a conditional body must not allocate when a loaded CUDA graph is rebuilt (GH-2247)."""
+    _save_load_array_scan_temp_storage(test, device, conditional=True)
+
+
 def test_capture_with_array_scan_extended_metadata(test, device):
     """Preserve dtype, vector lanes, and 1D strides in APIC scan records."""
     n = 6
@@ -182,6 +258,44 @@ def test_capture_with_segmented_sort(test, device):
     np.testing.assert_allclose(values.numpy()[:n], np.arange(n - 1, -1, -1, dtype=np.int32))
 
 
+def test_capture_with_invalid_segmented_sort_range(test, device):
+    """Handle segment offsets that become invalid after graph capture.
+
+    Capture a valid range, then mutate its device-resident end offset before
+    replay. This proves replay reads current metadata: CPU must report the
+    invalid range, while CUDA must treat it as empty and preserve both buffers.
+    """
+    n = 4
+    keys_np = np.array((4, 3, 2, 1, 0, 0, 0, 0), dtype=np.int32)
+    values_np = np.array((40, 30, 20, 10, 0, 0, 0, 0), dtype=np.int32)
+    keys = wp.array(keys_np, dtype=wp.int32, device=device)
+    values = wp.array(values_np, dtype=wp.int32, device=device)
+    segment_starts = wp.array((0,), dtype=wp.int32, device=device)
+    segment_ends = wp.array((n,), dtype=wp.int32, device=device)
+
+    with wp.ScopedCapture(device=device, apic=True, force_module_load=False) as capture:
+        wp.utils.segmented_sort_pairs(keys, values, n, segment_starts, segment_ends)
+
+    keys.assign(keys_np)
+    values.assign(values_np)
+    # Move the end one past ``count`` only after capture so the regression
+    # covers replay-time validation rather than wrapper-time structure checks.
+    segment_ends.assign((n + 1,))
+
+    if device.is_cpu:
+        saved_error_output = context.runtime.core.wp_is_error_output_enabled()
+        context.runtime.core.wp_set_error_output_enabled(False)
+        try:
+            with test.assertRaisesRegex(RuntimeError, r"Invalid segment range at index 0"):
+                wp.capture_launch(capture.graph)
+        finally:
+            context.runtime.core.wp_set_error_output_enabled(saved_error_output)
+    else:
+        wp.capture_launch(capture.graph)
+        np.testing.assert_array_equal(keys.numpy(), keys_np)
+        np.testing.assert_array_equal(values.numpy(), values_np)
+
+
 def test_save_load_segmented_sort(test, device):
     """Re-sort a saved and loaded segmented sort on replay.
 
@@ -255,6 +369,42 @@ def test_save_load_segmented_sort_explicit_end(test, device):
     # [n-1 .. 0] becomes [half .. n-1] for segment 0 and [0 .. half-1] for segment 1.
     expected = np.concatenate([np.arange(half, n, dtype=np.float32), np.arange(0, half, dtype=np.float32)])
     np.testing.assert_allclose(result.numpy()[:n], expected)
+
+
+def test_save_load_segmented_sort_explicit_end_same_base(test, device):
+    """Replay same-base explicit segment views without inferring their relationship.
+
+    Place the explicit start and end in non-adjacent views of one allocation.
+    APIC must use both region identity and pointer offsets when deciding whether
+    an end view was inferred from its start array.
+    """
+    n = 16
+    keys = wp.zeros(2 * n, dtype=wp.float32, device=device)
+    values = wp.zeros(2 * n, dtype=wp.int32, device=device)
+    # Put ``end=n`` at the beginning and ``start=0`` at the final element. Both
+    # views share an APIC region, but treating them as adjacent inferred offsets
+    # would request two integers starting at the allocation's last element.
+    segment_storage = wp.array(np.array([n, 0, 0, 0], dtype=np.int32), device=device)
+    segment_start = segment_storage[3:]
+    segment_end = segment_storage[:1]
+
+    wp.load_module(device=device)
+    with wp.ScopedCapture(device=device, apic=True, force_module_load=False) as capture:
+        wp.launch(fill_descending_kernel, dim=n, inputs=[keys, values, n], device=device)
+        wp.utils.segmented_sort_pairs(keys, values, n, segment_start, segment_end)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = os.path.join(tmpdir, "segmented_sort_explicit_same_base")
+        wp.capture_save(capture.graph, path, outputs={"keys": keys})
+
+        loaded = wp.capture_load(path, device=device)
+        wp.capture_launch(loaded)
+        wp.synchronize_device(device)
+
+        result = wp.empty(2 * n, dtype=wp.float32, device=device)
+        loaded.get_param("keys", result)
+
+    np.testing.assert_allclose(result.numpy()[:n], np.arange(0, n, dtype=np.float32))
 
 
 def test_capture_with_radix_sort(test, device):
@@ -371,6 +521,12 @@ add_function_test(
 )
 add_function_test(
     TestApicSegmentedSort,
+    "test_capture_with_invalid_segmented_sort_range",
+    test_capture_with_invalid_segmented_sort_range,
+    devices=devices,
+)
+add_function_test(
+    TestApicSegmentedSort,
     "test_save_load_segmented_sort",
     test_save_load_segmented_sort,
     devices=devices,
@@ -379,6 +535,12 @@ add_function_test(
     TestApicSegmentedSort,
     "test_save_load_segmented_sort_explicit_end",
     test_save_load_segmented_sort_explicit_end,
+    devices=devices,
+)
+add_function_test(
+    TestApicSegmentedSort,
+    "test_save_load_segmented_sort_explicit_end_same_base",
+    test_save_load_segmented_sort_explicit_end_same_base,
     devices=devices,
 )
 add_function_test(
@@ -422,6 +584,19 @@ add_function_test(
     "test_runlength_encode_host_return_rejected_during_cpu_apic_capture",
     test_runlength_encode_host_return_rejected_during_cpu_apic_capture,
     devices=[d for d in devices if d.is_cpu],
+)
+
+add_function_test(
+    TestApicUtilityAlgorithms,
+    "test_save_load_array_scan_temp_storage",
+    test_save_load_array_scan_temp_storage,
+    devices=devices,
+)
+add_function_test(
+    TestApicUtilityAlgorithms,
+    "test_save_load_array_scan_temp_storage_capture_while",
+    test_save_load_array_scan_temp_storage_capture_while,
+    devices=devices,
 )
 
 

@@ -41,6 +41,7 @@ from types import ModuleType
 from typing import TypeVar, get_origin
 
 import warp as wp
+from docs._ext.warp_function_reference import validate_public_functions
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +57,12 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 
 # Module containing Warp's built-ins functions and requiring special handling.
 BUILTINS_MODULE = "warp._src.lang"
+
+# Public cross-reference labels for selected built-in categories.
+BUILTINS_CATEGORY_LABELS = {
+    "Textures": "builtins-textures",
+    "Volumes": "builtins-volumes",
+}
 
 # Fallback category for items not explicitly categorized.
 DEFAULT_CATEGORY = "Misc"
@@ -80,8 +87,9 @@ BUILTINS_REF_DIR = "language_reference"
 # Module prefixes to skip during documentation generation.
 SKIP = (
     "warp._src",
+    # Deprecated alias of `warp.experimental.build`, removed in Warp 1.24.
+    "warp.build_experimental",
     "warp.examples",
-    "warp.jax_experimental",
     "warp.tests",
 )
 
@@ -164,7 +172,7 @@ VALUE_TYPES = (
     float,
     set,
     Mapping,
-    type(None),  # NoneType is only available in types module from Python 3.10+
+    type(None),
     Sequence,
     *wp._src.types.scalar_types,
     *wp._src.types.vector_types,
@@ -183,6 +191,8 @@ def get_isolated_dir(
 import importlib
 import json
 import docs.generate_reference
+# Match run(): packages may import optional dependencies at import time.
+docs.generate_reference.install_mock_modules()
 module = importlib.import_module("{module_name}")
 # Write to stdout with clear delimiters
 print("__SYMBOLS_START__")
@@ -501,6 +511,10 @@ def render_category_to_rst(
         lines: List to append RST lines to
         module_name: Name of the module being documented (for special handling)
     """
+    if module_name == BUILTINS_MODULE and (label := BUILTINS_CATEGORY_LABELS.get(cat.display_name)):
+        lines.append(f".. _{label}:")
+        lines.append("")
+
     # Render section header
     underline = "^" * len(cat.display_name) if cat.is_subcategory else "-" * len(cat.display_name)
     lines.append(cat.display_name)
@@ -514,7 +528,7 @@ def render_category_to_rst(
         lines.append("   :nosignatures:")
         lines.append(f"   :toctree: {TOCTREE_DIR}")
         if module_name == BUILTINS_MODULE:
-            lines.append("   :template: builtins.rst")
+            lines.append("   :template: warp_function.rst")
         lines.append("")
         lines.extend(f"   {s}" for s in non_aliased)
         lines.append("")
@@ -678,7 +692,7 @@ def run():
     # First pass: collect all modules that will be documented and their symbols.
     symbols_per_module = {}
     packages = pkgutil.walk_packages(path=wp.__path__, prefix=wp.__name__ + ".")
-    for _, module_name, _ in ((None, "warp", None), *packages):
+    for _, module_name, is_package in ((None, "warp", True), *packages):
         if any(module_name.startswith(x) for x in SKIP):
             continue
 
@@ -686,7 +700,7 @@ def run():
             # Using `pkgutil.walk_packages()` causes additional symbols being added to the namespace
             # so we need to call `import module; dir(module)` in an isolated subprocess to have a clean
             # listing of the public API. It's quite slower so we only use it where necessary,
-            # which is for the root module warp.
+            # which is for packages (see below) including the root module warp.
             all_symbols = get_public_symbols(module_name, run_isolated=True)
             # Filter out builtin functions (documented separately in builtins reference),
             # but only if the symbol in the warp module IS the builtin function object.
@@ -698,10 +712,22 @@ def run():
             if (filtered_count := len(all_symbols) - len(symbols)) > 0:
                 logger.debug(f"Filtered {filtered_count} builtin functions from warp module (documented separately)")
         else:
-            symbols = get_public_symbols(module_name)
+            # Importing a submodule binds it as an attribute of its parent package, so a
+            # package listed in-process could show an explicit-import submodule (e.g.
+            # `warp.experimental.build`) as one of its own symbols, and the page would then
+            # call it automatically available. List packages in isolation instead.
+            symbols = get_public_symbols(module_name, run_isolated=is_package)
 
         if symbols:
             symbols_per_module[module_name] = symbols
+
+    # Give packages that only group submodules (e.g. `warp.experimental`) a page of their
+    # own, so their docstring is rendered and their submodules are linked from it.
+    for module_name in tuple(symbols_per_module):
+        parent_name = module_name.rpartition(".")[0]
+        while parent_name and parent_name not in symbols_per_module:
+            symbols_per_module[parent_name] = ()
+            parent_name = parent_name.rpartition(".")[0]
 
     # Second pass: generate documentation with re-export detection
     for module_name, symbols in symbols_per_module.items():
@@ -728,11 +754,13 @@ def run():
             if "." not in submodule_rel_name:
                 submodules.append(other_module_name)
 
-        write_module_page(module_name, symbols, aliased_symbols, submodules, output_api_dir)
+        validate_public_functions(module_name, module, symbols, aliased_symbols)
+        # Sort for display: packages added after the first pass (see above) come last
+        # in `symbols_per_module`.
+        write_module_page(module_name, symbols, aliased_symbols, sorted(submodules), output_api_dir)
 
     # Third pass: handle the built-ins symbols.
     # Include a builtin if ANY of its overloads are visible (not hidden).
-    # This matches the behavior of the old export_functions_rst system.
     def has_visible_overload(func):
         """Check if a builtin function has at least one non-hidden overload."""
         if hasattr(func, "overloads"):
