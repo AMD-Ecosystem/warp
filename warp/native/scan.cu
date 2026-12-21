@@ -138,7 +138,7 @@ bool scan_device(
         }
     }
 
-    wp_free_device_async(WP_CURRENT_CONTEXT, temp_buffer);
+    wp_free_device(WP_CURRENT_CONTEXT, temp_buffer);
     return success;
 }
 

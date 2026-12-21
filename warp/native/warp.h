@@ -582,6 +582,9 @@ WP_API void wp_deterministic_counter_scan_device(
 WP_API void wp_deterministic_counter_writeback_device(
     uint64_t keys, int count, uint64_t counter_totals, uint64_t counters, int counter_size
 );
+WP_API void wp_deterministic_counter_validate_replay_device(
+    uint64_t expected_counts, uint64_t replay_counts, int count, uint64_t error, int debug
+);
 
 WP_API void wp_bsr_matrix_from_triplets_host(
     int block_size,
@@ -649,6 +652,7 @@ WP_API void wp_bsr_transpose_device(
 
 WP_API void wp_bsr_compress_inplace_host(
     int row_count,
+    int col_count,
     int block_size,
     int scalar_size_in_bytes,
     int scalar_type,
@@ -664,6 +668,7 @@ WP_API void wp_bsr_compress_inplace_host(
 );
 WP_API void wp_bsr_compress_inplace_device(
     int row_count,
+    int col_count,
     int block_size,
     int scalar_size_in_bytes,
     int scalar_type,
@@ -764,7 +769,7 @@ WP_API int wp_cuda_stream_query(void* stream);
 WP_API void wp_cuda_stream_register(void* context, void* stream);
 WP_API void wp_cuda_stream_unregister(void* context, void* stream);
 WP_API void* wp_cuda_stream_get_current();
-WP_API void wp_cuda_stream_synchronize(void* stream);
+WP_API bool wp_cuda_stream_synchronize(void* stream);
 WP_API void wp_cuda_stream_wait_event(void* stream, void* event, bool external = false);
 WP_API void wp_cuda_stream_wait_stream(void* stream, void* other_stream, void* event, bool external = false);
 WP_API int wp_cuda_stream_is_capturing(void* stream);
@@ -778,7 +783,7 @@ WP_API void* wp_cuda_event_create(void* context, unsigned flags);
 WP_API void wp_cuda_event_destroy(void* event);
 WP_API int wp_cuda_event_query(void* event);
 WP_API void wp_cuda_event_record(void* event, void* stream, bool external = false);
-WP_API void wp_cuda_event_synchronize(void* event);
+WP_API bool wp_cuda_event_synchronize(void* event);
 WP_API float wp_cuda_event_elapsed_time(void* start_event, void* end_event);
 
 WP_API bool wp_cuda_graph_begin_capture(void* context, void* stream, int external, int mode);

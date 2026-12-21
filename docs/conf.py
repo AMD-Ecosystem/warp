@@ -15,6 +15,8 @@ import os
 import pkgutil
 import re
 import sys
+import types
+from typing import TypeVar
 
 import docutils
 import sphinx
@@ -30,7 +32,6 @@ _RE_WP_DOT = re.compile(r"\bwp\.")
 
 HERE = os.path.dirname(__file__)
 WARP_PATH = os.path.realpath(os.path.join(HERE, ".."))
-
 sys.path.insert(0, WARP_PATH)
 sys.path.insert(0, os.path.join(HERE, "_ext"))
 
@@ -76,6 +77,7 @@ extensions = [
     "sphinx_copybutton",  # Adds a copy button to code blocks.
     # Local extensions, from `docs/_ext`.
     "wp_function_tags",  # Renders the property tags and source links of Warp functions.
+    "wp_doctest_shard",  # Runs selected doctest documents in isolated subprocess shards.
 ]
 
 # Generate targets for Markdown headings through level 2 so standard fragment
@@ -131,6 +133,11 @@ nitpick_ignore_regex = [
     (r"py:obj", r"warp\.(Texture\w+|fixedarray|indexedarray|indexedfabricarray|fabricarray|fem\.).*"),
     # Members inherited from IsoSurfaceBase, listed in member tables but documented on the base class
     (r"py:obj", r"warp\.geometry\.IsoSurface(MarchingCubes|Nets)\.(resize|surface|extract)"),
+    # FSAI inherits these attributes; their documentation is on LinearOperator.
+    (
+        r"py:obj",
+        r"warp\.optim\.linear\.FSAI\.(batch_count|batch_offsets|device|dtype|matvec|max_batch_length|scalar_type|shape)",
+    ),
     # Everything on the deprecated `wp.MarchingCubes` alias is inherited from, and
     # documented on, `warp.geometry.IsoSurfaceMarchingCubes`
     (r"py:(obj|attr)", r"warp\.MarchingCubes\..*"),
@@ -145,11 +152,6 @@ nitpick_ignore_regex = [
     ),
     # Matrix accessor methods
     (r"py:obj", r"warp\.(mat|spatial_matrix)\w*\.(get_col|get_row|set_col|set_row)"),
-    # Built-in numeric methods/properties inherited by enums/int/float subclasses
-    (
-        r"py:obj",
-        r".*\.(conjugate|bit_length|bit_count|to_bytes|from_bytes|as_integer_ratio|is_integer|real|imag|numerator|denominator)",
-    ),
 ]
 
 
@@ -341,6 +343,8 @@ AUTOSUMMARY_ANNOTATION_OVERRIDES = {
         ": warp.config.LaunchArrayAccessMode = warp.config.LaunchArrayAccessMode.RELAXED"
     ),
     "warp.config.log_level": ": int = warp.LOG_INFO",
+    # Hide the internal module path that ``repr()`` exposes.
+    "warp.DeviceLike": "= warp.Device | str | None",
 }
 
 # Map internal builtin function paths to public names for output filenames.
@@ -356,12 +360,63 @@ for _builtin_name in wp._src.context.builtin_functions:
 from docs._ext.warp_function_reference import describe_function, source_url  # noqa: E402
 
 
+def _is_inherited_builtin_member(cls, member):
+    for owner in inspect.getmro(cls):
+        if member in vars(owner):
+            return owner is not cls and owner.__module__ == "builtins"
+
+    return False
+
+
+def _filter_class_members(context):
+    module_name = context.get("module")
+    object_name = context.get("objname")
+    if not module_name or not object_name:
+        return
+
+    try:
+        module = importlib.import_module(module_name)
+        cls = operator.attrgetter(object_name)(module)
+    except (AttributeError, ImportError):
+        return
+
+    if not inspect.isclass(cls):
+        return
+
+    if cls is wp.fixedarray:
+        # fixedarray is a compiler-only type descriptor. Its inherited array API
+        # and internal vars property are not part of its public interface.
+        context["methods"] = []
+        context["attributes"] = []
+        return
+
+    for member_group in ("methods", "attributes"):
+        context[member_group] = [
+            member for member in context.get(member_group, ()) if not _is_inherited_builtin_member(cls, member)
+        ]
+
+
+def _is_type_var(fullname):
+    """Return whether ``fullname`` resolves to a :class:`typing.TypeVar`."""
+    module_name, _, attr_name = fullname.rpartition(".")
+    try:
+        obj = getattr(importlib.import_module(module_name), attr_name)
+    except (ImportError, AttributeError, ValueError):
+        return False
+
+    return isinstance(obj, TypeVar)
+
+
 class AutosummaryRenderer(AutosummaryRenderer):
     # Template documenting built-ins and other Warp functions, requiring special handling.
     WARP_FUNCTION_TEMPLATE_FILE = "warp_function.rst"
 
     def render(self, template_name, context):
         context["wp_annotation_override"] = AUTOSUMMARY_ANNOTATION_OVERRIDES.get(context.get("fullname"))
+        context["wp_no_value"] = _is_type_var(context.get("fullname", ""))
+
+        if context.get("objtype") == "class":
+            _filter_class_members(context)
 
         # Autosummary classifies a `warp._src.context.Function` as data, which renders
         # its `repr()` in place of a signature.  Route the registered ones through the
@@ -616,18 +671,23 @@ def populate_reexported_docstrings(app, what, name, obj, options, lines):
     from the source module using string literals that follow constant
     assignments.
     """
-    if lines:
-        # Already has a docstring, nothing to do
+    if what != "data":
         return
 
-    if what != "data":
+    if isinstance(obj, (TypeVar, types.UnionType)) and obj.__doc__ == type(obj).__doc__:
+        # Type annotation objects inherit their class docstring, such as the
+        # ``typing.TypeVar`` one, which says nothing about this annotation.
+        lines.clear()
+
+    if lines:
+        # Already has a docstring, nothing to do
         return
 
     # Extract the simple name from the full qualified name
     simple_name = name.split(".")[-1]
 
     if simple_name in CONSTANT_DOCS_CACHE:
-        lines.append(CONSTANT_DOCS_CACHE[simple_name])
+        lines.extend(CONSTANT_DOCS_CACHE[simple_name].splitlines())
 
 
 def rewrite_internal_module_paths(app, doctree, docname):
@@ -763,6 +823,9 @@ def resolve_public_builtin_aliases(app, env, node, contnode):
 
 def generate_reference_docs(app):
     """Generate API and language reference .rst files before Sphinx reads sources."""
+    # The coordinator prepares the shared source tree before starting workers.
+    if app.builder.name == "doctest-shard":
+        return
     docs.generate_reference.run()
 
 

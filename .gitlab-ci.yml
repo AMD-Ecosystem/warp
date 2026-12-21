@@ -46,15 +46,15 @@ variables:
   UV_PYTHON_PREFERENCE: only-managed
   
   # Standard container images (pinned with SHA256 for supply chain security)
-  UV_TRIXIE_IMAGE: "ghcr.io/astral-sh/uv:0.12.7-trixie@sha256:20cd86504a183da51c633012c37903c41c54837f0ff53f6c2298fd1f001148c9"
-  UV_TRIXIE_SLIM_IMAGE: "ghcr.io/astral-sh/uv:0.12.7-trixie-slim@sha256:bd3571a45f9fcd715ca26938a30ef0bbe85a813d4a7c3e9a7dc0e27997f1a442"
-  UV_TRIXIE_SLIM_ARM_IMAGE: "ghcr.io/astral-sh/uv:0.12.7-trixie-slim@sha256:f0c9e8c3b86decaa94dbb7e134d3a3241b7cf4c8c66da2f1bc257d8036bca972"
+  UV_TRIXIE_IMAGE: "ghcr.io/astral-sh/uv:0.13.6-trixie@sha256:fd8c2adad7c04e42196aff87c230058efdad5e4fcc02d5ee194d1215285c0f53"
+  UV_TRIXIE_SLIM_IMAGE: "ghcr.io/astral-sh/uv:0.13.6-trixie-slim@sha256:69c55acfdadd2eb7990a38e8aadaf9cfd6dc7671d8973a345448868718046ef4"
+  UV_TRIXIE_SLIM_ARM_IMAGE: "ghcr.io/astral-sh/uv:0.13.6-trixie-slim@sha256:5a40d6e9bd4271bcbd38d3e9c3101cfca630334d5ec5ec94496553946db18c5f"
   MINIFORGE_IMAGE: "condaforge/miniforge3:25.11.0-0@sha256:d2fadb08950045962fd1cfb1eeb6224442027f03095862e725f4c1c7b17a3caf"
   # Warp builder images are pinned per architecture for supply chain security.
-  WARP_BUILDER_IMAGE_CU12_X86_64: "${CI_REGISTRY_IMAGE}/warp-builder:manylinux_2_28-cuda12.9.2-uv0.12.13-x86_64@sha256:6a00ce1bb59bfc350e121fb74641c15bcc423986253cc0462d99e9d25e7c2b0a"
-  WARP_BUILDER_IMAGE_CU12_AARCH64: "${CI_REGISTRY_IMAGE}/warp-builder:manylinux_2_34-cuda12.9.2-uv0.12.13-aarch64@sha256:63f474a9fd38dfc14e48194e54b34592460f4f6adb84637373ba4f2443fc11a3"
-  WARP_BUILDER_IMAGE_CU13_X86_64: "${CI_REGISTRY_IMAGE}/warp-builder:manylinux_2_28-cuda13.4.2-uv0.12.13-x86_64@sha256:f20945f4d6f72ac9ebb3200fa4720233fc040c51e0ae5cb3bbd181cfd06418a4"
-  WARP_BUILDER_IMAGE_CU13_AARCH64: "${CI_REGISTRY_IMAGE}/warp-builder:manylinux_2_34-cuda13.4.2-uv0.12.13-aarch64@sha256:7971084a055c77ebe1d68c6e5e9b8c0ab76f7c1eed0506b32b0ce9a40c628349"
+  WARP_BUILDER_IMAGE_CU12_X86_64: "${CI_REGISTRY_IMAGE}/warp-builder:manylinux_2_28-cuda12.9.2-uv0.13.6-x86_64@sha256:d2966c9e898d00b30b2514ecca1d6ef3533d7485e45ed9bafd946849930a5a2d"
+  WARP_BUILDER_IMAGE_CU12_AARCH64: "${CI_REGISTRY_IMAGE}/warp-builder:manylinux_2_34-cuda12.9.2-uv0.13.6-aarch64@sha256:97978756b55901c6794c29652c48d672b1164bface4aba87b428bc847cdd0982"
+  WARP_BUILDER_IMAGE_CU13_X86_64: "${CI_REGISTRY_IMAGE}/warp-builder:manylinux_2_28-cuda13.4.2-uv0.13.6-x86_64@sha256:a04d0592e2e8c4dc30e15295e7b01bfd7beda42343025881dd09bdbb0bb92b1d"
+  WARP_BUILDER_IMAGE_CU13_AARCH64: "${CI_REGISTRY_IMAGE}/warp-builder:manylinux_2_34-cuda13.4.2-uv0.13.6-aarch64@sha256:d4806e01bae87b50dd180f4357272fb8edace1ab77cb15b9013f4cce1925cd5e"
   
   UV_PYTHON:
     value: "3.12"
@@ -139,12 +139,11 @@ mac-aarch64 build:
   stage: build
   extends:
     - .save_warp_bin_artifact
-    - .runner-build-macos-universal
     - .macos_warp_tags
   before_script:
     - df -h
     - curl -LsSf https://astral.sh/uv/install.sh | env UV_UNMANAGED_INSTALL="$CI_PROJECT_DIR/_uv" sh
-    - export PATH="$CI_PROJECT_DIR/_uv/bin:$PATH"
+    - export PATH="$CI_PROJECT_DIR/_uv:$PATH"
   script:
     - uv run build_lib.py
 
@@ -288,7 +287,7 @@ doctest:
     - df -h
     - !reference [.snippets, move-linux-x86_64-binaries]
   script:
-    - uv run --extra docs build_docs.py --doctest --no-html --warnings-as-errors
+    - uv run --extra docs build_docs.py --doctest --doctest-jobs 4 --no-html --warnings-as-errors
 
 # The only purpose of this job is to make sure documentation can be built on Windows.
 # The output does not get published anywhere, but the website can be viewed in the
@@ -373,17 +372,20 @@ cppcheck:
   before_script:
     - echo -e "\\e[0Ksection_start:`date +%s`:install_dependencies[collapsed=true]\\r\\e[0KInstalling dependencies"
     - df -h
-    - conda install cppcheck --channel conda-forge
+    - conda install cppcheck=2.22.0 --channel conda-forge
     - python -m pip install -U cppcheck-codequality
     - mkdir -p _build/.cppcheck
     - cppcheck --version
     - echo -e "\\e[0Ksection_end:`date +%s`:install_dependencies\\r\\e[0K"
   script:
+    # Cppcheck cannot evaluate Clang's __has_builtin or parse NVCC's unroll pragma.
     # Pass 1: For the CI log and job failure.
     - cppcheck_exit_code=0
     - >-
       cppcheck
       -UWP_API
+      -U__has_builtin
+      -D__INTELLISENSE__
       --inline-suppr
       --cppcheck-build-dir=_build/.cppcheck
       --enable=warning
@@ -399,6 +401,8 @@ cppcheck:
     - >-
       cppcheck
       -UWP_API
+      -U__has_builtin
+      -D__INTELLISENSE__
       --inline-suppr
       --cppcheck-build-dir=_build/.cppcheck
       --enable=warning
@@ -472,6 +476,9 @@ linux-aarch64 cu13 test:
 linux-aarch64 cu12 test orin:
   needs: [linux-aarch64 cu12 build]
   image: $UV_TRIXIE_SLIM_ARM_IMAGE
+  # Keep the test runner's --timeout below the job timeout so the runner can
+  # still write a partial JUnit report before GitLab kills the job.
+  timeout: 1h 30m
   extends:
     - .save_test_report_artifact
   rules:
@@ -489,7 +496,7 @@ linux-aarch64 cu12 test orin:
     - uv sync --extra dev --no-install-package psutil
     - !reference [.snippets, section-end-install-deps]
   script:
-    - uv run --with rmm-cu12 -m warp.tests --maxjobs 4 --junit-report-xml rspec.xml -s autodetect --failfast
+    - uv run --with rmm-cu12 -m warp.tests --maxjobs 4 --timeout 5100 --junit-report-xml rspec.xml -s autodetect --failfast
   tags:
     - gpu/orin
 
@@ -893,7 +900,7 @@ linux-x86_64 cu13 python-matrix test:
 # Ensure cpp examples compile and run
 linux-x86_64 cu13 cpp-examples test:
   stage: test
-  image: ${CI_REGISTRY_IMAGE}/warp-cpp-test-env:cuda13.4.2-ubuntu24.04-66cf86262aab@sha256:6d55a2df846632c0c11b271f402bd2f1a6e016e11611bbb58f84a5ac3bea3d97
+  image: ${CI_REGISTRY_IMAGE}/warp-cpp-test-env:cuda13.4.2-ubuntu24.04-e3d68d7bf4f0@sha256:ed661d6f792416356d28f2e0650f774046e9c58f87732cb1865cfd961adf9807
   needs: [linux-x86_64 cu13 build]
   variables:
     IPP_RUNNER_EXECUTION_DURATION: "3600"

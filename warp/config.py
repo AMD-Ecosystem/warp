@@ -83,7 +83,7 @@ Note: Strict and checked modes impact performance.
 """
 
 
-version: str = "1.18.0"
+version: str = "1.19.0"
 """Warp version string"""
 
 verify_fp: bool = False
@@ -301,23 +301,30 @@ This setting can be overridden at the module level by setting the
 ``"enable_mathdx_fft"`` module option.
 """
 
-cpu_compiler_flags: str | None = None
+cpu_compiler_flags: str | None = (
+    "-march=native -mllvm=-inline-threshold=9000 -mllvm=-inline-cold-callsite-threshold=3000"
+    " -mllvm=-slp-recursion-max-depth=4"
+)
 """Flags controlling CPU kernel compilation.
 
-Warp acts as a compiler driver for the embedded Clang frontend. The flag
-``-march=native`` is intercepted and triggers host CPU feature detection
-(equivalent to ``llvm::sys::getHostCPUName()`` + ``getHostCPUFeatures()``).
-All other flags are passed through to the Clang frontend as-is.
+The default detects host CPU features, raises LLVM's inlining thresholds,
+and limits SLP recursion depth to four instead of LLVM's default 12. Set this
+to ``None`` to retain host feature detection with LLVM's default inlining
+thresholds and SLP recursion depth.
+``""`` compiles for a generic CPU target. A flag string can include
+``-march=native``, Clang frontend flags, and LLVM arguments in either
+``-mllvm <option>`` or ``-mllvm=<option>`` form. Use ``-fno-vectorize`` to
+disable loop vectorization or ``-fno-slp-vectorize`` to disable SLP
+vectorization for a module.
 
-The value controls both CPU target detection and extra compiler flags:
+The ``"cpu_compiler_flags"`` module option replaces this global string for
+that module. Use ``"-march=native"`` to keep host feature detection while
+using LLVM's default inlining thresholds and SLP recursion depth. ``None`` at
+the module level inherits the global setting.
 
-- ``None`` (default): detect host CPU features (equivalent to ``"-march=native"``).
-- ``""``: disable host CPU detection; compile for a generic target.
-- ``"-march=native"``: explicitly detect host CPU features.
-- ``"-march=native -fno-vectorize"``: detect host CPU + pass ``-fno-vectorize``.
-- ``"-fno-vectorize"``: generic target + pass ``-fno-vectorize``.
-
-Changing this setting invalidates the kernel cache.
+The resolved flag string is part of the module cache key.
+LLVM options are a power-user feature with process-wide caveats; see
+:ref:`cpu-llvm-compiler-options`.
 """
 
 llvm_cuda: bool = False
@@ -402,7 +409,12 @@ if each nested loop is below the ``max_unroll`` threshold.
 This setting can be overridden at the module level by setting the ``"max_unroll"`` module option.
 """
 
-hip_fast_fp_atomics: bool = _os.environ.get("WARP_HIP_FAST_FP_ATOMICS", "0") == "1"
+hip_fast_fp_atomics: bool = _os.environ.get("WARP_HIP_FAST_FP_ATOMICS", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
 """Lower float32 atomic accumulation to the hardware atomic on HIP devices.
 
 HIP compiles ``atomicAdd()`` on a float to a compare-and-swap retry loop, because
@@ -415,7 +427,7 @@ the vector, matrix, quaternion and transform overloads, which accumulate
 component by component. ``atomic_max``, ``atomic_min`` and the float64 forms are
 unaffected.
 
-Off by default. The hardware instruction silently discards every update whose
+On by default. The hardware instruction silently discards every update whose
 target is host-coherent memory, because it executes in the GPU's L2 cache and
 host-coherent pages are mapped to bypass it. Warp's own managed allocations —
 the UMA hybrid allocator and :class:`~warp.ReadbackBuffer` — are marked
@@ -425,9 +437,12 @@ is safe on them.
 It is **not** safe on managed memory Warp did not allocate that way, notably
 arrays from :class:`~warp.CudaManagedAllocator`, whose CUDA managed-memory
 coherence contract Warp does not silently change. A float32 atomic into such an
-array is discarded with no error. Has no effect on CUDA devices or on the CPU.
+array is discarded with no error; set this to ``False`` (or
+``WARP_HIP_FAST_FP_ATOMICS=0``) for code that accumulates into such memory. Has no
+effect on CUDA devices or on the CPU.
 
-Read once from the ``WARP_HIP_FAST_FP_ATOMICS`` environment variable at import.
+Read once from the ``WARP_HIP_FAST_FP_ATOMICS`` environment variable at import;
+``0``, ``false``, ``no`` or ``off`` turn it off.
 Set it before the modules it should apply to are created, since each module
 captures the value when it is defined. It can also be overridden per module by
 setting the ``"hip_fast_fp_atomics"`` module option.
@@ -510,7 +525,8 @@ option.
 deterministic_debug: bool = False
 """Enable debug diagnostics for deterministic execution mode.
 
-When enabled, deterministic scatter overflows may emit device-side diagnostics.
+When enabled, deterministic buffer overflows and slot-assignment mismatches may
+emit device-side diagnostics, including during CUDA graph replay.
 This setting is intended for debugging capacity issues and should remain disabled
 for normal execution, especially when CUDA graph capture is performance-critical.
 """

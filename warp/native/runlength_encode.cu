@@ -35,7 +35,7 @@ void runlength_encode_device(int n, const T* values, T* run_values, int* run_len
         )
     );
 
-    wp_free_device_async(WP_CURRENT_CONTEXT, temp_buffer);
+    wp_free_device(WP_CURRENT_CONTEXT, temp_buffer);
 }
 
 // Record-and-execute a run-length-encode under CUDA APIC capture: record params

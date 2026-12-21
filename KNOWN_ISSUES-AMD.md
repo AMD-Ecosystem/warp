@@ -1,6 +1,6 @@
-# Known issues — Warp v1.18.0 on ROCm / gfx1151
+# Known issues — Warp v1.19.0 on ROCm / gfx1151
 
-Scope: the HIP/ROCm port of Warp v1.18.0 on gfx1151 (Radeon 8060S, Strix
+Scope: the HIP/ROCm port of Warp v1.19.0 on gfx1151 (Radeon 8060S, Strix
 Halo, RDNA 3.5, wave32). Each entry gives the symptom, what it affects, the
 workaround if one exists, and its status.
 
@@ -79,17 +79,18 @@ instead of the hardware `global_atomic_add_f32`, because it cannot prove the
 target is coarse-grained memory. Under contention every update retries, so
 kernels in which many threads add into one address serialize heavily.
 
-Opt-in: `warp.config.hip_fast_fp_atomics = True`,
-`WARP_HIP_FAST_FP_ATOMICS=1`, or the `"hip_fast_fp_atomics"` module option
-selects the hardware instruction for every float32 `atomic_add` (including
-`atomic_sub` and the vector, matrix, quaternion and transform overloads).
-`atomic_max`, `atomic_min`, float64 and float16 atomics are unaffected.
+On by default: every float32 `atomic_add` (including `atomic_sub` and the
+vector, matrix, quaternion and transform overloads) uses the hardware
+instruction. `atomic_max`, `atomic_min`, float64 and float16 atomics are
+unaffected. Opt out with `warp.config.hip_fast_fp_atomics = False`,
+`WARP_HIP_FAST_FP_ATOMICS=0`, or the `"hip_fast_fp_atomics"` module option.
 
-Off by default because the hardware instruction **silently discards** updates
-whose target is host-coherent memory, returning zero with no error. It is safe
-on Warp's own allocations, including the UMA hybrid allocator and
-`ReadbackBuffer`, which are created coarse-grained. It is not safe on managed
-memory Warp did not allocate that way, such as `CudaManagedAllocator` arrays.
+Opt out when a kernel accumulates into host-coherent memory: the hardware
+instruction **silently discards** those updates, returning zero with no
+error. It is safe on Warp's own allocations, including the UMA hybrid
+allocator and `ReadbackBuffer`, which are created coarse-grained. It is not
+safe on managed memory Warp did not allocate that way, such as
+`CudaManagedAllocator` arrays.
 Integer atomics are unaffected.
 
 ### 64 KB shared memory (LDS)
@@ -225,6 +226,17 @@ partly `test_heightfield` and `test_remesh`); the failing call is an ordinary
 `wp.array` in `builder.finalize()`. ROCm 7.2.x does not show it. Mechanism not
 established. Workaround: ROCm 7.2.x for affected workloads.
 
+### Scratch allocation limit
+
+A kernel whose scratch need exceeds ROCm's `HSA_SCRATCH_SINGLE_LIMIT` gets a new
+scratch allocation on every dispatch, which delays each of its dispatches. Large
+kernels that spill registers on gfx1151 cross the default limit. When the
+variable is unset, Warp sets it to 1 GiB in the process environment before it
+initializes HIP; child processes that inherit that environment see the value. If
+PyTorch initialized ROCm first, the runtime has already read the limit and Warp
+logs a warning; set `HSA_SCRATCH_SINGLE_LIMIT=1073741824` in the environment
+before starting Python.
+
 ### Look-back kernels hang on freshly mapped pool memory
 
 rocPRIM's decoupled look-back kernels behind `cub::DeviceScan` and
@@ -261,17 +273,6 @@ runtime still releases completed free blocks under rules of its own, and
 memory the pool maps for the first time is fresh, so the second
 measure reduces fresh mappings rather than removing them. The cause in the
 driver is not established.
-
-### Scratch allocation limit
-
-A kernel whose scratch need exceeds ROCm's `HSA_SCRATCH_SINGLE_LIMIT` gets a new
-scratch allocation on every dispatch, which delays each of its dispatches. Large
-kernels that spill registers on gfx1151 cross the default limit. When the
-variable is unset, Warp sets it to 1 GiB in the process environment before it
-initializes HIP; child processes that inherit that environment see the value. If
-PyTorch initialized ROCm first, the runtime has already read the limit and Warp
-logs a warning; set `HSA_SCRATCH_SINGLE_LIMIT=1073741824` in the environment
-before starting Python.
 
 ### Graph-capture memory leak on ROCm 7.2.x
 

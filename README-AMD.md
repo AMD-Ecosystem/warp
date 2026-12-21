@@ -1,6 +1,6 @@
 # Warp on AMD HIP/ROCm
 
-AMD HIP/ROCm build of NVIDIA Warp 1.18.0 (release tag v1.18.0).
+AMD HIP/ROCm build of NVIDIA Warp 1.19.0 (release tag v1.19.0).
 
 ## Quickstart
 
@@ -448,19 +448,19 @@ a fresh ``WARP_CACHE_PATH``) to force a recompile.
 
 ## Optional settings
 
-All are off by default; the defaults are the validated configuration.
+The defaults are the validated configuration: the fast float atomics are on, the others off.
 
 | Setting | Effect |
 |---|---|
-| `WARP_HIP_FAST_FP_ATOMICS=1` | Lower float32 atomic accumulation to the hardware atomic instead of the compare-and-swap retry loop HIP emits. Also available as `warp.config.hip_fast_fp_atomics` or the `"hip_fast_fp_atomics"` module option. |
+| `WARP_HIP_FAST_FP_ATOMICS=0` | Restore the compare-and-swap retry loop HIP emits for float32 atomic accumulation; by default it is lowered to the hardware atomic. Also available as `warp.config.hip_fast_fp_atomics = False` or the `"hip_fast_fp_atomics"` module option set to `False`. |
 | `WARP_ENABLE_UMA_HYBRID=1` | Serve allocations of 64 KB or more from unified (managed) memory for zero-copy CPU access. |
 | `WARP_HIP_GRAPH_FREE_NODES=1` | Enable graph memory-free nodes. |
 | `WARP_HIP_USE_ASYNC_POOL=1` | Use the stream-ordered pool for all allocations rather than only during graph capture. |
 | `WARP_HIP_ALLOC_CACHE=1` | Reuse freed device memory instead of returning each block with a plain free, which costs the device. Freed blocks wait until one device synchronize shows that no queued work uses them, then serve new allocations of the same size; up to 2 GiB is kept. Blocks whose synchronize cannot run, because a capture is active, or fails are returned with plain frees instead, so no more than one batch of frees waits at any time. Helps workloads that free many temporaries per step, such as MuJoCo-Warp through Newton. The synchronize invalidates a graph capture that another library runs at the same time in relaxed mode on another stream or in thread-local mode on another thread (for example `torch.cuda.graph` with `capture_error_mode="relaxed"` or `"thread_local"`); a plain free would leave it intact. |
 | `WARP_MEMPOOL_RELEASE_THRESHOLD=0.5` | Let each device's memory pool keep freed memory, here up to half of the device's memory, instead of returning it to the driver at every synchronization. A workload that frees temporaries on every step and synchronizes in between, such as MuJoCo-Warp through Newton, otherwise pays that release at each synchronization. Also available as `warp.config.mempool_release_threshold`; not specific to HIP. On HIP the unset default is the maximum unless another library set a threshold first, so the pool keeps freed blocks across synchronizations; `0` restores the driver default. See [Look-back kernels hang on freshly mapped pool memory](KNOWN_ISSUES-AMD.md#look-back-kernels-hang-on-freshly-mapped-pool-memory). |
 
-`WARP_HIP_FAST_FP_ATOMICS` is worth knowing about if a kernel funnels a reduction
-through one atomic address, where the default lowering is slow — see
+`WARP_HIP_FAST_FP_ATOMICS` matters if a kernel funnels a reduction through one
+atomic address, where HIP's own lowering is slow — see
 [Single-address atomic contention](KNOWN_ISSUES-AMD.md#single-address-atomic-contention).
 It is safe on Warp's own allocations, including the UMA hybrid allocator and
 `ReadbackBuffer`, which are marked coarse-grained so the hardware instruction
@@ -468,9 +468,9 @@ works on them. It is **not** safe on managed memory Warp did not allocate that
 way, such as `CudaManagedAllocator` arrays: the hardware atomic silently discards
 updates to host-coherent memory.
 
-The others change allocation or graph behaviour from the defaults.
-`WARP_HIP_GRAPH_FREE_NODES=1` in particular fixes some examples and breaks
-others — see
+The others change allocation or graph behaviour that the validated baseline
+does not use. `WARP_HIP_GRAPH_FREE_NODES=1` in particular fixes a small number of
+examples and breaks a larger number — see
 [KNOWN_ISSUES-AMD.md](KNOWN_ISSUES-AMD.md).
 
 ## Limitations

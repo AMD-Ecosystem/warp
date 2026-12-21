@@ -98,6 +98,7 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
     from warp.tests.cuda.test_array_fill_capture import TestArrayFillCapture
     from warp.tests.cuda.test_async import TestAsync
     from warp.tests.cuda.test_capture_mode import TestCaptureMode
+    from warp.tests.cuda.test_capture_release import TestCaptureRelease
     from warp.tests.cuda.test_clang_cuda import TestClangCUDA
     from warp.tests.cuda.test_cluster_dim import TestClusterDim
     from warp.tests.cuda.test_cuda_arch_suffix import TestCudaArchSuffix
@@ -110,6 +111,7 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
     from warp.tests.cuda.test_peer import TestPeer
     from warp.tests.cuda.test_pinned import TestPinned
     from warp.tests.cuda.test_streams import TestStreams
+    from warp.tests.cuda.test_sync_errors import TestSyncErrors
     from warp.tests.cuda.test_texture import TestTexture
     from warp.tests.cuda.test_texture_compiler import TestTextureCompiler
     from warp.tests.cuda.test_unified_memory import TestUnifiedMemory
@@ -136,6 +138,7 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
     from warp.tests.geometry.test_mesh_query_point import TestMeshQueryPoint
     from warp.tests.geometry.test_mesh_query_ray import TestMeshQueryRay
     from warp.tests.geometry.test_sparse_marching_cubes import TestSparseMarchingCubes
+    from warp.tests.geometry.test_surface_nets import TestSurfaceNets
     from warp.tests.geometry.test_swept_volume import TestSweptVolume
     from warp.tests.geometry.test_volume import TestVolume
     from warp.tests.geometry.test_volume_validation import TestVolumeValidation
@@ -159,20 +162,24 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
         TestTorchAllocator,
     )
     from warp.tests.test_apic import TestApic
+    from warp.tests.test_apic_load_from_bytes import TestApicLoadFromBytes
     from warp.tests.test_apic_mesh import TestApicMesh
     from warp.tests.test_apic_utility_algorithms import TestApicSegmentedSort, TestApicUtilityAlgorithms
     from warp.tests.test_arithmetic import TestArithmetic
     from warp.tests.test_array import TestArray
     from warp.tests.test_array_reduce import TestArrayReduce
+    from warp.tests.test_array_subclass import TestArraySubclass
     from warp.tests.test_atomic import TestAtomic
     from warp.tests.test_atomic_bitwise import TestAtomicBitwise
     from warp.tests.test_atomic_cas import TestAtomicCAS
     from warp.tests.test_bf16 import TestBf16, TestBf16MlDtypes
+    from warp.tests.test_bit_count import TestBitCount
     from warp.tests.test_block_dim_dispatch import TestBlockDimDispatch
     from warp.tests.test_bool import TestBool
     from warp.tests.test_builtins_resolution import TestBuiltinsResolution
     from warp.tests.test_closest_point_edge_edge import TestClosestPointEdgeEdgeMethods
     from warp.tests.test_codegen import TestCodeGen
+    from warp.tests.test_codegen_continue import TestCodeGenContinue
     from warp.tests.test_codegen_instancing import TestCodeGenInstancing
     from warp.tests.test_compilation import TestCompilation
     from warp.tests.test_compile_consts import TestConstants
@@ -185,6 +192,7 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
     from warp.tests.test_cpu_block_codegen import TestCpuBlockCodegen
     from warp.tests.test_cpu_block_dim import TestCpuBlockDim
     from warp.tests.test_cpu_precompiled_headers import TestCpuPrecompiledHeaders
+    from warp.tests.test_cpu_vectorization import TestCpuVectorization
     from warp.tests.test_ctypes import TestCTypes
     from warp.tests.test_cuda_profiler import TestCudaProfiler
     from warp.tests.test_dense import TestDense
@@ -202,6 +210,7 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
     from warp.tests.test_fast_math import TestFastMath
     from warp.tests.test_fixedarray import TestFixedArray
     from warp.tests.test_fp16 import TestFp16
+    from warp.tests.test_fsai import TestFSAI
     from warp.tests.test_func import TestFunc
     from warp.tests.test_func_inline import TestFuncInline
     from warp.tests.test_func_parameter_targets import TestFuncParameterTargets
@@ -233,7 +242,7 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
     from warp.tests.test_modules_lite import TestModuleLite
     from warp.tests.test_noise import TestNoise
     from warp.tests.test_operators import TestOperators
-    from warp.tests.test_options import TestOptions
+    from warp.tests.test_options import TestCpuKernelCacheKey, TestOptions
     from warp.tests.test_overwrite import TestOverwrite
     from warp.tests.test_print import TestPrint
     from warp.tests.test_quat import TestQuat
@@ -309,6 +318,7 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
         TestAllocTracker,
         TestAllocatorProtocol,
         TestApic,
+        TestApicLoadFromBytes,
         TestApicMesh,
         TestApicSegmentedSort,
         TestApicUtilityAlgorithms,
@@ -316,21 +326,25 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
         TestArray,
         TestArrayFillCapture,
         TestArrayReduce,
+        TestArraySubclass,
         TestAsync,
         TestAtomic,
         TestAtomicBitwise,
         TestAtomicCAS,
         TestBf16,
         TestBf16MlDtypes,
+        TestBitCount,
         TestBlockDimDispatch,
         TestBool,
         TestBuiltinsResolution,
         TestBvh,
         TestCaptureMode,
+        TestCaptureRelease,
         TestClangCUDA,
         TestClosestPointEdgeEdgeMethods,
         TestClusterDim,
         TestCodeGen,
+        TestCodeGenContinue,
         TestCodeGenInstancing,
         TestCompilation,
         TestCompositeComponentAdjoint,
@@ -342,7 +356,9 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
         TestCoreLibraryBinary,
         TestCpuBlockCodegen,
         TestCpuBlockDim,
+        TestCpuKernelCacheKey,
         TestCpuPrecompiledHeaders,
+        TestCpuVectorization,
         TestCTypes,
         TestCudaArchSuffix,
         TestCudaProfiler,
@@ -377,6 +393,7 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
         TestFemShape,
         TestFixedArray,
         TestFp16,
+        TestFSAI,
         TestFunc,
         TestFuncInline,
         TestFuncParameterTargets,
@@ -402,6 +419,7 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
         TestLValue,
         TestMarchingCubes,
         TestSparseMarchingCubes,
+        TestSurfaceNets,
         TestMat,
         TestMatConstructors,
         TestMatLite,
@@ -453,6 +471,7 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
         TestStreams,
         TestStruct,
         TestSubscriptTypes,
+        TestSyncErrors,
         TestTape,
         TestTemplateLaunchBounds,
         TestTexture,
@@ -582,6 +601,7 @@ def debug_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader):
     from warp.tests.geometry.test_mesh import TestMesh
     from warp.tests.geometry.test_mesh_query_point import TestMeshQueryPoint
     from warp.tests.geometry.test_mesh_query_ray import TestMeshQueryRay
+    from warp.tests.geometry.test_surface_nets import TestSurfaceNets
     from warp.tests.geometry.test_volume import TestVolume
     from warp.tests.geometry.test_volume_validation import TestVolumeValidation
     from warp.tests.geometry.test_volume_write import TestVolumeWrite
@@ -602,6 +622,7 @@ def debug_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader):
         TestTorchAllocator,
     )
     from warp.tests.test_apic import TestApic
+    from warp.tests.test_apic_load_from_bytes import TestApicLoadFromBytes
     from warp.tests.test_apic_mesh import TestApicMesh
     from warp.tests.test_apic_utility_algorithms import TestApicSegmentedSort, TestApicUtilityAlgorithms
     from warp.tests.test_arithmetic import TestArithmetic
@@ -612,11 +633,13 @@ def debug_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader):
     from warp.tests.test_atomic_bitwise import TestAtomicBitwise
     from warp.tests.test_atomic_cas import TestAtomicCAS
     from warp.tests.test_bf16 import TestBf16, TestBf16MlDtypes
+    from warp.tests.test_bit_count import TestBitCount
     from warp.tests.test_block_dim_dispatch import TestBlockDimDispatch
     from warp.tests.test_bool import TestBool
     from warp.tests.test_builtins_resolution import TestBuiltinsResolution
     from warp.tests.test_closest_point_edge_edge import TestClosestPointEdgeEdgeMethods
     from warp.tests.test_codegen import TestCodeGen
+    from warp.tests.test_codegen_continue import TestCodeGenContinue
     from warp.tests.test_codegen_instancing import TestCodeGenInstancing
     from warp.tests.test_coloring import TestColoring
     from warp.tests.test_compilation import TestCompilation
@@ -639,6 +662,7 @@ def debug_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader):
     from warp.tests.test_fast_math import TestFastMath
     from warp.tests.test_fixedarray import TestFixedArray
     from warp.tests.test_fp16 import TestFp16
+    from warp.tests.test_fsai import TestFSAI
     from warp.tests.test_func import TestFunc
     from warp.tests.test_func_parameter_targets import TestFuncParameterTargets
     from warp.tests.test_future_annotations import TestFutureAnnotations
@@ -765,6 +789,7 @@ def debug_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader):
         # Codegen & compilation
         TestBuiltinsResolution,
         TestCodeGen,
+        TestCodeGenContinue,
         TestCodeGenInstancing,
         TestCompositeComponentAdjoint,
         TestConditional,
@@ -798,6 +823,7 @@ def debug_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader):
         # Types & operators
         TestArithmetic,
         TestAtomic,
+        TestBitCount,
         TestFp16,
         TestLValue,
         TestStruct,
@@ -854,6 +880,7 @@ def debug_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader):
         TestFemLinalg,
         TestHashGrid,
         TestMarchingCubes,
+        TestSurfaceNets,
         TestVolume,
         TestVolumeValidation,
         TestVolumeWrite,
@@ -864,12 +891,14 @@ def debug_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader):
         TestMatElementwiseOps,
         TestMatLite,
         TestAdam,
+        TestFSAI,
         TestAllocTracker,
         TestAllocatorProtocol,
         TestCustomAllocator,
         TestRmmAllocator,
         TestTorchAllocator,
         TestApic,
+        TestApicLoadFromBytes,
         TestApicMesh,
         TestArray,
         TestArrayReduce,
