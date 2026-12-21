@@ -837,7 +837,7 @@ template <typename T, typename Shape_, bool BoundsCheck = true, bool Aligned = f
     array_t<T> data;
     Coord offset;
 
-    CUDA_CALLABLE tile_global_t(array_t<T>& a, const Coord& c)
+    inline CUDA_CALLABLE tile_global_t(array_t<T>& a, const Coord& c)
         : data(a)
         , offset(c)
     {
@@ -1155,7 +1155,7 @@ template <typename T, typename L> struct tile_register_t {
 
     // apply a lambda to all valid entries in the tile
     // Op should be a functor that takes a register index and tile_coord_t as input
-    template <typename Op> CUDA_CALLABLE void apply(Op op)
+    template <typename Op> inline CUDA_CALLABLE void apply(Op op)
     {
         WP_PRAGMA_UNROLL
         for (int i = 0; i < Layout::NumRegs; ++i) {
@@ -1306,14 +1306,29 @@ private:
 #endif
 #endif
 
+#if defined(__CUDA_ARCH__) && defined(WP_TILE_EXTERNAL_SHARED_STORAGE)
+    // External shared-storage mode: the per-thread offset slots and the
+    // dynamic area live in a caller-provided buffer bound by
+    // bind_external_smem(); only this pointer slot is static shared memory.
+    static inline CUDA_CALLABLE char*& get_external_smem_base()
+    {
+        __shared__ char* external_smem_base;
+        return external_smem_base;
+    }
+#endif
+
     // we maintain a per-thread offset into dynamic
     // shared memory that allows us to keep track of
     // current use across dynamic function calls
     static inline CUDA_CALLABLE unsigned int* get_smem_base()
     {
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#if defined(__CUDA_ARCH__) && defined(WP_TILE_EXTERNAL_SHARED_STORAGE)
+        return reinterpret_cast<unsigned int*>(get_external_smem_base());
+#else
         __shared__ unsigned int smem_base[WP_TILE_BLOCK_DIM];
         return smem_base;
+#endif
 #elif defined(WP_ENABLE_TILES_IN_STACK_MEMORY)
         return shared_tile_storage->smem_base;
 #else
@@ -1325,8 +1340,12 @@ private:
     static inline CUDA_CALLABLE char* get_dynamic_smem_base()
     {
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#if defined(__CUDA_ARCH__) && defined(WP_TILE_EXTERNAL_SHARED_STORAGE)
+        return get_external_smem_base() + WP_TILE_BLOCK_DIM * sizeof(unsigned int);
+#else
         extern __shared__ char dynamic_smem_base[];
         return dynamic_smem_base;
+#endif
 #elif defined(WP_ENABLE_TILES_IN_STACK_MEMORY)
         return shared_tile_storage->dynamic_smem_base;
 #else
@@ -1389,6 +1408,27 @@ public:
         }
 #endif
     }
+
+#if defined(__CUDA_ARCH__) && defined(WP_TILE_EXTERNAL_SHARED_STORAGE)
+    // Bind tile shared storage to an external shared-memory buffer and reset
+    // the per-thread allocation offsets. The buffer layout is
+    // [WP_TILE_BLOCK_DIM * sizeof(unsigned int) offset slots | dynamic area],
+    // at least 16-byte aligned, with WP_TILE_BLOCK_DIM a multiple of 4. All
+    // WP_TILE_BLOCK_DIM threads of a WP_TILE_BLOCK_DIM x 1 x 1 block must call
+    // this together before any shared tile allocation.
+    static inline CUDA_CALLABLE void bind_external_smem(void* base)
+    {
+        // Wait for all threads to finish using the previous buffer before rebinding.
+        WP_TILE_SYNC();
+
+        if (WP_TILE_THREAD_IDX == 0)
+            get_external_smem_base() = (char*)base;
+
+        WP_TILE_SYNC();
+
+        init();
+    }
+#endif
 
     static inline CUDA_CALLABLE void check()
     {
@@ -1584,7 +1624,7 @@ template <typename T, typename L, bool Owner_ = true> struct tile_shared_t {
     struct Storage {
         T* ptr;
 
-        CUDA_CALLABLE Storage(T* p)
+        inline CUDA_CALLABLE Storage(T* p)
             : ptr(p)
         {
         }
@@ -2043,7 +2083,7 @@ template <typename T, typename L, bool Owner_ = true> struct tile_shared_t {
     }
 
     // Store a tile from shared memory to global memory.
-    // Same three-tier path cascade as copy_from_global (see that function for details).
+    // Same three CUDA paths as copy_from_global; CPU always uses the scalar path.
     template <typename Global> inline CUDA_CALLABLE void copy_to_global(const Global& dest)
     {
 
@@ -2178,7 +2218,10 @@ template <typename T, typename L, bool Owner_ = true> struct tile_shared_t {
 
     // Load a tile from global memory into shared memory.
     //
-    // Three code paths are attempted in order (CUDA only; CPU always uses scalar):
+    // Single-lane CPU execution (WP_TILE_BLOCK_DIM == 1) loads one row at a time
+    // with independent per-element addresses, which LLVM may vectorize.
+    // Cooperative CPU execution uses the scalar fallback (path 3). CUDA execution
+    // attempts three paths in order:
     //
     //   1. Vectorized float4 (2D+ only)
     //      Reinterprets both global and shared memory as float4 arrays for 128-bit
@@ -2195,16 +2238,50 @@ template <typename T, typename L, bool Owner_ = true> struct tile_shared_t {
     //      Requires contiguous array, tile in-bounds, tile spans full inner dims,
     //      and non-transposed shared layout.
     //
-    //   3. Scalar fallback (universal)
+    //   3. Scalar fallback
     //      Per-element loads with bounds-checked zero-padding for OOB elements.
     //      Handles non-contiguous arrays, partial tiles, transposed layouts, and
-    //      CPU execution. Uses flat byte-offset indexing for 1D, incremental
-    //      coordinate iteration (tile_coord_iter_t) for N-D.
+    //      cooperative CPU execution. Uses flat byte-offset indexing for 1D,
+    //      incremental coordinate iteration (tile_coord_iter_t) for N-D.
     //
     template <typename Global> inline CUDA_CALLABLE void copy_from_global(const Global& src)
     {
         if (initialized)
             WP_TILE_SYNC();
+
+#if !defined(__CUDA_ARCH__)
+        if constexpr (WP_TILE_BLOCK_DIM == 1) {
+            // Independent addresses let LLVM vectorize CPU loads without the
+            // coordinate dependencies carried by the cooperative iterator.
+            using Shape = typename Layout::Shape;
+            constexpr int last = Shape::N - 1;
+            constexpr int width = Shape::dim(last);
+            for (int row = 0; row < Layout::Size; row += width) {
+                auto c = Layout::coord_from_linear(row);
+                bool valid = true;
+                if constexpr (Global::bounds_check) {
+                    for (int d = 0; d < last; ++d) {
+                        if (src.offset[d] + c[d] >= src.data.shape[d])
+                            valid = false;
+                    }
+                }
+                const int64_t base = src.byte_offset_from_coord(c);
+                for (int col = 0; col < width; ++col) {
+                    c[last] = col;
+                    bool element_valid = valid;
+                    if constexpr (Global::bounds_check)
+                        element_valid = element_valid && src.offset[last] + col < src.data.shape[last];
+                    data(c) = element_valid ? *reinterpret_cast<const T*>(
+                                                  reinterpret_cast<const char*>(src.data.data) + base
+                                                  + int64_t(col) * src.data.strides[last]
+                                              )
+                                            : T {};
+                }
+            }
+            initialized = true;
+            return;
+        }
+#endif
 
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
         if constexpr (Layout::Shape::N >= 2) {
