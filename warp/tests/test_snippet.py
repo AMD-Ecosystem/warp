@@ -437,6 +437,64 @@ class TestSnippets(unittest.TestCase):
     pass
 
 
+def test_nextafter_builtin(test, device):
+    """Snippets that fall back to the compiler's nextafter builtin off CUDA build and run."""
+    snippet_float = """
+    #if defined(__CUDA_ARCH__)
+    return nextafterf(value, toward);
+    #else
+    return __builtin_nextafterf(value, toward);
+    #endif
+    """
+    snippet_double = """
+    #if defined(__CUDA_ARCH__)
+    return nextafter(value, toward);
+    #else
+    return __builtin_nextafter(value, toward);
+    #endif
+    """
+
+    @wp.func_native(snippet_float)
+    def next_float(value: wp.float32, toward: wp.float32) -> wp.float32:
+        """Return the float32 next to ``value`` in the direction of ``toward``."""
+
+    @wp.func_native(snippet_double)
+    def next_double(value: wp.float64, toward: wp.float64) -> wp.float64:
+        """Return the float64 next to ``value`` in the direction of ``toward``."""
+
+    @wp.kernel(module="unique")
+    def next_kernel(
+        x: wp.array[wp.float32],
+        up: wp.array[wp.float32],
+        down: wp.array[wp.float32],
+        xd: wp.array[wp.float64],
+        up_d: wp.array[wp.float64],
+        down_d: wp.array[wp.float64],
+    ):
+        i = wp.tid()
+        up[i] = next_float(x[i], wp.float32(wp.inf))
+        down[i] = next_float(x[i], wp.float32(-wp.inf))
+        up_d[i] = next_double(xd[i], wp.float64(wp.inf))
+        down_d[i] = next_double(xd[i], wp.float64(-wp.inf))
+
+    values = np.array([0.0, 1.0, -1.0, 1.0e-30, -3.5, 16777216.0, 1.0e30], dtype=np.float32)
+    n = len(values)
+    x = wp.array(values, dtype=wp.float32, device=device)
+    xd = wp.array(values.astype(np.float64), dtype=wp.float64, device=device)
+    up = wp.zeros(n, dtype=wp.float32, device=device)
+    down = wp.zeros(n, dtype=wp.float32, device=device)
+    up_d = wp.zeros(n, dtype=wp.float64, device=device)
+    down_d = wp.zeros(n, dtype=wp.float64, device=device)
+
+    wp.launch(next_kernel, dim=n, inputs=[x, up, down, xd, up_d, down_d], device=device)
+
+    assert_np_equal(up.numpy(), np.nextafter(values, np.float32(np.inf)))
+    assert_np_equal(down.numpy(), np.nextafter(values, np.float32(-np.inf)))
+    assert_np_equal(up_d.numpy(), np.nextafter(values.astype(np.float64), np.inf))
+    assert_np_equal(down_d.numpy(), np.nextafter(values.astype(np.float64), -np.inf))
+
+
+add_function_test(TestSnippets, "test_nextafter_builtin", test_nextafter_builtin, devices=get_test_devices())
 add_function_test(TestSnippets, "test_basic", test_basic, devices=get_selected_cuda_test_devices())
 add_function_test(TestSnippets, "test_shared_memory", test_shared_memory, devices=get_selected_cuda_test_devices())
 add_function_test(TestSnippets, "test_cpu_snippet", test_cpu_snippet, devices=["cpu"])

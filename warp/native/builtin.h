@@ -12,6 +12,12 @@
 #if defined(__HIP_DEVICE_COMPILE__)
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+
+// Device code has no libm to link against: a math function written as __builtin_<name>
+// becomes a call to <name>, which the device link cannot resolve. Route the ones that
+// native snippets use on non-CUDA devices to the device math library.
+#define __builtin_nextafterf(x, y) __ocml_nextafter_f32((x), (y))
+#define __builtin_nextafter(x, y) __ocml_nextafter_f64((x), (y))
 #endif
 
 #ifdef _WIN32
