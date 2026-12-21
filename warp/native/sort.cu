@@ -646,6 +646,74 @@ auto make_validated_segment_offsets(int* segment_start_indices, int* segment_end
     return std::make_pair(begin_offsets, end_offsets);
 }
 
+template <typename KeyType, typename BeginOffsets, typename EndOffsets>
+__global__ void segmented_sort_copy_back_kernel(
+    BeginOffsets begin_offsets,
+    EndOffsets end_offsets,
+    int num_segments,
+    int threads_per_segment,
+    const KeyType* __restrict__ src_keys,
+    KeyType* __restrict__ dst_keys,
+    const int* __restrict__ src_values,
+    int* __restrict__ dst_values
+)
+{
+    const int64_t thread = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int segment = int(thread / threads_per_segment);
+    if (segment >= num_segments)
+        return;
+    const int64_t begin = begin_offsets[segment] + thread % threads_per_segment;
+    const int64_t end = end_offsets[segment];
+    if (dst_keys) {
+#pragma unroll 4
+        for (int64_t i = begin; i < end; i += threads_per_segment)
+            dst_keys[i] = src_keys[i];
+    }
+    if (dst_values) {
+#pragma unroll 4
+        for (int64_t i = begin; i < end; i += threads_per_segment)
+            dst_values[i] = src_values[i];
+    }
+}
+
+// The segmented sort reads and writes only the elements inside the segments, so the elements outside them hold the
+// input in the primary buffers only. When the sorted segments end up in the alternate buffers (an odd number of radix
+// passes), copy back just the segments. The segment sizes are on the device, so the threads per segment follow from
+// the mean segment size.
+template <typename KeyType, typename SegmentOffsets>
+void segmented_sort_copy_back(
+    cub::DoubleBuffer<KeyType>& d_keys,
+    cub::DoubleBuffer<int>& d_values,
+    KeyType* keys,
+    int* values,
+    int n,
+    int num_segments,
+    const SegmentOffsets& segment_offsets,
+    CUstream stream
+)
+{
+    const bool copy_keys = d_keys.Current() != keys;
+    const bool copy_values = d_values.Current() != values;
+    if (n <= 0 || num_segments <= 0 || !(copy_keys || copy_values))
+        return;
+
+    const int block_dim = 256;
+    const int min_threads_per_segment = 64;
+    const int64_t threads_wanted = ((int64_t(n) + num_segments - 1) / num_segments + 3) / 4;
+    int64_t threads_per_segment = min_threads_per_segment;
+    if (threads_wanted > block_dim)
+        threads_per_segment = (threads_wanted + block_dim - 1) / block_dim * block_dim;
+    else
+        while (threads_per_segment < threads_wanted)
+            threads_per_segment *= 2;
+    const unsigned num_blocks = unsigned((int64_t(num_segments) * threads_per_segment + block_dim - 1) / block_dim);
+    segmented_sort_copy_back_kernel<<<num_blocks, block_dim, 0, stream>>>(
+        segment_offsets.first, segment_offsets.second, num_segments, int(threads_per_segment), d_keys.Current(),
+        copy_keys ? keys : nullptr, d_values.Current(), copy_values ? values : nullptr
+    );
+    check_cuda(cudaGetLastError());
+}
+
 size_t
 segmented_sort_temp_size(void* context, int n, int num_segments, int* segment_start_indices, int* segment_end_indices)
 {
@@ -711,11 +779,7 @@ void segmented_sort_pairs_device(
 
     release_temp_buffer(temp);
 
-    if (d_keys.Current() != keys)
-        wp_memcpy_d2d(WP_CURRENT_CONTEXT, keys, d_keys.Current(), sizeof(float) * n);
-
-    if (d_values.Current() != values)
-        wp_memcpy_d2d(WP_CURRENT_CONTEXT, values, d_values.Current(), sizeof(int) * n);
+    segmented_sort_copy_back(d_keys, d_values, keys, values, n, num_segments, segment_offsets, stream);
 }
 
 void wp_segmented_sort_pairs_float_device(
@@ -769,11 +833,7 @@ void segmented_sort_pairs_device(
 
     release_temp_buffer(temp);
 
-    if (d_keys.Current() != keys)
-        wp_memcpy_d2d(WP_CURRENT_CONTEXT, keys, d_keys.Current(), sizeof(int) * n);
-
-    if (d_values.Current() != values)
-        wp_memcpy_d2d(WP_CURRENT_CONTEXT, values, d_values.Current(), sizeof(int) * n);
+    segmented_sort_copy_back(d_keys, d_values, keys, values, n, num_segments, segment_offsets, stream);
 }
 
 void wp_segmented_sort_pairs_int_device(
