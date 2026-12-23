@@ -658,8 +658,8 @@ __global__ void segmented_sort_copy_back_kernel(
     int* __restrict__ dst_values
 )
 {
-    const int64_t thread = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int segment = int(thread / threads_per_segment);
+    const int64_t thread = int64_t(WP_GRID_THREAD_INDEX);
+    const int64_t segment = thread / threads_per_segment;
     if (segment >= num_segments)
         return;
     const int64_t begin = begin_offsets[segment] + thread % threads_per_segment;
@@ -707,7 +707,7 @@ void segmented_sort_copy_back(
         while (threads_per_segment < threads_wanted)
             threads_per_segment *= 2;
     const unsigned num_blocks = unsigned((int64_t(num_segments) * threads_per_segment + block_dim - 1) / block_dim);
-    segmented_sort_copy_back_kernel<<<num_blocks, block_dim, 0, stream>>>(
+    segmented_sort_copy_back_kernel<<<WP_LAUNCH_GRID(num_blocks, block_dim), block_dim, 0, stream>>>(
         segment_offsets.first, segment_offsets.second, num_segments, int(threads_per_segment), d_keys.Current(),
         copy_keys ? keys : nullptr, d_values.Current(), copy_values ? values : nullptr
     );
