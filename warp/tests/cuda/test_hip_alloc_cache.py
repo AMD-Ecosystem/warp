@@ -386,6 +386,9 @@ def test_peer_access(test, _):
     pair = get_cuda_device_pair_with_mempool_access_support()
     if pair is None:
         test.skipTest("Requires two devices with memory pool access support")
+    # HIP cannot revoke memory pool access, so keep it out of the process other tests share
+    if run_test_in_subprocess(test):
+        return
     target_device, peer_device = pair
 
     was_peer_enabled = wp.is_peer_access_enabled(target_device, peer_device)
