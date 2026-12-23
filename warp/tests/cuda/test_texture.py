@@ -2118,7 +2118,7 @@ def sample_texture1d_at_u(
 
 
 def wrap_seam_coords(size: int) -> np.ndarray:
-    """Normalized coordinates a tenth of a texel or more from the texel boundaries next to each WRAP seam."""
+    """Return normalized coordinates a tenth of a texel or more from the texel boundaries next to each WRAP seam."""
     texels = [k + f for k in (-2, -1, 0, 1, size - 1, size, size + 1) for f in (0.1, 0.4, 0.6, 0.9)]
     return (np.array(texels, dtype=np.float64) / size).astype(np.float32)
 
