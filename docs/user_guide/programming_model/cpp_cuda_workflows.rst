@@ -744,6 +744,11 @@ do not establish a stable ABI:
   version checks.
 - Put the matching DLLs beside the executable or configure the DLL search path
   deliberately.
+- A ROCm build of ``warp.dll`` also imports the HIP runtime when the program
+  starts (``dumpbin /dependents warp.dll`` lists ``amdhip64_7.dll`` and
+  ``hiprtc*.dll``). Deploy those DLLs, together with ``hiprtc-builtins*.dll``,
+  ``amd_comgr.dll``, and ``rocm_kpack.dll``, from the ROCm release Warp was
+  built with; the ROCm Python packages keep them in ``_rocm_sdk_core/bin``.
 - Linking ``warp-clang.lib`` makes ``warp-clang.dll`` a startup dependency,
   even for a process that later replays only CUDA graphs.
 - Both DLLs are included in the same Warp Windows distribution package, such

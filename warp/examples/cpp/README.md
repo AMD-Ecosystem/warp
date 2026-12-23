@@ -199,3 +199,5 @@ Tests verify that examples compile and run successfully.
 ### AMD GPUs
 
 With a ROCm build of Warp, the CMake projects build the examples with HIP when configured with `-DWARP_USE_HIP=ON` (CMake 3.21+), which `bash test_examples.sh --hip` does. The AOT examples then load a code object (`generated/wp___main__.gfx*.hsaco`) instead of a CUBIN. The Makefiles build with CUDA only.
+
+On Windows, the HIP examples and `warp.dll` load the HIP runtime DLLs when they start, so put the `bin` directory of the ROCm installation (`_rocm_sdk_core/bin` with the ROCm Python packages) on `PATH`, or copy `amdhip64_7.dll`, `hiprtc*.dll`, `hiprtc-builtins*.dll`, `amd_comgr.dll`, and `rocm_kpack.dll` from it beside the executables, before running `ctest`.
